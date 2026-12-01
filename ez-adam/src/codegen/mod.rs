@@ -102,19 +102,6 @@ pub enum ExportError {
         /// The conditional group with the unsupported condition.
         conditional: ConditionalGroupId,
     },
-    /// `conditional` has a branch keyed on an `i64` value that
-    /// `adam_lang`'s conditional-branch grammar can't represent. Its
-    /// `["-"] literal` form stores the sign separately from an *unsigned*
-    /// literal token, and `i64::MIN`'s magnitude (`9223372036854775808`) is
-    /// out of range for an `i64` literal, so the emitted key would fail to
-    /// parse. `i64::MIN` is the only such value. See
-    /// <https://github.com/stlab/cel-rs/issues/175>.
-    UnrepresentableBranchLiteral {
-        /// The conditional group with the unrepresentable branch key.
-        conditional: ConditionalGroupId,
-        /// The offending branch value (always `i64::MIN`).
-        value: i64,
-    },
     /// The cell named `cell_name` has a non-finite (`NaN`/`±inf`) `f64`
     /// clamp bound. `.adm2` has no literal for a non-finite float — Debug
     /// formatting emits bare `NaN`/`inf` tokens, which parse as identifiers
@@ -169,10 +156,6 @@ impl std::fmt::Display for ExportError {
                 f,
                 "conditional group {conditional:?} matches on more than one value per branch, which .adm2 cannot represent"
             ),
-            ExportError::UnrepresentableBranchLiteral { conditional, value } => write!(
-                f,
-                "conditional group {conditional:?} has a branch keyed on {value}, which .adm2's branch grammar cannot represent"
-            ),
             ExportError::NonFiniteClampBound { cell_name, bound } => write!(
                 f,
                 "cell `{cell_name}` has a non-finite f64 clamp bound ({bound}), which .adm2 cannot represent"
@@ -195,7 +178,6 @@ impl std::error::Error for ExportError {
             | ExportError::InvalidIdentifier { .. }
             | ExportError::DuplicateCellName(_)
             | ExportError::UnsupportedMultiValueCondition { .. }
-            | ExportError::UnrepresentableBranchLiteral { .. }
             | ExportError::NonFiniteClampBound { .. }
             | ExportError::UnrepresentableClampBound { .. } => None,
         }
@@ -211,7 +193,7 @@ impl std::error::Error for ExportError {
 ///
 /// Returns [`ExportError`] for invalid document references/order/numeric data,
 /// malformed or duplicate identifiers, invalid CEL formulas, unsupported
-/// multi-value conditions, or unrepresentable branch literals.
+/// or multi-value conditions.
 ///
 /// - Complexity: expected O(d + p + e) time and space for document contents d,
 ///   name/formula parsing work p, and emitted syntax/text e. A group enabled in
@@ -439,10 +421,23 @@ mod tests {
             assert_eq!(parsed.conditional_active_branch(conditional).unwrap(), None);
             doc.conditional_groups[doc.conditional_group_order[0]].branches[0].values[0] =
                 CellValueLiteral::I64(i64::MIN);
-            assert!(matches!(
-                generate_adm2(&doc),
-                Err(ExportError::UnrepresentableBranchLiteral { .. })
-            ));
+            let source = generate_adm2(&doc).unwrap();
+            let mut parsed = adam_lang::AdamParser::new(
+                adam_lang::TypeRegistry::new(),
+                cel_parser::OpLookup::new(),
+            )
+            .parse_str(&source)
+            .unwrap();
+            let title = parsed.cell_names["title"].0;
+            let amount = parsed.cell_names["amount"].0;
+            parsed.write(title, text.to_owned()).unwrap();
+            let conditional = parsed.conditionals().next().unwrap();
+            assert_eq!(parsed.conditional_active_branch(conditional).unwrap(), None);
+            parsed.write(amount, i64::MIN).unwrap();
+            assert_eq!(
+                parsed.conditional_active_branch(conditional).unwrap(),
+                Some(0)
+            );
         }
     }
     use crate::model::cell::CellType;

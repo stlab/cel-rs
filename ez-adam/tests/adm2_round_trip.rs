@@ -142,26 +142,20 @@ fn doc_with_i64_branch_key(key: i64) -> Document {
 }
 
 #[test]
-/// Unrepresentable minimum-integer keys fail explicitly instead of emitting invalid source.
-fn an_i64_min_branch_key_reports_an_unrepresentable_error_rather_than_emitting_unparsable_adm2() {
-    // `adam_lang`'s branch grammar stores the sign separately from an
-    // *unsigned* literal token, and `i64::MIN`'s magnitude is out of range
-    // for an `i64` literal — so it can't be spelled as a branch key. Export
-    // must surface this as an error, not silently emit `.adm2` that fails to
-    // parse. See https://github.com/stlab/cel-rs/issues/175.
+/// Minimum-integer keys export, parse, and select their matching branch.
+fn an_i64_min_branch_key_exports_and_executes() {
     let doc = doc_with_i64_branch_key(i64::MIN);
-    let result = generate_adm2(&doc);
-    assert!(
-        matches!(
-            result,
-            Err(
-                ez_adam::codegen::ExportError::UnrepresentableBranchLiteral {
-                    value: i64::MIN,
-                    ..
-                }
-            )
-        ),
-        "expected UnrepresentableBranchLiteral, got {result:?}"
+    let source = generate_adm2(&doc).unwrap();
+    let mut parsed = AdamParser::new(TypeRegistry::new(), OpLookup::new())
+        .parse_str(&source)
+        .unwrap();
+    let conditional = parsed.conditionals().next().unwrap();
+    assert_eq!(parsed.conditional_active_branch(conditional).unwrap(), None);
+    let mode = parsed.cell_names["mode"].0;
+    parsed.write(mode, i64::MIN).unwrap();
+    assert_eq!(
+        parsed.conditional_active_branch(conditional).unwrap(),
+        Some(0)
     );
 }
 

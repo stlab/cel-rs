@@ -243,12 +243,7 @@ pub(crate) fn build_conditional_decl(
         }
         ConditionExpr::Cells(cells) => {
             let match_expr = cells_tuple_expr(doc, cells);
-            Ok(vec![build_single_conditional_decl(
-                doc,
-                conditional_id,
-                cond,
-                match_expr,
-            )?])
+            Ok(vec![build_single_conditional_decl(doc, cond, match_expr)?])
         }
         ConditionExpr::Formula { expr, .. } => {
             if cond.branches.iter().any(|branch| branch.values.len() != 1) {
@@ -261,12 +256,7 @@ pub(crate) fn build_conditional_decl(
                     conditional: conditional_id,
                     source,
                 })?;
-            Ok(vec![build_single_conditional_decl(
-                doc,
-                conditional_id,
-                cond,
-                match_expr,
-            )?])
+            Ok(vec![build_single_conditional_decl(doc, cond, match_expr)?])
         }
     }
 }
@@ -279,15 +269,12 @@ pub(crate) fn build_conditional_decl(
 /// # Errors
 ///
 /// Propagates [`ExportError::InvalidFormula`] from any nested relationship
-/// group's members. Returns
-/// [`ExportError::UnrepresentableBranchLiteral`] if a branch is keyed on
-/// `i64::MIN`, which `adam_lang`'s branch grammar can't spell.
+/// group's members.
 ///
 /// - Complexity: branch traversal/key formatting plus nested relationship
 ///   construction at every enabled/default group occurrence.
 fn build_single_conditional_decl(
     doc: &Document,
-    conditional_id: ConditionalGroupId,
     cond: &ConditionalGroup,
     match_expr: Expr,
 ) -> Result<ConditionalDecl, ExportError> {
@@ -298,12 +285,6 @@ fn build_single_conditional_decl(
             1,
             "build_single_conditional_decl requires arity-1 branches"
         );
-        if matches!(branch.values[0], CellValueLiteral::I64(i64::MIN)) {
-            return Err(ExportError::UnrepresentableBranchLiteral {
-                conditional: conditional_id,
-                value: i64::MIN,
-            });
-        }
         let relationships = build_branch_relationships(doc, &branch.enabled_groups)?;
         let (negated, literal, literal_span) = literal_and_sign(&branch.values[0]);
         branches.push(ConditionalBranch {
@@ -361,8 +342,7 @@ fn build_single_conditional_decl(
 /// Propagates [`ExportError::InvalidFormula`] from any nested relationship
 /// group's members. Returns [`ExportError::UnsupportedMultiValueCondition`]
 /// if `cond.default` is non-empty (see [`build_conditional_decl`]'s doc
-/// comment), or [`ExportError::UnrepresentableBranchLiteral`] for an emitted
-/// `i64::MIN` key.
+/// comment).
 ///
 /// - Complexity: branch traversal plus synthesized predicate bytes, predicate parsing,
 ///   and nested relationship construction at each enabled-group occurrence.
@@ -393,19 +373,13 @@ fn build_decomposed_multi_cell_conditionals(
             .map(|(cell_id, value)| {
                 let name = &doc.cells[*cell_id].name;
                 match value {
-                    CellValueLiteral::Bool(true) => Ok(name.clone()),
-                    CellValueLiteral::Bool(false) => Ok(format!("!{name}")),
-                    CellValueLiteral::I64(i64::MIN) => {
-                        Err(ExportError::UnrepresentableBranchLiteral {
-                            conditional: conditional_id,
-                            value: i64::MIN,
-                        })
-                    }
-                    CellValueLiteral::I64(value) => Ok(format!("{name} == {value}i64")),
-                    CellValueLiteral::Text(value) => Ok(format!("{name} == {value:?}")),
+                    CellValueLiteral::Bool(true) => name.clone(),
+                    CellValueLiteral::Bool(false) => format!("!{name}"),
+                    CellValueLiteral::I64(value) => format!("{name} == {value}i64"),
+                    CellValueLiteral::Text(value) => format!("{name} == {value:?}"),
                 }
             })
-            .collect::<Result<Vec<_>, ExportError>>()?
+            .collect::<Vec<_>>()
             .join(" && ");
         let match_expr = parse_expr_text(&conjunction_text).unwrap_or_else(|e| {
             panic!("synthesized condition expression {conjunction_text:?} failed to parse: {e:?}")

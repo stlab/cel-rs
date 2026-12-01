@@ -1041,18 +1041,17 @@ impl<'a> Checker<'a, '_> {
             .ineligible
             .get_or_insert_with(|| label(self.owner, conditional.span, "conditional declaration"));
         for branch in &conditional.branches {
-            let literal = cel_parser::literal_expr(&branch.literal).map_err(|error| {
+            let literal = cel_parser::literal_pattern_expr(
+                &branch.literal,
+                branch.negated,
+                cel_parser::ExprSpan {
+                    start: branch.span.start,
+                    end: branch.literal_span.end,
+                },
+            )
+            .map_err(|error| {
                 failure(error, label(self.owner, branch.literal_span, "branch key"))
             })?;
-            let literal = if branch.negated {
-                Expr::Op {
-                    name: "-".into(),
-                    operands: vec![literal],
-                    span: branch.literal_span,
-                }
-            } else {
-                literal
-            };
             // Literal descriptors are checked without evaluating keys or user match code.
             let segment = compile_expr(
                 &literal,

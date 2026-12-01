@@ -1600,12 +1600,21 @@ mod tests {
         assert_eq!(format(source), expected);
     }
 
-    /// Retains negation on a conditional branch literal.
+    /// Retains negation and radix spelling on conditional branch literals, including minima.
     #[test]
     fn formats_a_conditional_branch_with_a_negated_literal_key() {
         let source = "sheet s {\n    conditional p {\n        -1i32 => { relationship { b := a; } }\n        _ => { relationship { a := b; } }\n    }\n}";
         let expected = "sheet s {\n    conditional p {\n        -1i32 => {\n            relationship {\n                b := a;\n            }\n        }\n        _ => {\n            relationship {\n                a := b;\n            }\n        }\n    }\n}\n";
-        assert_eq!(format(source), expected);
+        for key in [
+            "-1i32",
+            "-9223372036854775808i64",
+            "-0x8000_0000_0000_0000i64",
+        ] {
+            let source = source.replace("-1i32", key);
+            let expected = expected.replace("-1i32", key);
+            assert_eq!(format(&source), expected);
+            assert_eq!(format(&expected), expected);
+        }
     }
 
     /// Formats an expression-valued conditional subject.
