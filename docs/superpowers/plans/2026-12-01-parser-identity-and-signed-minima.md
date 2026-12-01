@@ -41,14 +41,14 @@ then remove ez-adam's obsolete export limitation.
   name: &str, span: Span) -> crate::Result<()>`.
 - Preserve `apply_op` parameters; zero arity now denotes an operator, not a name.
 
-- [ ] Add failing tests asserting `range_full` parses as `Expr::Ident` and `..`
+- [x] Add failing tests asserting `range_full` parses as `Expr::Ident` and `..`
   as `Expr::Op { name: "range_full", operands: [] }`; test both formatting paths
   without source-text spelling and compile with an external `range_full` binding.
-- [ ] Run `cargo test -p cel-parser --test better_code_contracts` and record RED.
-- [ ] Implement both context methods, migrate identifier call sites and direct
+- [x] Run `cargo test -p cel-parser --test better_code_contracts` and record RED.
+- [x] Implement both context methods, migrate identifier call sites and direct
   consumers, and remove the source-text formatter workaround. Preserve dispatch.
-- [ ] Run `cargo test -p cel-parser` and `cargo test -p adam-lang`; require GREEN.
-- [ ] Run `cargo fmt --all` and commit the focused fix with `Fixes #155`.
+- [x] Run `cargo test -p cel-parser` and `cargo test -p adam-lang`; require GREEN.
+- [x] Run `cargo fmt --all` and commit the focused fix with `Fixes #155`.
 
 ## Task 2: Accept signed minima and export minimum keys
 
@@ -67,29 +67,29 @@ existing test suites.
 - Preserve `ConditionalBranch::{literal,negated,literal_span,span}`.
 - Preserve `generate_adm2` signature; remove `UnrepresentableBranchLiteral`.
 
-- [ ] Add failing tests for `-9223372036854775808i64` branch selection and
+- [x] Add failing tests for `-9223372036854775808i64` branch selection and
   ez-adam single-key/multi-cell export round trips. Cover all signed widths,
   unsuffixed i32, radix spelling, positive overflow, below-minimum values,
   unsigned/non-numeric negation, and formatting/reparse.
-- [ ] Run focused tests in the three crates and record RED for the new cases.
-- [ ] Implement sign-aware conversion using existing normalized literal digits
+- [x] Run focused tests in the three crates and record RED for the new cases.
+- [x] Implement sign-aware conversion using existing normalized literal digits
   and standard numeric parsing. Preserve spans and existing float behavior.
-- [ ] Route Adam pattern validation through the shared public function.
-- [ ] Support directly negated minimum literals in CEL expressions while
+- [x] Route Adam pattern validation through the shared public function.
+- [x] Support directly negated minimum literals in CEL expressions while
   preserving postfix precedence and existing ordinary unary dispatch. Add
   regressions distinguishing `-literal.member()` from `(-literal).member()`.
-- [ ] Remove ez-adam's minimum-key rejection, obsolete error variant, and stale
+- [x] Remove ez-adam's minimum-key rejection, obsolete error variant, and stale
   contracts; replace rejection tests with successful runtime round trips.
-- [ ] Run `cargo test -p cel-parser -p adam-lang -p ez-adam --no-default-features`;
+- [x] Run `cargo test -p cel-parser -p adam-lang -p ez-adam --no-default-features`;
   require GREEN, then format and commit with `Fixes #175`.
 
 ## Task 3: Verify and deliver
 
-- [ ] Run all ten repository pre-PR gates: formatting; workspace build, tests,
+- [x] Run all ten repository pre-PR gates: formatting; workspace build, tests,
   and doctests; workspace clippy excluding begin; begin and ez-adam clippy each
   with and without default features; rustdoc with `-D warnings`.
 - [ ] Review the final branch, fix in-scope findings, and rerun affected checks.
-- [ ] Update this plan and add the required dated handoff with verified status.
+- [x] Update this plan and add the required dated handoff with verified status.
 - [ ] Open a PR linking both issues; include any uncommitted Scout memories.
 - [ ] Reconcile the parent Doing ID only after both fixes and delivery complete.
 
