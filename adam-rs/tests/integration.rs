@@ -302,6 +302,62 @@ fn unselected_future_branch_does_not_evaluate_failing_method() {
     ));
 }
 
+/// Settles keyed and default zero-input producers before their downstream guards.
+#[test]
+fn constant_conditional_producers_settle_before_downstream_guards() {
+    for downstream_first in [false, true] {
+        for use_default in [false, true] {
+            let mut sheet = Sheet::new();
+            let input = sheet.add_cell(13_i32);
+            let a = sheet.add_cell(11_i32);
+            let value = sheet.add_cell(2_i32);
+            let result = sheet.add_cell(0_i32);
+            let force = sheet
+                .add_relationship(vec![Method::from_fn_1_1(input, a, |v: &i32| Ok(*v))])
+                .unwrap();
+            let selected = sheet
+                .add_relationship(vec![Method::from_fn_1_1(value, result, |v: &i32| Ok(*v))])
+                .unwrap();
+            for downstream in [downstream_first, !downstream_first] {
+                if downstream {
+                    sheet
+                        .add_conditional(
+                            MatchExpr::cell(a),
+                            vec![(vec![13_i32], vec![selected])],
+                            vec![],
+                        )
+                        .unwrap();
+                } else {
+                    sheet
+                        .add_conditional(
+                            MatchExpr::new(
+                                vec![],
+                                vec![],
+                                std::any::TypeId::of::<i32>(),
+                                |a, b| a.downcast_ref::<i32>() == b.downcast_ref::<i32>(),
+                                |_| Ok(Box::new(1_i32)),
+                            ),
+                            if use_default {
+                                vec![]
+                            } else {
+                                vec![(vec![1_i32], vec![force])]
+                            },
+                            if use_default { vec![force] } else { vec![] },
+                        )
+                        .unwrap();
+                }
+            }
+            for _ in 0..2 {
+                sheet.propagate().unwrap();
+                assert_eq!(*sheet.read::<i32>(a).unwrap(), 13);
+                assert_eq!(*sheet.read::<i32>(result).unwrap(), 2);
+                assert_eq!(*sheet.source::<i32>(a).unwrap(), 11);
+                assert_eq!(sheet.selected_method(selected), Some(0));
+            }
+        }
+    }
+}
+
 /// Builds an area Out with editable dimensions and a dynamic maximum-area requirement.
 fn sheet_with_area_output() -> (Sheet, CellId, CellId, CellId, CellId) {
     let mut sheet = Sheet::new();

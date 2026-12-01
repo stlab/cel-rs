@@ -22,6 +22,8 @@ seedfill work with dependency-ordered conditional evaluation.
   Native and authored-language tests repeat both transitions.
 - Same-value forcing, reversed registration, computed and multi-input subjects,
   longer chains, filtered bounds, and shared branch ownership have regressions.
+- Zero-input producer owners activate before input-backed guards. Keyed and
+  default constant-subject regressions verify their downstream effective values.
 - Each phase retains immutable preparation, not evaluated values or decisions.
   Cached/fresh tests cover lifecycle, prerequisite failures, phase-local
   invalidation, shared signatures, and structural rebuilds.
@@ -71,6 +73,11 @@ future-incompatibility warning for `_NSConcreteStackBlock`, confirmed with
 `cargo report future-incompatibilities --id 1`. The clean snapshot excludes
 the unrelated dependency edits in the implementation worktree. Linux and
 browser-specific CI checks remain GitHub Actions' responsibility.
+
+The final Talos review found a missing activation dependency for zero-input
+producer owners. A public-API regression reproduced a stale downstream result
+before the fix and passed afterward, together with the complete `adam-rs` suite.
+The PR records the final fixed-head workspace validation and review evidence.
 
 ## Deliberately separate work
 

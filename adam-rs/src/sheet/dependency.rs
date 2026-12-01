@@ -146,6 +146,12 @@ impl Sheet {
         }
 
         let depths = graph.component_guard_depths(&components);
+        // Constant producers have no input cells from which to draw a guard edge.
+        // Activate them before any batch can consume their outputs.
+        let constant_frontier = usize::from(self.conditionals.values().any(|conditional| {
+            conditional.match_cells().is_empty()
+                && self.governed_outputs(conditional).next().is_some()
+        }));
         let mut batches: Vec<(GuardBatch, HashSet<CellId>)> = Vec::new();
         for (id, conditional) in &self.conditionals {
             let depth = conditional
@@ -153,7 +159,7 @@ impl Sheet {
                 .iter()
                 .map(|cell| depths[components[cell]])
                 .max()
-                .unwrap_or(0);
+                .map_or(0, |depth| depth + constant_frontier);
             batches.resize_with(batches.len().max(depth + 1), Default::default);
             let (batch, inputs) = &mut batches[depth];
             batch.conditionals.push(id);
