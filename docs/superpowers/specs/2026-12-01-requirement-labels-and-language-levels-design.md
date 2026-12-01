@@ -355,13 +355,15 @@ The implementation plan separates these deliverables:
 | Phase | Deliverable | Release status |
 | --- | --- | --- |
 | This PR | Implement #258 and document this reviewed #259 design, rollout, and linked implementation issues. | Settles the requested design work; does not claim version tooling ships. |
-| V1 selection | Implement level 1, the stable preamble, hybrid options/constraints, common parser/formatter/module boundaries, and source metadata. | Required before v1; tracked explicitly and linked to #275. |
-| V1 integrations | Carry the same options through LSP/editor and application hosts, diagnose unsupported selections, and publish the supported release contract. | Required before v1; coordinate with #275. |
-| Upgrade tooling | Implement preview planning, CLI/LSP adapters, safe application, and manual-action reporting. | Deferred; no released upgrade path is needed before a second published level exists. |
+| [V1 selection #302](https://github.com/stlab/cel-rs/issues/302) | Implement level 1, the stable preamble, hybrid options/constraints, common parser/formatter/module boundaries, and source metadata. Depends on this design and the #258 label implementation. | Required before v1; coordinated with [#275](https://github.com/stlab/cel-rs/issues/275). |
+| [V1 integrations #303](https://github.com/stlab/cel-rs/issues/303) | Carry the same options through LSP/editor and application hosts, refresh affected caches, preserve diagnostics, and publish the supported release contract. Depends on #302. | Required before v1; coordinated with [#275](https://github.com/stlab/cel-rs/issues/275). |
+| [Upgrade tooling #304](https://github.com/stlab/cel-rs/issues/304) | Implement preview planning, CLI/LSP adapters, safe application, and manual-action reporting. Depends on #302. | Deferred until before a second published level needs an upgrade path; not a v1 minimum. |
 | Future language level | Define that level, parser support, compatibility checks, and an actual forward migration or documented manual path. | Required before publishing the affected level. |
 
-Before this PR opens, follow-up issues replace these phase descriptions with
-linked acceptance criteria. The handoff and PR distinguish completed label
-implementation, approved design, and unimplemented release prerequisites.
+The linked follow-up issues contain implementation acceptance criteria. The
+[delivery handoff](../2026-12-01-requirement-labels-and-language-levels-handoff.md)
+distinguishes completed label implementation, approved design, and unimplemented
+release prerequisites. Whole-branch review and PR publication remain separate
+delivery gates; creating these issues does not satisfy those gates.
 Closing #259 means the reviewed design and rollout exist, not that those
 prerequisites or an upgrade framework shipped.
