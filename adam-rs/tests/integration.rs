@@ -8,6 +8,356 @@ use adam_rs::{
     RequirementId, Sheet,
 };
 
+/// A consistent affine relationship with upstream forcing and a downstream guard.
+struct AffineGuardFixture {
+    sheet: Sheet,
+    mode: CellId,
+    a: CellId,
+    guard: CellId,
+    result: CellId,
+}
+
+/// Builds the approved forcing example with either conditional registration order.
+fn affine_guard_fixture(downstream_first: bool, forced_value: f64) -> AffineGuardFixture {
+    let mut sheet = Sheet::new();
+    let mode = sheet.add_cell(0_i32);
+    let input = sheet.add_cell(forced_value);
+    let guard = sheet.add_cell(22.0_f64);
+    let a = sheet.add_cell(11.0_f64);
+    let result = sheet.add_cell(0.0_f64);
+    let one = sheet.add_cell(1.0_f64);
+    let two = sheet.add_cell(2.0_f64);
+    sheet
+        .add_relationship(vec![
+            Method::from_fn_1_1(a, guard, |v: &f64| Ok(*v + 100.0)),
+            Method::from_fn_1_1(guard, a, |v: &f64| Ok(*v - 100.0)),
+        ])
+        .unwrap();
+    let force = sheet
+        .add_relationship(vec![Method::from_fn_1_1(input, a, |v: &f64| Ok(*v))])
+        .unwrap();
+    let result_one = sheet
+        .add_relationship(vec![Method::from_fn_1_1(one, result, |v: &f64| Ok(*v))])
+        .unwrap();
+    let result_two = sheet
+        .add_relationship(vec![Method::from_fn_1_1(two, result, |v: &f64| Ok(*v))])
+        .unwrap();
+    let upstream = |sheet: &mut Sheet| {
+        sheet
+            .add_conditional(
+                MatchExpr::cell(mode),
+                vec![(vec![1_i32], vec![force])],
+                vec![],
+            )
+            .unwrap()
+    };
+    let downstream = |sheet: &mut Sheet| {
+        sheet
+            .add_conditional(
+                MatchExpr::cell(guard),
+                vec![
+                    (vec![111.0_f64], vec![result_one]),
+                    (vec![113.0_f64], vec![result_two]),
+                ],
+                vec![],
+            )
+            .unwrap()
+    };
+    if downstream_first {
+        downstream(&mut sheet);
+        upstream(&mut sheet);
+    } else {
+        upstream(&mut sheet);
+        downstream(&mut sheet);
+    }
+    sheet.write(guard, 22.0_f64).unwrap();
+    sheet.write(a, 11.0_f64).unwrap();
+    AffineGuardFixture {
+        sheet,
+        mode,
+        a,
+        guard,
+        result,
+    }
+}
+
+/// Reads the effective affine input, guard, and selected result.
+fn snapshot(fixture: &AffineGuardFixture) -> (f64, f64, f64) {
+    (
+        *fixture.sheet.read::<f64>(fixture.a).unwrap(),
+        *fixture.sheet.read::<f64>(fixture.guard).unwrap(),
+        *fixture.sheet.read::<f64>(fixture.result).unwrap(),
+    )
+}
+
+/// Publishes upstream forced values to an upfront guard and restores aspirations on release.
+#[test]
+fn upfront_guard_observes_forced_effective_value() {
+    for downstream_first in [false, true] {
+        let mut fixture = affine_guard_fixture(downstream_first, 13.0);
+        fixture.sheet.propagate().unwrap();
+        assert_eq!(snapshot(&fixture), (11.0, 111.0, 1.0));
+
+        for _ in 0..2 {
+            fixture.sheet.write(fixture.mode, 1_i32).unwrap();
+            fixture.sheet.propagate().unwrap();
+            assert_eq!(snapshot(&fixture), (13.0, 113.0, 2.0));
+            assert_eq!(*fixture.sheet.source::<f64>(fixture.a).unwrap(), 11.0);
+            assert!(fixture.sheet.is_forced(fixture.a));
+
+            fixture.sheet.write(fixture.mode, 0_i32).unwrap();
+            fixture.sheet.propagate().unwrap();
+            assert_eq!(snapshot(&fixture), (11.0, 111.0, 1.0));
+            assert!(!fixture.sheet.is_forced(fixture.a));
+        }
+    }
+}
+
+/// Accepts a changed producer even when forcing preserves every effective numeric value.
+#[test]
+fn same_value_forcing_preserves_downstream_guard() {
+    for downstream_first in [false, true] {
+        let mut fixture = affine_guard_fixture(downstream_first, 11.0);
+        fixture.sheet.propagate().unwrap();
+        for mode in [1_i32, 0, 1, 0] {
+            fixture.sheet.write(fixture.mode, mode).unwrap();
+            fixture.sheet.propagate().unwrap();
+            assert_eq!(snapshot(&fixture), (11.0, 111.0, 1.0));
+            assert_eq!(*fixture.sheet.source::<f64>(fixture.a).unwrap(), 11.0);
+            assert_eq!(fixture.sheet.is_forced(fixture.a), mode == 1);
+        }
+    }
+}
+
+/// Resolves direct, computed, and multi-input subjects through three conditional levels.
+#[test]
+fn scheduled_guard_subject_variants_follow_upstream_forcing() {
+    for variant in 0..3 {
+        let mut fixture = affine_guard_fixture(true, 13.0);
+        let output = fixture.sheet.add_cell(0.0_f64);
+        let value = fixture.sheet.add_cell(3.0_f64);
+        let branch = fixture
+            .sheet
+            .add_relationship(vec![Method::from_fn_1_1(value, output, |v: &f64| Ok(*v))])
+            .unwrap();
+        let (subject, key) = match variant {
+            0 => (MatchExpr::cell(fixture.a), 13.0_f64),
+            1 => (
+                MatchExpr::from_fn_1(fixture.guard, |v: &f64| Ok(*v - 100.0)),
+                13.0,
+            ),
+            _ => (
+                MatchExpr::from_fn_2([fixture.a, fixture.guard], |a: &f64, guard: &f64| {
+                    Ok(*a + *guard)
+                }),
+                126.0,
+            ),
+        };
+        fixture
+            .sheet
+            .add_conditional(subject, vec![(vec![key], vec![branch])], vec![])
+            .unwrap();
+        let last = fixture.sheet.add_cell(0.0_f64);
+        let last_branch = fixture
+            .sheet
+            .add_relationship(vec![Method::from_fn_1_1(value, last, |v: &f64| Ok(*v))])
+            .unwrap();
+        fixture
+            .sheet
+            .add_conditional(
+                MatchExpr::cell(fixture.result),
+                vec![(vec![2.0_f64], vec![last_branch])],
+                vec![],
+            )
+            .unwrap();
+        for (mode, expected) in [(0_i32, 0.0), (1, 3.0), (0, 0.0), (1, 3.0)] {
+            fixture.sheet.write(fixture.mode, mode).unwrap();
+            fixture.sheet.propagate().unwrap();
+            assert_eq!(*fixture.sheet.read::<f64>(output).unwrap(), expected);
+            assert_eq!(*fixture.sheet.read::<f64>(last).unwrap(), expected);
+        }
+    }
+}
+
+/// Clamps a downstream subject against its upstream forced effective bound.
+#[test]
+fn filtered_guard_waits_for_forced_bound() {
+    let mut fixture = affine_guard_fixture(true, 13.0);
+    let subject = fixture.sheet.add_cell(20.0_f64);
+    fixture
+        .sheet
+        .add_filter(
+            subject,
+            Filter::from_fn_1(fixture.a, |v: &f64, bound: &f64| Ok(v.clamp(0.0, *bound))),
+        )
+        .unwrap();
+    let output = fixture.sheet.add_cell(0.0_f64);
+    let one = fixture.sheet.add_cell(1.0_f64);
+    let two = fixture.sheet.add_cell(2.0_f64);
+    let first = fixture
+        .sheet
+        .add_relationship(vec![Method::from_fn_1_1(one, output, |v: &f64| Ok(*v))])
+        .unwrap();
+    let second = fixture
+        .sheet
+        .add_relationship(vec![Method::from_fn_1_1(two, output, |v: &f64| Ok(*v))])
+        .unwrap();
+    fixture
+        .sheet
+        .add_conditional(
+            MatchExpr::cell(subject),
+            vec![
+                (vec![11.0_f64], vec![first]),
+                (vec![13.0_f64], vec![second]),
+            ],
+            vec![],
+        )
+        .unwrap();
+    for (mode, expected_subject, expected_result) in
+        [(0_i32, 11.0, 1.0), (1, 13.0, 2.0), (0, 11.0, 1.0)]
+    {
+        fixture.sheet.write(fixture.mode, mode).unwrap();
+        fixture.sheet.propagate().unwrap();
+        assert_eq!(
+            *fixture.sheet.read::<f64>(subject).unwrap(),
+            expected_subject
+        );
+        assert_eq!(*fixture.sheet.read::<f64>(output).unwrap(), expected_result);
+        assert_eq!(*fixture.sheet.source::<f64>(subject).unwrap(), 20.0);
+    }
+}
+
+/// Unions shared branch ownership across distinct dependency batches.
+#[test]
+fn shared_branch_remains_active_for_either_scheduled_owner() {
+    let mut fixture = affine_guard_fixture(true, 13.0);
+    let owner = fixture.sheet.add_cell(0_i32);
+    let input = fixture.sheet.add_cell(99.0_f64);
+    let output = fixture.sheet.add_cell(0.0_f64);
+    let shared = fixture
+        .sheet
+        .add_relationship(vec![Method::from_fn_1_1(input, output, |v: &f64| Ok(*v))])
+        .unwrap();
+    fixture
+        .sheet
+        .add_conditional(
+            MatchExpr::cell(owner),
+            vec![(vec![1_i32], vec![shared])],
+            vec![],
+        )
+        .unwrap();
+    fixture
+        .sheet
+        .add_conditional(
+            MatchExpr::cell(fixture.guard),
+            vec![(vec![113.0_f64], vec![shared])],
+            vec![],
+        )
+        .unwrap();
+    for (mode, selected_owner, expected) in [
+        (0_i32, 0_i32, 0.0),
+        (0, 1, 99.0),
+        (1, 0, 99.0),
+        (1, 1, 99.0),
+        (0, 0, 0.0),
+    ] {
+        fixture.sheet.write(fixture.mode, mode).unwrap();
+        fixture.sheet.write(owner, selected_owner).unwrap();
+        fixture.sheet.propagate().unwrap();
+        assert_eq!(*fixture.sheet.read::<f64>(output).unwrap(), expected);
+        assert_eq!(
+            fixture.sheet.selected_method(shared).is_some(),
+            expected == 99.0
+        );
+    }
+}
+
+/// Defers a failing future branch until dependency-ordered guards activate it.
+#[test]
+fn unselected_future_branch_does_not_evaluate_failing_method() {
+    let mut fixture = affine_guard_fixture(true, 13.0);
+    let output = fixture.sheet.add_cell(0.0_f64);
+    let failing = fixture
+        .sheet
+        .add_relationship(vec![Method::from_fn_1_1(
+            fixture.a,
+            output,
+            |_: &f64| -> anyhow::Result<f64> { Err(anyhow::anyhow!("selected future branch")) },
+        )])
+        .unwrap();
+    fixture
+        .sheet
+        .add_conditional(
+            MatchExpr::cell(fixture.result),
+            vec![(vec![2.0_f64], vec![failing])],
+            vec![],
+        )
+        .unwrap();
+    fixture.sheet.propagate().unwrap();
+    assert_eq!(*fixture.sheet.read::<f64>(output).unwrap(), 0.0);
+    fixture.sheet.write(fixture.mode, 1_i32).unwrap();
+    assert!(matches!(
+        fixture.sheet.propagate(),
+        Err(Error::MethodFailed { sites, .. }) if sites == [ErrorSite::Method(failing, 0)]
+    ));
+}
+
+/// Settles keyed and default zero-input producers before their downstream guards.
+#[test]
+fn constant_conditional_producers_settle_before_downstream_guards() {
+    for downstream_first in [false, true] {
+        for use_default in [false, true] {
+            let mut sheet = Sheet::new();
+            let input = sheet.add_cell(13_i32);
+            let a = sheet.add_cell(11_i32);
+            let value = sheet.add_cell(2_i32);
+            let result = sheet.add_cell(0_i32);
+            let force = sheet
+                .add_relationship(vec![Method::from_fn_1_1(input, a, |v: &i32| Ok(*v))])
+                .unwrap();
+            let selected = sheet
+                .add_relationship(vec![Method::from_fn_1_1(value, result, |v: &i32| Ok(*v))])
+                .unwrap();
+            for downstream in [downstream_first, !downstream_first] {
+                if downstream {
+                    sheet
+                        .add_conditional(
+                            MatchExpr::cell(a),
+                            vec![(vec![13_i32], vec![selected])],
+                            vec![],
+                        )
+                        .unwrap();
+                } else {
+                    sheet
+                        .add_conditional(
+                            MatchExpr::new(
+                                vec![],
+                                vec![],
+                                std::any::TypeId::of::<i32>(),
+                                |a, b| a.downcast_ref::<i32>() == b.downcast_ref::<i32>(),
+                                |_| Ok(Box::new(1_i32)),
+                            ),
+                            if use_default {
+                                vec![]
+                            } else {
+                                vec![(vec![1_i32], vec![force])]
+                            },
+                            if use_default { vec![force] } else { vec![] },
+                        )
+                        .unwrap();
+                }
+            }
+            for _ in 0..2 {
+                sheet.propagate().unwrap();
+                assert_eq!(*sheet.read::<i32>(a).unwrap(), 13);
+                assert_eq!(*sheet.read::<i32>(result).unwrap(), 2);
+                assert_eq!(*sheet.source::<i32>(a).unwrap(), 11);
+                assert_eq!(sheet.selected_method(selected), Some(0));
+            }
+        }
+    }
+}
+
 /// Builds an area Out with editable dimensions and a dynamic maximum-area requirement.
 fn sheet_with_area_output() -> (Sheet, CellId, CellId, CellId, CellId) {
     let mut sheet = Sheet::new();
@@ -1113,8 +1463,8 @@ fn guard_prerequisite_values_select_the_matching_branch() {
 }
 
 #[test]
-/// Returns a conflict for incompatible guard assignments.
-fn incompatible_guard_assignment_returns_conflict() {
+/// Resolves a guard after its upstream conditional selects a competing producer.
+fn upstream_conditional_settles_competing_guard_assignment() {
     let mut sheet = Sheet::new();
     let mode = sheet.add_cell(false);
     let guard = sheet.add_cell(false);
@@ -1155,20 +1505,17 @@ fn incompatible_guard_assignment_returns_conflict() {
         .unwrap();
     sheet.write(mode, true).unwrap();
 
-    let error = sheet.propagate().unwrap_err();
-
-    assert!(matches!(
-        error,
-        Error::Conflict { ref sites }
-            if sites.contains(&ErrorSite::Relationship(shared))
-                && sites.contains(&ErrorSite::Relationship(competing))
-                && sites.contains(&ErrorSite::Cell(guard))
-    ));
+    sheet.propagate().unwrap();
+    assert!(*sheet.read::<bool>(guard).unwrap());
+    assert!(*sheet.read::<bool>(selected_output).unwrap());
+    assert_eq!(sheet.selected_method(shared), Some(1));
+    assert_eq!(sheet.selected_method(competing), Some(0));
+    assert_eq!(sheet.selected_method(selected_branch), Some(0));
 }
 
 #[test]
-/// Returns a conflict when a previously forced guard source is released incompatibly.
-fn incompatible_guard_assignment_returns_conflict_after_conditional_force() {
+/// Settles a guard's upstream assignment after releasing a previously forced source.
+fn upstream_guard_assignment_settles_after_conditional_release() {
     let mut sheet = Sheet::new();
     let release = sheet.add_cell(false);
     let mode = sheet.add_cell(false);
@@ -1230,19 +1577,17 @@ fn incompatible_guard_assignment_returns_conflict_after_conditional_force() {
     sheet.validate().unwrap();
     sheet.write(release, false).unwrap();
 
-    let error = sheet.propagate().unwrap_err();
-    assert!(matches!(
-        error,
-        Error::Conflict { ref sites }
-            if sites.contains(&ErrorSite::Relationship(shared))
-                && sites.contains(&ErrorSite::Relationship(competing))
-                && sites.contains(&ErrorSite::Cell(guard))
-    ));
+    sheet.propagate().unwrap();
+    assert!(*sheet.read::<bool>(guard).unwrap());
+    assert!(*sheet.read::<bool>(selected_output).unwrap());
+    assert_eq!(sheet.selected_method(shared), Some(1));
+    assert_eq!(sheet.selected_method(competing), Some(0));
+    assert_eq!(sheet.selected_method(force_mode), None);
 }
 
 #[test]
-/// Returns a conflict when a staged guard method's input producer changes.
-fn changed_guard_method_input_producer_returns_conflict() {
+/// Evaluates a guard after an upstream conditional replaces its input producer.
+fn upstream_input_producer_settles_before_guard() {
     let mut sheet = Sheet::new();
     let mode = sheet.add_cell(false);
     let guard = sheet.add_cell(false);
@@ -1282,20 +1627,18 @@ fn changed_guard_method_input_producer_returns_conflict() {
         .unwrap();
     sheet.write(mode, true).unwrap();
 
-    let error = sheet.propagate().unwrap_err();
-
-    assert!(matches!(
-        error,
-        Error::Conflict { ref sites }
-            if sites.contains(&ErrorSite::Relationship(prerequisite))
-                && sites.contains(&ErrorSite::Relationship(new_mode_producer))
-                && sites.contains(&ErrorSite::Cell(mode))
-    ));
+    sheet.propagate().unwrap();
+    assert!(!*sheet.read::<bool>(mode).unwrap());
+    assert!(!*sheet.read::<bool>(guard).unwrap());
+    assert!(!*sheet.read::<bool>(selected_output).unwrap());
+    assert_eq!(sheet.selected_method(prerequisite), Some(0));
+    assert_eq!(sheet.selected_method(new_mode_producer), Some(0));
+    assert_eq!(sheet.selected_method(selected_branch), None);
 }
 
 #[test]
-/// Returns a conflict when a filter-argument producer changes.
-fn changed_filter_argument_producer_returns_conflict() {
+/// Resolves a filter argument's conditional producer before reading its guard.
+fn upstream_filter_argument_producer_settles_before_guard() {
     let mut sheet = Sheet::new();
     let switch = sheet.add_cell(true);
     let bound = sheet.add_cell(3_i32);
@@ -1340,15 +1683,12 @@ fn changed_filter_argument_producer_returns_conflict() {
     assert!(!sheet.changed().collect::<Vec<_>>().is_empty());
 
     sheet.write(switch, true).unwrap();
-    let error = sheet.propagate().unwrap_err();
-
-    assert!(matches!(
-        error,
-        Error::Conflict { ref sites }
-            if sites.contains(&ErrorSite::Relationship(new_bound_producer))
-                && sites.contains(&ErrorSite::Cell(guard))
-                && sites.contains(&ErrorSite::Cell(bound))
-    ));
+    sheet.propagate().unwrap();
+    assert_eq!(*sheet.read::<i32>(bound).unwrap(), 5);
+    assert_eq!(*sheet.read::<i32>(guard).unwrap(), 5);
+    assert!(!*sheet.read::<bool>(branch_output).unwrap());
+    assert_eq!(sheet.selected_method(new_bound_producer), Some(0));
+    assert_eq!(sheet.selected_method(guard_branch), None);
 }
 
 #[test]

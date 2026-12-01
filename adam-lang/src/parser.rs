@@ -2197,6 +2197,67 @@ mod tests {
         assert_eq!(*sheet.read::<f64>(f).unwrap(), 30.0);
     }
 
+    /// Preserves aspirations while downstream authored guards follow upstream forcing.
+    #[test]
+    fn conditional_chain_observes_forced_effective_values() {
+        let mut sheet = parser()
+            .parse_str(
+                r#"sheet guard_example {
+    cell mode: i32 = 0;
+    cell forced_value: f64 = 13.0;
+    cell guard: f64 = 22.0;
+    cell a: f64 = 11.0;
+    cell result: f64 = 0.0;
+
+    relationship {
+        guard := a + 100.0;
+        a := guard - 100.0;
+    }
+
+    conditional mode {
+        1i32 => {
+            relationship { a := forced_value; }
+        }
+    }
+
+    conditional guard {
+        111.0 => {
+            relationship { result := 1.0; }
+        }
+        113.0 => {
+            relationship { result := 2.0; }
+        }
+    }
+}"#,
+            )
+            .unwrap();
+        let mode = sheet.cell_names["mode"].0;
+        let a = sheet.cell_names["a"].0;
+        let guard = sheet.cell_names["guard"].0;
+        let result = sheet.cell_names["result"].0;
+        sheet.write(guard, 22.0_f64).unwrap();
+        sheet.write(a, 11.0_f64).unwrap();
+        for (value, expected) in [
+            (0_i32, (11.0, 111.0, 1.0)),
+            (1, (13.0, 113.0, 2.0)),
+            (0, (11.0, 111.0, 1.0)),
+            (1, (13.0, 113.0, 2.0)),
+            (0, (11.0, 111.0, 1.0)),
+        ] {
+            sheet.write(mode, value).unwrap();
+            sheet.propagate().unwrap();
+            assert_eq!(
+                (
+                    *sheet.read::<f64>(a).unwrap(),
+                    *sheet.read::<f64>(guard).unwrap(),
+                    *sheet.read::<f64>(result).unwrap(),
+                ),
+                expected
+            );
+            assert_eq!(*sheet.source::<f64>(a).unwrap(), 11.0);
+        }
+    }
+
     /// Rejects a conditional-arm binding outside a relationship block.
     #[test]
     fn conditional_branch_bare_binding_without_relationship_wrapper_is_error() {

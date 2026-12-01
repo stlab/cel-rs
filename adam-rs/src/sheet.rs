@@ -186,8 +186,8 @@ pub struct Sheet {
     last_plan: Option<Rc<PreparedPlan>>,
     /// Number of cells with a priority retained through conditional forcing.
     remembered_strength_count: usize,
-    /// Eligible prepared unconditional plan, independent of the display snapshot.
-    pre_plan_cache: Option<CachedPlan>,
+    /// Eligible prerequisite plans in validated guard-batch order.
+    pre_plan_caches: Vec<Option<CachedPlan>>,
     /// Eligible prepared final active plan, independent of the unconditional plan.
     main_plan_cache: Option<CachedPlan>,
     /// Ordered method signatures retained until the graph structure changes.
@@ -214,8 +214,8 @@ pub struct Sheet {
     /// invalidation, matching every other per-cell set/map `Sheet` already maintains
     /// for its own lifetime.
     filter_dependents: HashMap<CellId, Vec<CellId>>,
-    /// Whether static guard independence has been validated for the current structure.
-    guard_independent: bool,
+    /// Validated conditional batches for the current dependency structure.
+    guard_schedule: Option<Rc<dependency::GuardSchedule>>,
 }
 
 /// A conditional's evaluated match value: borrowed (existing cell, no allocation) or owned
@@ -365,7 +365,7 @@ impl Sheet {
             next_strength: 0,
             last_plan: None,
             remembered_strength_count: 0,
-            pre_plan_cache: None,
+            pre_plan_caches: Vec::new(),
             main_plan_cache: None,
             seed_signatures: None,
             #[cfg(test)]
@@ -376,7 +376,7 @@ impl Sheet {
             last_requirement_violations: HashMap::new(),
             last_filter_violations: HashMap::new(),
             filter_dependents: HashMap::new(),
-            guard_independent: true,
+            guard_schedule: None,
         }
     }
 
@@ -396,6 +396,7 @@ impl Sheet {
     /// # Examples
     /// See the [graph example](crate::sheet).
     pub fn add_cell<T: Any + PartialEq + 'static>(&mut self, value: T) -> CellId {
+        self.guard_schedule = None;
         self.invalidate_prepared_plans();
         self.next_strength += 1;
         let strength = self.next_strength | (1u64 << 63);
@@ -623,7 +624,7 @@ impl Sheet {
             }
         }
 
-        self.guard_independent = false;
+        self.guard_schedule = None;
         Ok(rel_id)
     }
 
@@ -636,6 +637,8 @@ impl Sheet {
     /// set for `propagate`. Branches are evaluated in definition order; first match wins.
     /// `default` holds relationships activated when no branch matches; pass an empty `Vec`
     /// for no default.
+    /// Multiple conditionals may activate the same relationship; it remains active while
+    /// any owner selects it.
     ///
     /// # Errors
     ///
@@ -644,7 +647,7 @@ impl Sheet {
     ///   type doesn't match the expression's declared type for that input.
     /// - `Error::InvalidConditional` — the match subject's output type does not match `T`;
     ///   a referenced relationship does not exist; a relationship already appears in
-    ///   another conditional branch; or a branch has no keys.
+    ///   another branch or default in this call; or a branch has no keys.
     /// - `Error::InvalidCellKind` — a referenced relationship is a fixed `Out` writer.
     ///
     /// Guard independence is checked by [`Sheet::validate`] and by [`Sheet::propagate`],
@@ -710,11 +713,6 @@ impl Sheet {
                     sites: vec![ErrorSite::Relationship(rel_id), ErrorSite::Cell(*output)],
                 });
             }
-            if self.conditional_relationships.contains(&rel_id) {
-                return Err(Error::InvalidConditional {
-                    sites: vec![ErrorSite::Relationship(rel_id)],
-                });
-            }
         }
 
         // Validate branch keys are non-empty.
@@ -759,7 +757,7 @@ impl Sheet {
             default,
         });
 
-        self.guard_independent = false;
+        self.guard_schedule = None;
         Ok(id)
     }
 
@@ -966,7 +964,7 @@ impl Sheet {
             self.filter_dependents.entry(arg).or_default().push(cell);
         }
         self.cells[cell].filter = Some(filter.0);
-        self.guard_independent = false;
+        self.guard_schedule = None;
         Ok(())
     }
 
@@ -1526,18 +1524,31 @@ impl Sheet {
     /// ```
     ///
     /// - Complexity: O(1) when no structural mutation has happened since the last
-    ///   successful validation; otherwise O(V + E), where V is the number of cells and
-    ///   E is the number of static method and guard edges.
+    ///   successful validation; otherwise expected O(V + E + C + I) time and space,
+    ///   where V counts cells, E static method and guard edges, C conditionals, and
+    ///   I their declared match inputs.
     pub fn validate(&mut self) -> Result<(), Error> {
-        if self.guard_independent {
+        if self.guard_schedule.is_some() {
             return Ok(());
         }
-        if let Some(path) = self.guard_violation() {
-            return Err(Error::DependencyCycle {
-                sites: path.into_sites(),
-            });
-        }
-        self.guard_independent = true;
+        let schedule =
+            self.analyze_guard_dependencies()
+                .map_err(|path| Error::DependencyCycle {
+                    sites: path.into_sites(),
+                })?;
+        debug_assert_eq!(
+            schedule
+                .batches
+                .iter()
+                .map(|batch| batch.conditionals.len())
+                .sum::<usize>(),
+            self.conditionals.len()
+        );
+        debug_assert!(schedule.batches.iter().all(|batch| {
+            !batch.conditionals.is_empty()
+                && batch.inputs.iter().all(|id| self.cells.contains_key(*id))
+        }));
+        self.guard_schedule = Some(Rc::new(schedule));
         Ok(())
     }
 
@@ -1660,27 +1671,27 @@ impl Sheet {
         }
     }
 
-    /// Builds the active relationship set against staged propagation state.
+    /// Adds a batch's selected relationships to the active set.
     ///
     /// Every conditional reads `stage`'s writes first and otherwise falls back to cell
     /// `source` values rather than any live
     /// `derived` override already present on the sheet.
     ///
+    /// - Complexity: O(I + K + R), for declared match inputs I, tested keys K, and
+    ///   selected relationships R, plus match callback and equality costs.
+    ///
     /// # Errors
     ///
     /// - `Error::MethodFailed` — an expression-sourced conditional's function returned an
     ///   error.
-    fn build_active_set_staged(
+    fn activate_conditional_batch(
         &self,
+        conditionals: &[ConditionalId],
         stage: &PropagationStage,
-    ) -> Result<HashSet<RelationshipId>, Error> {
-        let mut active: HashSet<RelationshipId> = self
-            .relationships
-            .keys()
-            .filter(|id| !self.conditional_relationships.contains(id))
-            .collect();
-
-        for (id, cond) in &self.conditionals {
+        active: &mut HashSet<RelationshipId>,
+    ) -> Result<(), Error> {
+        for &id in conditionals {
+            let cond = &self.conditionals[id];
             let value = self.evaluate_match_source_staged(id, cond, stage)?;
             let value_ref = value.as_dyn();
             let eq_fn = self.match_eq_fn(cond);
@@ -1702,7 +1713,7 @@ impl Sheet {
             }
         }
 
-        Ok(active)
+        Ok(())
     }
 
     /// Records the actual dependency producers and write classifications for `plan`.
@@ -2093,24 +2104,28 @@ impl Sheet {
     /// cell values and diagnostics. The phases below describe the current algorithm,
     /// not a callback invocation contract.
     ///
-    /// Retains at most one prepared unconditional plan and one prepared main plan,
+    /// Retains one prepared plan per guard batch and one prepared main plan,
     /// each with its own released sources and active relationships. Successful writes
     /// to released sources preserve that phase's eligibility; writes to claimed cells
     /// (including self-referencing claimants) discard it. Filter reclamps do not claim
-    /// released sources. Actual structural mutations discard both entries.
+    /// released sources. Actual structural mutations discard every entry and the
+    /// validated guard schedule.
     /// Prepared plans retain structural seed recipes, not values from earlier calls.
     ///
     /// **Phase 0 — Staging:** propagation starts from each cell's source value, excluding
     /// every derived override from the previous round, but does not mutate live cells.
     ///
-    /// **Phase 1 — Pre-plan:** when conditionals exist, an eligible prepared unconditional
-    /// plan is obtained or a new one is prepared. Its selected guard-prerequisite cone
-    /// executes so derived guard values are current before branch evaluation.
+    /// **Phase 1 — Guard prerequisites:** conditionals follow a validated dependency
+    /// schedule, independent of registration order. Each batch obtains a prepared plan
+    /// under the branches selected by earlier batches. Only its selected input cone
+    /// executes, so guards read upstream forced effective values, not source aspirations.
     /// Unrelated filters remain deferred until the final active plan, after the relationships
     /// that produce their arguments.
     ///
-    /// **Phase 2 — Conditional evaluation:** each conditional's match cell value is
-    /// read and compared against branch keys; the active relationship set is built.
+    /// **Phase 2 — Conditional evaluation:** each batch's settled match values select
+    /// branches whose relationships join the active set. Phases 1 and 2 repeat for each
+    /// batch; independent conditionals share a batch. Shared relationships remain active
+    /// when any owner selects them. Guard decisions never persist across propagation calls.
     ///
     /// **Phase 3 — General plan:** an eligible prepared main plan is obtained for the active
     /// set, or the Adam algorithm selects and prepares a new one. Seed-cycle
@@ -2152,6 +2167,10 @@ impl Sheet {
     ///   Current strength gates and local sibling sorts still run (O(S log S) comparisons
     ///   for S siblings, with structural signature comparison costs). Fresh staged
     ///   execution, seed evaluation, commit, and diagnostics retain their costs.
+    ///   B guard batches require B prerequisite plans plus the final plan; preparation
+    ///   and active-set comparisons apply to each phase. Cached artifacts can occupy
+    ///   O((B + 1)A) space for maximum single-plan artifact size A. Structural schedule
+    ///   analysis takes O(V + E + N + I) time and space for N conditionals and I match inputs.
     ///   Discarding final owners of prepared artifacts of total size A can take O(A).
     ///
     /// # Errors
@@ -2167,11 +2186,11 @@ impl Sheet {
     /// - `Error::TypeMismatch` — a method output's runtime type does not match the
     ///   cell's registered type.
     pub fn propagate(&mut self) -> Result<(), Error> {
-        let mut pre = self.pre_plan_cache.take();
+        let mut pre = std::mem::take(&mut self.pre_plan_caches);
         let mut main = self.main_plan_cache.take();
         let result = self.propagate_with_caches(&mut pre, &mut main);
         if result.is_ok() {
-            self.pre_plan_cache = pre;
+            self.pre_plan_caches = pre;
             self.main_plan_cache = main;
         }
         result
@@ -2964,7 +2983,7 @@ mod tests {
     }
 
     #[test]
-    /// Checks duplicate conditional ownership rejection and its relationship site.
+    /// Checks duplicate relationships within one conditional and their diagnostic site.
     fn invalid_conditional_duplicate_relationship_names_that_relationship() {
         let mut sheet = Sheet::new();
         let a = sheet.add_cell(0_i32);
@@ -2972,19 +2991,10 @@ mod tests {
         let dup_rel = sheet
             .add_relationship(vec![Method::from_fn_1_1(a, b, |x: &i32| Ok(*x))])
             .unwrap();
-        // Add dup_rel to the first conditional.
-        sheet
-            .add_conditional(
-                MatchExpr::cell(a),
-                vec![(vec![0_i32], vec![dup_rel])],
-                vec![],
-            )
-            .unwrap();
-        // Try to add the same relationship to a second conditional.
         let result = sheet.add_conditional(
             MatchExpr::cell(a),
-            vec![(vec![1_i32], vec![dup_rel])],
-            vec![],
+            vec![(vec![0_i32], vec![dup_rel])],
+            vec![dup_rel],
         );
         let err = result.unwrap_err();
         assert!(matches!(err, Error::InvalidConditional { .. }));

@@ -2,8 +2,11 @@
 //!
 //! Propagation takes eligibility out of the sheet, borrows prepared artifacts while
 //! staging fresh values, and restores eligibility only on success. Structural mutations
-//! drop both entries and shared signatures; writes independently drop claiming phases.
-//! The last successful prepared snapshot remains available for display through either.
+//! drop all entries and shared signatures; writes independently drop claiming phases.
+//! Each guard batch stages its input cone before activating branches; later batches
+//! observe those effective values. All phases share one value stage and seed cache,
+//! but only immutable preparation survives a successful propagation.
+//! The last successful prepared snapshot remains available for display after invalidation.
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -19,10 +22,11 @@ use crate::{CellId, Error, ErrorSite, FilterViolation, RelationshipId, Requireme
 
 use super::{PlanProvenance, PropagationStage, Sheet};
 
-/// Identifies the independent unconditional and final-active planning phases.
+/// Identifies the unconditional, partially activated, and final planning phases.
 #[derive(Clone, Copy)]
 enum PlanPhase {
     Unconditional,
+    Conditional,
     Main,
 }
 
@@ -37,6 +41,7 @@ pub(super) struct PreparedPlan {
     pub(super) certificate: SourceCertificate,
     pub(super) provenance: PlanProvenance,
     prerequisite_steps: Vec<PlanStep>,
+    prerequisite_inputs: Option<Vec<CellId>>,
     seeds: SeedRecipes,
     signatures: Rc<SeedSignatures>,
     diagnostic_outputs: HashSet<CellId>,
@@ -64,7 +69,7 @@ impl Sheet {
     ///
     /// - Complexity: O(A) when the final owner drops prepared artifacts of total size A.
     pub(super) fn invalidate_prepared_plans(&mut self) {
-        self.pre_plan_cache = None;
+        self.pre_plan_caches.clear();
         self.main_plan_cache = None;
         self.seed_signatures = None;
     }
@@ -74,11 +79,15 @@ impl Sheet {
     /// Released-source promotion preserves certificates without a priority scan.
     ///
     /// - Precondition: `cell` is a live, writeable cell with a validated value type.
-    /// - Complexity: Expected O(1) membership work, plus O(A) for dropped artifacts.
+    /// - Complexity: Expected O(B) membership work for B phases, plus O(A) for dropped artifacts.
     pub(super) fn invalidate_after_write(&mut self, cell: CellId) {
         debug_assert!(self.cells.contains_key(cell));
         debug_assert_ne!(self.cells[cell].kind, crate::cell::CellKind::Out);
-        for cache in [&mut self.pre_plan_cache, &mut self.main_plan_cache] {
+        for cache in self
+            .pre_plan_caches
+            .iter_mut()
+            .chain(std::iter::once(&mut self.main_plan_cache))
+        {
             if cache
                 .as_ref()
                 .is_some_and(|entry| !entry.prepared.certificate.is_released(cell))
@@ -119,14 +128,15 @@ impl Sheet {
         changed
     }
 
-    /// Acquires a phase plan, preparing only on active-set or certificate misses.
+    /// Acquires a phase plan, preparing on active-set, input-frontier, or certificate misses.
     ///
     /// - Precondition: `active` contains only live relationship IDs.
     /// - Precondition: `cache` belongs to `phase` and the unchanged current structure.
     /// - Postcondition: returns an immutable prepared plan for `active`.
-    /// - Complexity: Hits take expected O(R) active-set comparison and O(C) only for a
+    /// - Complexity: Hits take expected O(R + I) comparison for R active relationships
+    ///   and I prerequisite inputs, and O(C) only for a
     ///   pending certificate scan. Misses add planner, provenance, guard-cone, seed-recipe,
-    ///   and O(M · K) signature work; R is active relationships, C cells, M methods,
+    ///   and O(M · K) signature work; C counts cells, M methods,
     ///   and K maximum referenced cells per method.
     ///
     /// # Errors
@@ -137,18 +147,22 @@ impl Sheet {
         cache: &mut Option<CachedPlan>,
         active: &HashSet<RelationshipId>,
         phase: PlanPhase,
+        inputs: Option<&[CellId]>,
     ) -> Result<(Rc<PreparedPlan>, PriorityPolicy), Error> {
         debug_assert!(active.iter().all(|id| self.relationships.contains_key(*id)));
+        debug_assert_eq!(matches!(phase, PlanPhase::Main), inputs.is_none());
         let priority_policy = if self.remembered_strength_count > 0 {
             match phase {
                 PlanPhase::Unconditional => PriorityPolicy::Remembered,
-                PlanPhase::Main => PriorityPolicy::RememberedUnlessForced,
+                PlanPhase::Conditional | PlanPhase::Main => PriorityPolicy::RememberedUnlessForced,
             }
         } else {
             PriorityPolicy::Current
         };
         let reusable = cache.as_mut().is_some_and(|entry| {
-            if entry.prepared.active != *active {
+            if entry.prepared.active != *active
+                || entry.prepared.prerequisite_inputs.as_deref() != inputs
+            {
                 return false;
             }
             if entry.needs_certificate_check {
@@ -180,7 +194,9 @@ impl Sheet {
         if !reusable {
             #[cfg(test)]
             match phase {
-                PlanPhase::Unconditional => self.reuse_stats.pre_plans += 1,
+                PlanPhase::Unconditional | PlanPhase::Conditional => {
+                    self.reuse_stats.pre_plans += 1
+                }
                 PlanPhase::Main => self.reuse_stats.main_plans += 1,
             }
             let plan = match priority_policy {
@@ -211,12 +227,12 @@ impl Sheet {
             let certificate =
                 SourceCertificate::new(&self.cells, &plan.elimination_order, released);
             let provenance = self.plan_provenance(&plan);
-            let prerequisite_steps = match phase {
-                PlanPhase::Unconditional => self.guard_prerequisite_steps(&plan.execution_order)?,
-                PlanPhase::Main => Vec::new(),
+            let prerequisite_steps = match inputs {
+                Some(inputs) => self.guard_prerequisite_steps(&plan.execution_order, inputs)?,
+                None => Vec::new(),
             };
             let seed_steps = match phase {
-                PlanPhase::Unconditional => &prerequisite_steps,
+                PlanPhase::Unconditional | PlanPhase::Conditional => &prerequisite_steps,
                 PlanPhase::Main => &plan.execution_order,
             };
             let seeds = SeedRecipes::new(
@@ -243,6 +259,7 @@ impl Sheet {
                     certificate,
                     provenance,
                     prerequisite_steps,
+                    prerequisite_inputs: inputs.map(<[CellId]>::to_vec),
                     seeds,
                     signatures,
                     diagnostic_outputs: claimed,
@@ -272,7 +289,7 @@ impl Sheet {
     /// with the same commit boundary as [`Sheet::propagate`].
     pub(super) fn propagate_with_caches(
         &mut self,
-        pre: &mut Option<CachedPlan>,
+        pre: &mut Vec<Option<CachedPlan>>,
         main: &mut Option<CachedPlan>,
     ) -> Result<(), Error> {
         self.validate()?;
@@ -281,16 +298,25 @@ impl Sheet {
         let mut source_filter_violations = Vec::new();
         let mut seed_evaluation_cache = SeedEvaluationCache::default();
 
-        let pre_plan = if self.conditionals.is_empty() {
-            None
-        } else {
-            let active = self
-                .relationships
-                .keys()
-                .filter(|id| !self.conditional_relationships.contains(id))
-                .collect();
+        let schedule = Rc::clone(
+            self.guard_schedule
+                .as_ref()
+                .expect("validated schedule exists"),
+        );
+        pre.resize_with(schedule.batches.len(), || None);
+        let mut active = self
+            .relationships
+            .keys()
+            .filter(|id| !self.conditional_relationships.contains(id))
+            .collect();
+        for (index, batch) in schedule.batches.iter().enumerate() {
+            let phase = if index == 0 {
+                PlanPhase::Unconditional
+            } else {
+                PlanPhase::Conditional
+            };
             let (prepared, priority_policy) =
-                self.acquire_prepared_plan(pre, &active, PlanPhase::Unconditional)?;
+                self.acquire_prepared_plan(&mut pre[index], &active, phase, Some(&batch.inputs))?;
             let seeds = {
                 let source = |id| stage.seed_source(&self.cells, id);
                 match priority_policy {
@@ -331,13 +357,13 @@ impl Sheet {
                 &mut stage,
                 &mut source_filter_violations,
             )?;
-            Some(prepared)
-        };
+            self.activate_conditional_batch(&batch.conditionals, &stage, &mut active)?;
+        }
 
-        let active = self.build_active_set_staged(&stage)?;
         let (prepared, priority_policy) =
-            self.acquire_prepared_plan(main, &active, PlanPhase::Main)?;
-        if let Some(prepared_pre) = &pre_plan {
+            self.acquire_prepared_plan(main, &active, PlanPhase::Main, None)?;
+        for entry in pre.iter().flatten() {
+            let prepared_pre = &entry.prepared;
             for &step in &prepared_pre.prerequisite_steps {
                 if !self.prerequisite_step_is_compatible(
                     &prepared_pre.provenance,
@@ -392,10 +418,11 @@ impl Sheet {
         )?;
 
         let previously_derived = self.commit_stage(stage);
-        let previous_forced = pre_plan
-            .as_ref()
+        let previous_forced = pre
+            .first()
+            .and_then(Option::as_ref)
             .map_or(&prepared.plan.forced_outputs, |plan| {
-                &plan.plan.forced_outputs
+                &plan.prepared.plan.forced_outputs
             });
         let priorities_changed =
             self.update_remembered_strengths(previous_forced, &prepared.plan.forced_outputs);
@@ -465,7 +492,7 @@ impl Sheet {
         self.last_filter_violations = last_filter_violations;
 
         if strengths_changed {
-            for entry in [pre.as_mut(), main.as_mut()].into_iter().flatten() {
+            for entry in pre.iter_mut().chain(std::iter::once(&mut *main)).flatten() {
                 entry.needs_certificate_check = true;
             }
         }
@@ -489,7 +516,7 @@ mod tests {
     /// # Errors
     /// Returns the propagation error without changing its commit boundary.
     fn propagate_forced_replan(sheet: &mut Sheet) -> Result<(), Error> {
-        sheet.pre_plan_cache = None;
+        sheet.pre_plan_caches.clear();
         sheet.main_plan_cache = None;
         sheet.propagate()
     }
@@ -652,6 +679,140 @@ mod tests {
 
     /// One mutation applied identically to both sheets of a parity pair.
     type ParityStep = fn(&mut Sheet, &mut Vec<CellId>);
+
+    /// Builds the upfront affine fixture `[mode, input, a, guard, result, one, two]`.
+    fn scheduled_guard_fixture() -> (Sheet, Vec<CellId>) {
+        let mut sheet = Sheet::new();
+        let mode = sheet.add_cell(0_i32);
+        let input = sheet.add_cell(13_i32);
+        let a = sheet.add_cell(11_i32);
+        let guard = sheet.add_cell(22_i32);
+        let result = sheet.add_cell(0_i32);
+        let one = sheet.add_cell(1_i32);
+        let two = sheet.add_cell(2_i32);
+        sheet
+            .add_relationship(vec![
+                Method::from_fn_1_1(a, guard, |v: &i32| {
+                    v.checked_add(100)
+                        .ok_or_else(|| anyhow::anyhow!("guard overflow"))
+                }),
+                Method::from_fn_1_1(guard, a, |v: &i32| {
+                    v.checked_sub(100)
+                        .ok_or_else(|| anyhow::anyhow!("input overflow"))
+                }),
+            ])
+            .unwrap();
+        let force = sheet
+            .add_relationship(vec![Method::from_fn_1_1(input, a, |v: &i32| Ok(*v))])
+            .unwrap();
+        let first = sheet
+            .add_relationship(vec![Method::from_fn_1_1(one, result, |v: &i32| Ok(*v))])
+            .unwrap();
+        let second = sheet
+            .add_relationship(vec![Method::from_fn_1_1(two, result, |v: &i32| Ok(*v))])
+            .unwrap();
+        sheet
+            .add_conditional(
+                MatchExpr::cell(guard),
+                vec![(vec![111_i32], vec![first]), (vec![113_i32], vec![second])],
+                vec![],
+            )
+            .unwrap();
+        sheet
+            .add_conditional(
+                MatchExpr::cell(mode),
+                vec![(vec![1_i32], vec![force])],
+                vec![],
+            )
+            .unwrap();
+        sheet.write(guard, 22_i32).unwrap();
+        sheet.write(a, 11_i32).unwrap();
+        (sheet, vec![mode, input, a, guard, result, one, two])
+    }
+
+    /// Matches fresh planning through same-value edits, forcing, release, and reactivation.
+    #[test]
+    fn scheduled_guard_lifecycle_matches_fresh_planning() {
+        let (mut automatic, ids) = scheduled_guard_fixture();
+        let (mut forced, other) = scheduled_guard_fixture();
+        for (target, value, expected_guard, expected_result) in [
+            (0, 0_i32, 111, 1),
+            (0, 1, 113, 2),
+            (1, 13, 113, 2),
+            (0, 1, 113, 2),
+            (1, 11, 111, 1),
+            (0, 0, 111, 1),
+            (0, 1, 111, 1),
+            (1, 13, 113, 2),
+            (0, 0, 111, 1),
+            (2, 11, 111, 1),
+            (0, 1, 113, 2),
+            (0, 0, 111, 1),
+        ] {
+            automatic.write(ids[target], value).unwrap();
+            forced.write(other[target], value).unwrap();
+            assert_same_result(&mut automatic, &mut forced);
+            assert_same_snapshot(&automatic, &ids, &forced, &other);
+            assert_eq!(*automatic.read::<i32>(ids[3]).unwrap(), expected_guard);
+            assert_eq!(*automatic.read::<i32>(ids[4]).unwrap(), expected_result);
+            assert_eq!(*automatic.source::<i32>(ids[2]).unwrap(), 11);
+        }
+    }
+
+    /// Reuses scheduled phases independently and shares signatures until structural changes.
+    #[test]
+    fn scheduled_guard_phase_reuse_and_invalidation() {
+        let (mut sheet, ids) = scheduled_guard_fixture();
+        sheet.write(ids[0], 1_i32).unwrap();
+        for _ in 0..3 {
+            sheet.propagate().unwrap();
+        }
+        let settled = sheet.reuse_stats;
+        sheet.write(ids[1], 13_i32).unwrap();
+        sheet.propagate().unwrap();
+        assert_eq!(sheet.reuse_stats, settled);
+        sheet.write(ids[2], 11_i32).unwrap();
+        sheet.propagate().unwrap();
+        assert_eq!(sheet.reuse_stats.pre_plans, settled.pre_plans + 1);
+        assert_eq!(sheet.reuse_stats.main_plans, settled.main_plans + 1);
+        assert_eq!(sheet.reuse_stats.signature_builds, settled.signature_builds);
+        let before = sheet.reuse_stats;
+        sheet.add_cell(0_i32);
+        sheet.propagate().unwrap();
+        assert_eq!(sheet.reuse_stats.pre_plans, before.pre_plans + 2);
+        assert_eq!(sheet.reuse_stats.main_plans, before.main_plans + 1);
+        assert_eq!(
+            sheet.reuse_stats.signature_builds,
+            before.signature_builds + 1
+        );
+    }
+
+    /// Discards all phase eligibility on prerequisite failure without publishing staged values.
+    #[test]
+    fn scheduled_guard_prerequisite_failure_matches_fresh_planning() {
+        let (mut automatic, ids) = scheduled_guard_fixture();
+        let (mut forced, other) = scheduled_guard_fixture();
+        assert_same_result(&mut automatic, &mut forced);
+        for (sheet, cells) in [(&mut automatic, &ids), (&mut forced, &other)] {
+            sheet.write(cells[0], 1_i32).unwrap();
+            sheet.write(cells[1], i32::MAX).unwrap();
+        }
+        let error = automatic.propagate().unwrap_err();
+        let reference = propagate_forced_replan(&mut forced).unwrap_err();
+        assert!(matches!(error, Error::MethodFailed { .. }));
+        assert_eq!(
+            error_sites(&automatic, &error),
+            error_sites(&forced, &reference)
+        );
+        assert_eq!(error.to_string(), reference.to_string());
+        for (sheet, cells) in [(&automatic, &ids), (&forced, &other)] {
+            assert!(sheet.pre_plan_caches.is_empty());
+            assert!(sheet.main_plan_cache.is_none());
+            assert_eq!(*sheet.read::<i32>(cells[2]).unwrap(), 11);
+            assert_eq!(*sheet.read::<i32>(cells[3]).unwrap(), 111);
+            assert!(!sheet.is_forced(cells[2]));
+        }
+    }
 
     /// Builds the reversible fixture `[mode, input, a, b]`.
     ///
@@ -1141,8 +1302,7 @@ mod tests {
         let released = ids[..2]
             .iter()
             .position(|id| {
-                automatic
-                    .pre_plan_cache
+                automatic.pre_plan_caches[0]
                     .as_ref()
                     .unwrap()
                     .prepared
