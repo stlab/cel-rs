@@ -282,7 +282,7 @@ implementation status and add `docs/superpowers/2026-11-30-issue-186-handoff.md`
   Preserve the 12 existing crop/composition tests without changing their fitting
   math or claiming they prove arbitrary containment.
 
-- [ ] **Step 3: Update contracts and the issue handoff.**
+- [x] **Step 3: Update contracts and the issue handoff.**
 
   Document dependency-ordered guard evaluation, schedule/cache invalidation,
   and actual non-constant costs. Retain the provenance safeguard and documented
@@ -290,7 +290,7 @@ implementation status and add `docs/superpowers/2026-11-30-issue-186-handoff.md`
   and any remaining release work in the dated handoff.
   Do not mark the entire v1 milestone complete.
 
-- [ ] **Step 4: Run the repository's complete pre-PR gates.**
+- [x] **Step 4: Run the repository's complete pre-PR gates.**
 
   Verify the task's actual PR snapshot, not an accidental mixture with the
   unrelated dependency edits. If those edits remain, obtain approval for a

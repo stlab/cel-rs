@@ -3,6 +3,8 @@
 This handoff records the solver behavior and verification needed to finish
 [#186](https://github.com/stlab/cel-rs/issues/186). It helps the next contributor
 separate completed solver work from the remaining v1 release work.
+[#299](https://github.com/stlab/cel-rs/pull/299) tracks the final review,
+publication, and merge state.
 
 ## Implemented behavior
 
@@ -48,9 +50,27 @@ The following checks have passed without warnings:
 - `cargo test --locked -p cel-euclid --features adam --test crop_straighten_math --test composition`
   (12 tests)
 
-Full workspace gates and the final independent review remain in progress.
-The user approved a separate clean validation worktree so those gates exclude
-the unrelated dependency edits in the implementation worktree.
+All ten local workspace gates passed on committed snapshot `fe49851` in a
+separate clean validation worktree:
+
+```bash
+cargo fmt --all --check
+cargo build --workspace
+cargo test --workspace
+cargo test --doc --workspace
+cargo clippy --workspace --exclude begin --all-targets -- -D warnings
+cargo clippy -p begin --no-default-features --all-targets -- -D warnings
+cargo clippy -p begin --all-targets -- -D warnings
+cargo clippy -p ez-adam --no-default-features --all-targets -- -D warnings
+cargo clippy -p ez-adam --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --lib --no-deps --workspace
+```
+
+The only warning was Cargo's documented macOS `block v0.1.6`
+future-incompatibility warning for `_NSConcreteStackBlock`, confirmed with
+`cargo report future-incompatibilities --id 1`. The clean snapshot excludes
+the unrelated dependency edits in the implementation worktree. Linux and
+browser-specific CI checks remain GitHub Actions' responsibility.
 
 ## Deliberately separate work
 
@@ -69,5 +89,5 @@ than replacing those algorithms.
 ## Remaining release work
 
 The v1 milestone is not complete. In addition to #298, it still includes
-#155, #175, #239, #258, #259, #274, and #275. Complete the focused #186 PR and its
-checks before selecting the next milestone item.
+#155, #175, #239, #258, #259, #274, and #275. Merge the focused #186 PR only
+after its review and required CI checks pass.

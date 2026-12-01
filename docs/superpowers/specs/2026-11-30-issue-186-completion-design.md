@@ -1,6 +1,8 @@
 # Complete #186 with dependency-ordered conditional evaluation
 
-**Status:** Approved on 2026-11-30; runtime implemented, final verification in progress.
+**Status:** Implemented; all local workspace gates pass. See the
+[handoff](../2026-11-30-issue-186-handoff.md) and
+[#299](https://github.com/stlab/cel-rs/pull/299) for verification and review.
 
 **Issue:** [#186](https://github.com/stlab/cel-rs/issues/186)
 
