@@ -9,31 +9,31 @@ sheet crop_straighten {
         origin: Point2D { x: 0.0, y: 0.0 },
         size: Size2D { width: 100.0, height: 100.0 }
     } require {
-        @valid_image image.is_finite() && image.width > 0.0 && image.height > 0.0
+        image.is_finite() && image.width > 0.0 && image.height > 0.0
             && image.max_x > image.min_x
             && image.max_y > image.min_y
-            && Point2D { x: image.max_x, y: image.max_y }.is_finite();
+            && Point2D { x: image.max_x, y: image.max_y }.is_finite(), valid_image;
     };
     source transform: Transform2D = identity_transform();
     cell crop: Rect = Rect {
         origin: Point2D { x: 0.0, y: 0.0 },
         size: Size2D { width: 100.0, height: 100.0 }
     } require {
-        @positive_effective_crop crop.is_finite() && crop.width > 0.0 && crop.height > 0.0
+        crop.is_finite() && crop.width > 0.0 && crop.height > 0.0
             && crop.max_x > crop.min_x
             && crop.max_y > crop.min_y
-            && Point2D { x: crop.max_x, y: crop.max_y }.is_finite();
+            && Point2D { x: crop.max_x, y: crop.max_y }.is_finite(), positive_effective_crop;
     };
     cell shrink: f64 = 1.0 require {
-        @representable_shrink shrink > 0.0 && shrink <= 1.0
-            && 1.0 / shrink <= 1.7976931348623157e308;
+        shrink > 0.0 && shrink <= 1.0
+            && 1.0 / shrink <= 1.7976931348623157e308, representable_shrink;
     };
     cell precise: bool = true require {
-        @sufficient_fit_and_presentation_precision precise;
+        precise, sufficient_fit_and_presentation_precision;
     };
     // Map the effective crop back onto the unchanged source overlay.
     cell presentation: Transform2D = identity_transform() require {
-        @finite_presentation presentation.is_finite();
+        presentation.is_finite(), finite_presentation;
     };
 
     relationship {
@@ -187,9 +187,9 @@ sheet crop_straighten {
     }
 
     out anchor: Point2D := transform.inverse().transform_point(crop.center()) require {
-        @feasible_anchor anchor.is_finite() && anchor.x > image.min_x && anchor.x < image.max_x
+        anchor.is_finite() && anchor.x > image.min_x && anchor.x < image.max_x
             && anchor.y > image.min_y
-            && anchor.y < image.max_y;
+            && anchor.y < image.max_y, feasible_anchor;
     };
     // Closed-edge coverage, not Euclid's half-open point containment.
     // Use the image coordinate/extent scale for the absolute rounding budget.
@@ -207,6 +207,6 @@ sheet crop_straighten {
                 )
             )
     ) require {
-        @closed_edges coverage;
+        coverage, closed_edges;
     };
 }

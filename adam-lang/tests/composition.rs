@@ -633,7 +633,7 @@ fn composition_diagnostic_output_writer_keeps_definition_span() {
 #[test]
 fn composed_matches_manual_inline() {
     let declarations = "
-        cell small: f64 = 2.0 filter 0.0..=100.0 require { @positive small > 0.0; };
+        cell small: f64 = 2.0 filter 0.0..=100.0 require { small > 0.0, positive; };
         cell large: f64 = 4.0;
         source factor: f64 = 3.0;
         cell product: f64 = 0.0;

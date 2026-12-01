@@ -177,8 +177,8 @@ sheet crop_fit(crop: Rect, image: Rect, transform: Transform2D,
     }
 
     out anchor: Point2D := transform.inverse().transform_point(crop.center()) require {
-        @feasible_anchor anchor.is_finite() && anchor.x > image.min_x && anchor.x < image.max_x
-            && anchor.y > image.min_y && anchor.y < image.max_y;
+        anchor.is_finite() && anchor.x > image.min_x && anchor.x < image.max_x
+            && anchor.y > image.min_y && anchor.y < image.max_y, feasible_anchor;
     };
     out coverage: bool := (|b: Rect, i: Rect, e: f64|
         b.min_x >= i.min_x - e && b.max_x <= i.max_x + e && b.min_y >= i.min_y - e
@@ -194,6 +194,6 @@ sheet crop_fit(crop: Rect, image: Rect, transform: Transform2D,
                 )
             )
     ) require {
-        @closed_edges coverage;
+        coverage, closed_edges;
     };
 }

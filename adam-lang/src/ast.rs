@@ -24,7 +24,7 @@ pub use cel_parser::Comment;
 ///          relationship { result := input; }
 ///      }
 ///      sheet root {
-///          source x: i32 = 1 filter 0..=10 require { @positive x > 0; };
+///          source x: i32 = 1 filter 0..=10 require { x > 0, positive; };
 ///          cell y: i32;
 ///          cell z: i32;
 ///          out pair: (i32, i32) := (x, y);
@@ -615,20 +615,21 @@ pub struct RequireBlock {
     pub span: ExprSpan,
 }
 
-/// `requirement = [ "@" identifier ] expression ";".`
+/// `requirement = expression [ "," identifier ] ";".`
 ///
-/// `name`, when present, is a plain string label passed to `adam_rs::Sheet::add_requirement`,
-/// not a cell reference — it may coincide with a cell name declared elsewhere in the sheet but
-/// doesn't have to.
+/// `name`, when present, is display metadata owned by Adam and embedding hosts in side tables,
+/// not a cell reference or runtime identity. Checking requires labels to be unique within their
+/// owning declaration; they may coincide with cell names. `adam-rs` identifies requirements by
+/// `RequirementId`.
 ///
 /// # Examples
 ///
 /// See [`Module`] for an explicitly labeled Boolean requirement.
 #[derive(Debug, Clone)]
 pub struct RequirementDecl {
-    /// The requirement's declared label, if the `@identifier` marker was present.
+    /// The requirement's explicit suffix label, if present.
     pub name: Option<String>,
-    /// The `@identifier` marker's span, if present.
+    /// The suffix identifier's span, if present.
     pub name_span: Option<ExprSpan>,
     /// The parsed requirement body expression; must type-check as `bool`.
     pub body: cel_parser::Expr,
@@ -642,7 +643,7 @@ pub struct RequirementDecl {
     /// Whether a blank line preceded this requirement, if recovered by
     /// [`crate::trivia::attach_trivia`].
     pub blank_line_before: bool,
-    /// The span of the whole `[ "@" identifier ] expr;` declaration.
+    /// The span of the whole `expression [ "," identifier ] ";"` declaration.
     pub span: ExprSpan,
 }
 

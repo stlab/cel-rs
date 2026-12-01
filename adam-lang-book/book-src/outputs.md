@@ -5,7 +5,7 @@
 ```text
 out_decl    = "out" identifier [ ":" type_expr ] ":=" expression
                [ cell_filter ] [ "require" "{" { requirement } "}" ] ";".
-requirement = [ "@" identifier ] expression ";".
+requirement = expression [ "," identifier ] ";".
 ```
 
 An `out` declares a cell computed by one expression, with
@@ -49,7 +49,11 @@ a previously computed result.
 A failed requirement does not stop resolution or prevent a cell's value from being
 computed and read. Hosts can query failures through the
 [embedding API](reference.md#the-host-embedding-api).
-The optional `@name` identifies a requirement for reporting; it is not a cell reference.
+An optional comma and identifier after the predicate supply a display label, for
+example `area <= 300, not_too_big;`. A label is not a cell reference or runtime
+identity. Explicit labels must be unique within their declaration; different
+declarations can reuse them. Unlabelled requirements have no synthetic name.
+Labels follow Adam's identifier rules and do not accept string literals.
 
 ## Multiple requirements
 

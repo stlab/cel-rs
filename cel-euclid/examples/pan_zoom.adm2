@@ -6,7 +6,7 @@ sheet pan_zoom {
         size: Size2D { width: 100.0, height: 100.0 }
     };
     source viewport: Size2D = Size2D { width: 200.0, height: 200.0 } require {
-        @nonzero_viewport viewport.is_finite() && viewport.width > 0.0 && viewport.height > 0.0;
+        viewport.is_finite() && viewport.width > 0.0 && viewport.height > 0.0, nonzero_viewport;
     };
     out bounds: Rect := if content.width > 0.0 && content.height > 0.0 { content } else {
         Rect { origin: Point2D { x: 0.0, y: 0.0 }, size: viewport }

@@ -3,9 +3,9 @@ sheet unselected {
 }
 
 sheet demo {
-    cell width: f64 = 4.0 require { @positive_width width > 0.0; };
+    cell width: f64 = 4.0 require { width > 0.0, positive_width; };
     source height: f64 = 3.0;
-    cell area: f64 = 12.0 require { @area_limit area <= 100.0; };
+    cell area: f64 = 12.0 require { area <= 100.0, area_limit; };
     source rectangle: bool = true;
     source ceiling: i32 = 10;
     cell limited: i32 = 5 filter 0..=ceiling;

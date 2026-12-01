@@ -455,7 +455,7 @@ fn false_requirement_restores_accepted_history_once() {
             let observed = calls.clone();
             let owner = SheetOwner::new(Rc::new(move || {
                 observed.set(observed.get() + 1);
-                build_sheet("sheet s { source x: i32 = 1; source valid: bool = true require { @limit x < 10; }; }", "require.adm2")
+                build_sheet("sheet s { source x: i32 = 1; source valid: bool = true require { x < 10, limit; }; }", "require.adm2")
             }), "require/v1".into()).unwrap();
             let sheet = SheetHandle::from_owner(owner, EventHandler::new(sheet_outcome));
             sheet.cell("x").submit("3".into());
@@ -556,7 +556,7 @@ fn restoration_failure_does_not_retry_factory() {
             let owner = SheetOwner::new(Rc::new(move || {
                     observed.set(observed.get() + 1);
                     let source = if observed.get() == 1 {
-                        "sheet s { source x: i32 = 1; source valid: bool = true require { @limit x < 10; }; }"
+                        "sheet s { source x: i32 = 1; source valid: bool = true require { x < 10, limit; }; }"
                     } else {
                         "sheet invalid { cell x }"
                     };

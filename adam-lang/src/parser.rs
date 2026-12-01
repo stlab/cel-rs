@@ -66,7 +66,7 @@ fn shape_matches(shape: &TypeShape, value: &cel_runtime::ValueType) -> bool {
 /// use adam_lang::{AdamParser, TypeRegistry};
 /// use cel_parser::OpLookup;
 /// let parsed = AdamParser::new(TypeRegistry::new(), OpLookup::new())
-///     .parse_str("sheet s { cell x: i32 = 1 require { @positive x > 0i32; }; }")?;
+///     .parse_str("sheet s { cell x: i32 = 1 require { x > 0i32, positive; }; }")?;
 /// let id = parsed.cell_requirements(parsed.cell_names["x"].0).unwrap()[0];
 /// assert_eq!(parsed.requirement_names[&id], "positive");
 /// # Ok::<(), cel_parser::ParseError>(())
@@ -80,7 +80,7 @@ pub struct ParsedSheet {
     /// that need to look up `Sheet::cell_requirements_valid`/`Sheet::violated_requirements` by
     /// name.
     pub output_names: IndexMap<String, CellId>,
-    /// Explicit `@name` labels keyed by requirement ID; unnamed requirements have no entry.
+    /// Explicit suffix labels keyed by requirement ID; unnamed requirements have no entry.
     /// Lookup takes expected O(1) time. Iterate the sheet's requirement IDs, not this map,
     /// to preserve attachment or violation order.
     pub requirement_names: HashMap<RequirementId, String>,
@@ -928,7 +928,7 @@ mod tests {
     #[test]
     fn parse_cell_decl_with_a_require_block_attaches_requirements() {
         let sheet = parser()
-            .parse_str("sheet s { cell x: i32 = 5 require { @positive x > 0; }; }")
+            .parse_str("sheet s { cell x: i32 = 5 require { x > 0, positive; }; }")
             .unwrap();
         let (x, _) = sheet.cell_names["x"];
         assert_eq!(sheet.cell_requirements(x).unwrap().len(), 1);
@@ -938,7 +938,7 @@ mod tests {
     #[test]
     fn parse_source_decl_with_a_require_block_attaches_requirements() {
         let sheet = parser()
-            .parse_str("sheet s { source x: i32 = 5 require { @positive x > 0; }; }")
+            .parse_str("sheet s { source x: i32 = 5 require { x > 0, positive; }; }")
             .unwrap();
         let (x, _) = sheet.cell_names["x"];
         assert_eq!(sheet.cell_requirements(x).unwrap().len(), 1);
@@ -1772,8 +1772,8 @@ mod tests {
                     cell a: i32 = 3;
                     cell b: i32 = 4;
                     out area: i32 := a * b require {
-                        @positive area > 0;
-                        @small area < 1000;
+                        area > 0, positive;
+                        area < 1000, small;
                     };
                 }
             "#,
@@ -1801,7 +1801,7 @@ mod tests {
                     cell a: i32 = 3;
                     cell b: i32 = 4;
                     out area: i32 := a * b require {
-                        @too_small area > 1000;
+                        area > 1000, too_small;
                     };
                 }
             "#,
@@ -1820,7 +1820,7 @@ mod tests {
             sheet s {
                 cell a: i32 = 3;
                 out x: i32 := a require {
-                    @bad a;
+                    a, bad;
                 };
             }
         "#,
@@ -2746,7 +2746,7 @@ mod tests {
                     cell height: f64 = 3.0;
                     cell max_area: f64 = 100.0;
                     out area: f64 := width * height require {
-                        @max_area width * height <= max_area;
+                        width * height <= max_area, max_area;
                     };
                 }
             "#,
@@ -2769,7 +2769,7 @@ mod tests {
                     cell height: f64 = 30.0;
                     cell max_area: f64 = 100.0;
                     out area: f64 := width * height require {
-                        @max_area width * height <= max_area;
+                        width * height <= max_area, max_area;
                     };
                 }
             "#,
@@ -2788,9 +2788,9 @@ mod tests {
         let mut parsed = parser()
             .parse_str(
                 "sheet s {
-                    cell x: i32 = 1 require { @same x > 0i32; x > 0i32; x < 9i32; };
-                    source y: i32 = 2 require { @same y > 0i32; y > 0i32; };
-                    out z := x require { @last z < 0i32; z < 0i32; @first z > 9i32; };
+                    cell x: i32 = 1 require { x > 0i32, same; x > 0i32; x < 9i32; };
+                    source y: i32 = 2 require { y > 0i32, same; y > 0i32; };
+                    out z := x require { z < 0i32, last; z < 0i32; z > 9i32, first; };
                 }",
             )
             .unwrap();
@@ -2821,8 +2821,12 @@ mod tests {
             "cell y: i32 = 1; out x := y",
         ] {
             let source =
-                format!("sheet s {{ {declaration} require {{ @dup x > 0i32; @dup x < 9i32; }}; }}");
-            assert!(parser().parse_str(&source).is_err(), "{source}");
+                format!("sheet s {{ {declaration} require {{ x > 0i32, dup; x < 9i32, dup; }}; }}");
+            let error = parser().parse_str(&source).unwrap_err();
+            assert!(
+                error.to_string().contains("duplicate requirement `dup`"),
+                "{error}"
+            );
         }
     }
 
@@ -3247,9 +3251,11 @@ mod tests {
         let mut parser = AdamParser::new(TypeRegistry::new(), OpLookup::new());
         // The parser owns display-label validation, so it can identify the repeated label
         // itself rather than blaming runtime registration or the sheet's opening line.
-        let source = "sheet s {\n    cell w: i32 = 1;\n    out a: i32 := w require {\n        @pos a > 0;\n        @pos a > 0;\n    };\n}";
+        let source = "sheet s {\n    cell w: i32 = 1;\n    out a: i32 := w require {\n        a > 0, pos;\n        a > 0, pos;\n    };\n}";
         let err = parser.parse_str(source).unwrap_err();
         assert_eq!(err.span().start().line, 5);
+        assert_eq!(err.span().start().column, 15);
+        assert_eq!(err.span().end().column, 18);
         assert!(err.to_string().contains("duplicate requirement `pos`"));
     }
 }

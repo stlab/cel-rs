@@ -41,7 +41,7 @@ fn playback_writes_all_sources_before_propagating() {
     let observed = evaluations.clone();
     let factory: ModelFactory = Rc::new(move || {
         let mut built = build_sheet(
-            "sheet s { source a: i32 = 1; source b: i32 = 1; source valid: bool = true require { @equal a == b; }; }",
+            "sheet s { source a: i32 = 1; source b: i32 = 1; source valid: bool = true require { a == b, equal; }; }",
             "batch.adm2",
         )?;
         let result = built.parsed.add_cell(0_i32);
@@ -470,7 +470,7 @@ fn model() -> Result<BuiltSheet, BuildError> {
             cell limited: i32 = 5 filter 0..=10;
             cell left: i32 = 1;
             cell right: i32 = 1;
-            source valid: bool = true require { @accepted valid; };
+            source valid: bool = true require { valid, accepted; };
         }",
         "owner.adm2",
     )?;
@@ -945,7 +945,7 @@ fn replay_validation_failure_preserves_history_and_provenance() {
         calls.set(calls.get() + 1);
         let limit = if calls.get() == 1 { 100 } else { 5 };
         build_sheet(
-            &format!("sheet s {{ cell x: i32 = 1 require {{ @limit x < {limit}; }}; }}"),
+            &format!("sheet s {{ cell x: i32 = 1 require {{ x < {limit}, limit; }}; }}"),
             "replay.adm2",
         )
     });
@@ -960,7 +960,7 @@ fn replay_validation_failure_preserves_history_and_provenance() {
     assert!(matches!(error, BuildError::Validation { .. }));
     let rendered = error.render(&crate::Renderer::plain());
     assert!(rendered.contains("replay.adm2"), "{rendered}");
-    assert!(rendered.contains("@limit"), "{rendered}");
+    assert!(rendered.contains(", limit;"), "{rendered}");
     assert!(Rc::ptr_eq(&before, &owner.views()[0]));
     assert_eq!(owner.accepted_state().transactions.len(), 1);
     assert!(owner.inspect(|_, _| ()).is_err());
@@ -1087,7 +1087,7 @@ fn recovery_rendering_keeps_validation_source_labels() {
     };
     let error = BuildError::Recovery(Box::new(rejection));
     let rendered = error.render(&crate::Renderer::plain());
-    assert!(rendered.contains("@accepted valid;"), "{rendered}");
+    assert!(rendered.contains("valid, accepted;"), "{rendered}");
 }
 
 /// Replay write failure remains a mutation rejection, not a fatal propagation error.
