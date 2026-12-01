@@ -21,8 +21,8 @@ Task 1 commit `bf7474544423260ac12b4f4a428288ed7865257d` implements:
 - Synchronized active grammar, book prose, executable fixtures, diagnostics,
   and expected output. Historical plans/specifications remain historical.
 
-Task 1's accepted report and scoped review are retained in the local, ignored
-SDD directory
+During delivery, Task 1's accepted report and scoped review use the local,
+ignored SDD scratch directory
 `.superpowers/sdd/2026-12-01-requirement-labels-and-language-levels/` as
 `task-1-report.md` and `task-1-review.md`. The review covers all 33 Task 1 files,
 finds the implementation spec compliant, and approves quality with no findings.
@@ -85,13 +85,17 @@ checks. The full workspace gates validate the unchanged runtime source at
 `bf7474544423260ac12b4f4a428288ed7865257d`. Subsequent changes contain delivery
 documentation only.
 
-Full Task 2 gate results are recorded after completion in the local
+During delivery, full Task 2 gate results use the scratch directory's
 `task-2-validation.json` manifest and complete `task-2-gate-01.log` through
-`task-2-gate-10.log` files in the SDD directory. The manifest records commands,
+`task-2-gate-10.log` files. The manifest records commands,
 cwd, source head, toolchain/host, exit statuses, test counts, and warning lines.
 `task-2-report.md` provides the controller's detailed evidence index.
+The controller archives this plan's reports, manifests, logs, and review artifacts
+to the parent session folder before deleting the ignored scratch workspace.
+After publication, the published PR's verification and review records provide
+the shared final evidence; this handoff does not promise permanent scratch files.
 
-All ten gates pass on macOS arm64 with Rust/Cargo 1.100.1:
+All ten gates pass on 2026-12-01 on macOS arm64 with Rust/Cargo 1.100.1:
 
 | Gate | Result |
 | --- | --- |
