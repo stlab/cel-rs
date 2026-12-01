@@ -694,17 +694,6 @@ fn render(expr: &Expr, source: &Source<'_>, depth: usize) -> (Doc, Level) {
             (out, Level::PRIMARY)
         }
         Expr::Literal { span, .. } => (verbatim_doc(render_literal(*span)), Level::PRIMARY),
-        // The parser records the full-range operator as an identifier; its source token
-        // distinguishes syntax from a genuine value binding with the same lookup name.
-        Expr::Ident { name, span }
-            if name == "range_full"
-                && span
-                    .start
-                    .source_text()
-                    .is_some_and(|text| matches!(text.as_str(), "." | "..")) =>
-        {
-            (Doc::text(".."), Level::RANGE)
-        }
         Expr::Ident { name, .. } => (Doc::text(name.clone()), Level::PRIMARY),
         Expr::Logical { op, lhs, rhs, .. } => {
             let level = match op {
@@ -720,14 +709,7 @@ fn render(expr: &Expr, source: &Source<'_>, depth: usize) -> (Doc, Level) {
             let pieces = gap_between(source, lhs.span().end, rhs.span().start, &[op_static]);
             (binary_doc(lhs_s, &pieces, rhs_s), level)
         }
-        Expr::Op { operands, .. } if operands.is_empty() => {
-            // Defensive only: a real parse never produces an arity-0 `Expr::Op` (see the
-            // `Expr::Ident` arm above for how `"range_full"` actually arrives), but a hand-built
-            // tree using this representation still round-trips correctly, matching this file's
-            // existing convention of also handling non-parser-producible tree shapes (e.g.
-            // `nested_comparison_needs_parens_on_both_sides`).
-            (Doc::text(".."), Level::RANGE)
-        }
+        Expr::Op { operands, .. } if operands.is_empty() => (Doc::text(".."), Level::RANGE),
         Expr::Op {
             name,
             operands,

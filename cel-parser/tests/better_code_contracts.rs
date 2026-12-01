@@ -278,6 +278,72 @@ fn range_full_identifier_and_operator_keep_distinct_spelling() {
     }
 }
 
+/// Full-range syntax remains an operator without recoverable source spelling.
+#[test]
+fn range_full_syntax_has_distinct_ast_identity() {
+    for source in ["range_full", ".."] {
+        let mut expr = Parser::<AstContext>::new(OpLookup::new())
+            .parse_str_ast(source)
+            .unwrap();
+        match (&mut expr, source) {
+            (Expr::Ident { name, span }, "range_full") => {
+                assert_eq!(name, "range_full");
+                *span = cel_parser::ExprSpan {
+                    start: proc_macro2::Span::call_site(),
+                    end: proc_macro2::Span::call_site(),
+                };
+            }
+            (
+                Expr::Op {
+                    name,
+                    operands,
+                    span,
+                },
+                "..",
+            ) => {
+                assert_eq!(name, "range_full");
+                assert!(operands.is_empty());
+                *span = cel_parser::ExprSpan {
+                    start: proc_macro2::Span::call_site(),
+                    end: proc_macro2::Span::call_site(),
+                };
+            }
+            _ => panic!("incorrect AST identity for {source}: {expr:?}"),
+        }
+        assert_eq!(cel_parser::format_expr(&expr, "", 0), source);
+    }
+}
+
+/// External identifier resolution does not replace full-range operator syntax.
+#[test]
+fn compiled_range_full_operator_bypasses_external_identifier_resolution() {
+    for source in ["range_full", ".."] {
+        let expr = Parser::<AstContext>::new(OpLookup::new())
+            .parse_str_ast(source)
+            .unwrap();
+        let mut resolved = false;
+        let mut segment = cel_parser::compile_expr(
+            &expr,
+            &OpLookup::new(),
+            cel_parser::builtin_type_resolver().as_ref(),
+            &mut |name, segment, _| {
+                assert_eq!(name, "range_full");
+                resolved = true;
+                segment.just(42i32);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        if source == "range_full" {
+            assert!(resolved);
+            assert_eq!(segment.call0::<i32>().unwrap(), 42);
+        } else {
+            assert!(!resolved);
+            assert_eq!(segment.call0::<std::ops::RangeFull>().unwrap(), ..);
+        }
+    }
+}
+
 /// Nested noncapturing closures cannot infer captured formals as their own result.
 #[test]
 fn nested_closure_checking_does_not_capture_outer_formals() {

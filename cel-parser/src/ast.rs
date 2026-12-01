@@ -529,7 +529,18 @@ impl ParserContext for AstContext {
         });
     }
 
-    /// Records an identifier, ordinary call, or operator with source-order operands.
+    /// Records an unresolved identifier reference.
+    ///
+    /// - Complexity: O(n) time and space for n name bytes.
+    fn push_identifier(&mut self, _lookup: &OpLookup, name: &str, span: Span) -> crate::Result<()> {
+        self.values.push(Expr::Ident {
+            name: name.to_string(),
+            span: ExprSpan::point(span),
+        });
+        Ok(())
+    }
+
+    /// Records an ordinary call or operator with source-order operands.
     ///
     /// - Precondition: the stack contains `arity` operands, including a callee for `"()"`.
     /// - Complexity: O(a + b) time and space for a operands and b name bytes.
@@ -542,12 +553,7 @@ impl ParserContext for AstContext {
         end: Span,
     ) -> crate::Result<()> {
         let span = ExprSpan { start, end };
-        if arity == 0 {
-            self.values.push(Expr::Ident {
-                name: name.to_string(),
-                span,
-            });
-        } else if name == "()" {
+        if name == "()" {
             let mut operands = self.pop_n(arity); // [callee, arg1, ...]
             let callee = operands.remove(0);
             self.values.push(Expr::Apply {
@@ -1007,10 +1013,10 @@ mod tests {
     }
 
     #[test]
-    fn apply_op_with_arity_zero_records_an_ident_node() {
+    fn push_identifier_records_an_ident_node() {
         let mut ctx = AstContext::new_context();
         let lookup = OpLookup::new();
-        ctx.apply_op(&lookup, "x", 0, Span::call_site(), Span::call_site())
+        ctx.push_identifier(&lookup, "x", Span::call_site())
             .unwrap();
         assert!(matches!(ctx.into_expr(), Expr::Ident { name, .. } if name == "x"));
     }
@@ -1019,7 +1025,7 @@ mod tests {
     fn apply_op_with_the_call_operator_records_an_apply_node() {
         let mut ctx = AstContext::new_context();
         let lookup = OpLookup::new();
-        ctx.apply_op(&lookup, "x", 0, Span::call_site(), Span::call_site())
+        ctx.push_identifier(&lookup, "x", Span::call_site())
             .unwrap(); // callee
         ctx.push_literal(1i32, Span::call_site()); // arg
         ctx.apply_op(&lookup, "()", 2, Span::call_site(), Span::call_site())

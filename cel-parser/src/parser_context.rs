@@ -352,7 +352,24 @@ pub trait ParserContext: Sized {
     /// See [`Self::apply_op`] for literal operands.
     fn push_literal<T: 'static + Clone>(&mut self, value: T, span: Span);
 
-    /// Applies a named operator or zero-arity identifier lookup, using `op_lookup` to resolve it
+    /// Pushes an identifier reference, resolving it through `lookup` in runtime contexts.
+    ///
+    /// - Complexity: O(n) for n name bytes, plus runtime scope lookup.
+    ///
+    /// # Errors
+    /// Returns an error if a runtime context cannot resolve `name`.
+    ///
+    /// # Examples
+    /// ```
+    /// use cel_parser::{AstContext, Expr, OpLookup, ParserContext};
+    /// let mut context = AstContext::new_context();
+    /// context.push_identifier(&OpLookup::new(), "range_full",
+    ///     proc_macro2::Span::call_site()).unwrap();
+    /// assert!(matches!(context.into_expr(), Expr::Ident { .. }));
+    /// ```
+    fn push_identifier(&mut self, lookup: &OpLookup, name: &str, span: Span) -> crate::Result<()>;
+
+    /// Applies a named operator, using `op_lookup` to resolve it
     /// against whatever this context currently holds.
     ///
     /// # Errors
@@ -823,6 +840,11 @@ impl ParserContext for DynSegmentContext {
         }
     }
 
+    /// Emits an identifier lookup or reports a source-anchored dispatch error.
+    fn push_identifier(&mut self, lookup: &OpLookup, name: &str, span: Span) -> crate::Result<()> {
+        self.apply_op(lookup, name, 0, span, span)
+    }
+
     /// Emits a matching operation or reports a source-anchored dispatch error.
     fn apply_op(
         &mut self,
@@ -1095,6 +1117,16 @@ mod tests {
 
         fn push_literal<T: 'static + Clone>(&mut self, _value: T, _span: Span) {
             self.values += 1;
+        }
+
+        /// Rejects identifiers outside this array-only test context.
+        fn push_identifier(
+            &mut self,
+            _lookup: &OpLookup,
+            _name: &str,
+            _span: Span,
+        ) -> crate::Result<()> {
+            unimplemented!("RecordingContext only records array construction")
         }
 
         fn apply_op(

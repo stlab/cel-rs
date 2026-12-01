@@ -2010,7 +2010,7 @@ impl<C: ParserContext> Parser<C> {
                 }
 
                 self.context
-                    .apply_op(&self.op_lookup, &ident_name, 0, ident_span, ident_span)?;
+                    .push_identifier(&self.op_lookup, &ident_name, ident_span)?;
 
                 Ok(true)
             }
