@@ -5,6 +5,7 @@
 This unreleased Rust 2024 workspace has an unstable public API. Prefer clean redesigns
 over compatibility layers or incremental patches. Read `docs/VISION.md` when a task
 concerns roadmap, priorities, or the purpose of a crate.
+Dated feature designs live under `docs/superpowers/specs/`.
 
 The project has no released clients and is not feature-complete. Build a clean,
 correct, and efficient implementation rather than preserving provisional APIs.
@@ -50,9 +51,9 @@ cargo clippy --fix --workspace --exclude begin --all-targets
 RUSTDOCFLAGS="-D warnings" cargo doc --lib --no-deps --workspace
 ```
 
-`--all-targets` includes tests, doctests, and benches. Check the `begin` and `ez-adam`
-desktop feature paths separately because the workspace lint command does not cover
-them.
+`--all-targets` includes tests, doctests, and benches. The workspace lint command
+excludes `begin` but includes `ez-adam`'s default-feature path. Check `begin` in
+both feature modes and check `ez-adam` without default features separately.
 
 Sanitizer checks require nightly Rust and an explicit target triple:
 
