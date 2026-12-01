@@ -214,8 +214,8 @@ pub struct Sheet {
     /// invalidation, matching every other per-cell set/map `Sheet` already maintains
     /// for its own lifetime.
     filter_dependents: HashMap<CellId, Vec<CellId>>,
-    /// Whether static guard independence has been validated for the current structure.
-    guard_independent: bool,
+    /// Validated conditional batches for the current dependency structure.
+    guard_schedule: Option<Rc<dependency::GuardSchedule>>,
 }
 
 /// A conditional's evaluated match value: borrowed (existing cell, no allocation) or owned
@@ -376,7 +376,7 @@ impl Sheet {
             last_requirement_violations: HashMap::new(),
             last_filter_violations: HashMap::new(),
             filter_dependents: HashMap::new(),
-            guard_independent: true,
+            guard_schedule: None,
         }
     }
 
@@ -396,6 +396,7 @@ impl Sheet {
     /// # Examples
     /// See the [graph example](crate::sheet).
     pub fn add_cell<T: Any + PartialEq + 'static>(&mut self, value: T) -> CellId {
+        self.guard_schedule = None;
         self.invalidate_prepared_plans();
         self.next_strength += 1;
         let strength = self.next_strength | (1u64 << 63);
@@ -623,7 +624,7 @@ impl Sheet {
             }
         }
 
-        self.guard_independent = false;
+        self.guard_schedule = None;
         Ok(rel_id)
     }
 
@@ -759,7 +760,7 @@ impl Sheet {
             default,
         });
 
-        self.guard_independent = false;
+        self.guard_schedule = None;
         Ok(id)
     }
 
@@ -966,7 +967,7 @@ impl Sheet {
             self.filter_dependents.entry(arg).or_default().push(cell);
         }
         self.cells[cell].filter = Some(filter.0);
-        self.guard_independent = false;
+        self.guard_schedule = None;
         Ok(())
     }
 
@@ -1526,18 +1527,31 @@ impl Sheet {
     /// ```
     ///
     /// - Complexity: O(1) when no structural mutation has happened since the last
-    ///   successful validation; otherwise O(V + E), where V is the number of cells and
-    ///   E is the number of static method and guard edges.
+    ///   successful validation; otherwise expected O(V + E + C + I) time and space,
+    ///   where V counts cells, E static method and guard edges, C conditionals, and
+    ///   I their declared match inputs.
     pub fn validate(&mut self) -> Result<(), Error> {
-        if self.guard_independent {
+        if self.guard_schedule.is_some() {
             return Ok(());
         }
-        if let Some(path) = self.guard_violation() {
-            return Err(Error::DependencyCycle {
-                sites: path.into_sites(),
-            });
-        }
-        self.guard_independent = true;
+        let schedule =
+            self.analyze_guard_dependencies()
+                .map_err(|path| Error::DependencyCycle {
+                    sites: path.into_sites(),
+                })?;
+        debug_assert_eq!(
+            schedule
+                .batches
+                .iter()
+                .map(|batch| batch.conditionals.len())
+                .sum::<usize>(),
+            self.conditionals.len()
+        );
+        debug_assert!(schedule.batches.iter().all(|batch| {
+            !batch.conditionals.is_empty()
+                && batch.inputs.iter().all(|id| self.cells.contains_key(*id))
+        }));
+        self.guard_schedule = Some(Rc::new(schedule));
         Ok(())
     }
 
