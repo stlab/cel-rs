@@ -724,17 +724,15 @@ fn lower_conditional(
     {
         if let Body::Branch { syntax } = &item.body {
             if let Some(syntax) = syntax {
-                let literal = cel_parser::literal_expr(&syntax.literal)
-                    .map_err(crate::composition::diagnostic)?;
-                let syntax = if syntax.negated {
-                    Expr::Op {
-                        name: "-".into(),
-                        operands: vec![literal],
-                        span: syntax.literal_span,
-                    }
-                } else {
-                    literal
-                };
+                let syntax = cel_parser::literal_pattern_expr(
+                    &syntax.literal,
+                    syntax.negated,
+                    cel_parser::ExprSpan {
+                        start: syntax.span.start,
+                        end: syntax.literal_span.end,
+                    },
+                )
+                .map_err(crate::composition::diagnostic)?;
                 keys.push(Expression {
                     syntax,
                     inputs: Vec::new(),

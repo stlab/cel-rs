@@ -53,13 +53,17 @@ then remove ez-adam's obsolete export limitation.
 ## Task 2: Accept signed minima and export minimum keys
 
 **Files:** `cel-parser/src/lib.rs`, `adam-lang/src/{token_cursor,parser,
-ast_parser,fmt}.rs`, `ez-adam/src/codegen/{ast_builder,mod}.rs`, and their
+ast_parser,fmt}.rs`, `adam-lang/src/module/{analysis,compile}.rs`,
+`ez-adam/src/codegen/{ast_builder,mod}.rs`, and their
 existing test suites.
 
 **Interfaces:**
 - Add `cel_parser::validate_literal_pattern(lit: &lex_lexer::Literal,
   negated: bool) -> Result<()>`; retain `validate_literal` for unsigned tokens.
 - Share internal conversion with `Parser::parse_literal_pattern`.
+- Add `cel_parser::literal_pattern_expr(lit: &lex_lexer::Literal,
+  negated: bool, span: ExprSpan) -> Result<Expr>` for retained branch keys in
+  Adam module analysis and lowering.
 - Preserve `ConditionalBranch::{literal,negated,literal_span,span}`.
 - Preserve `generate_adm2` signature; remove `UnrepresentableBranchLiteral`.
 

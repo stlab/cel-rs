@@ -14,6 +14,24 @@
 use crate::ast::{Expr, LogicalOp};
 use crate::trivia::{Comment, GapPiece, scan_gap, take_block_comment};
 
+/// Returns unary precedence for negative integer literals and primary precedence otherwise.
+fn literal_level(value: &crate::Literal) -> Level {
+    let negative = match value {
+        crate::Literal::I8(value) => *value < 0,
+        crate::Literal::I16(value) => *value < 0,
+        crate::Literal::I32(value) => *value < 0,
+        crate::Literal::I64(value) => *value < 0,
+        crate::Literal::I128(value) => *value < 0,
+        crate::Literal::Isize(value) => *value < 0,
+        _ => false,
+    };
+    if negative {
+        Level::UNARY
+    } else {
+        Level::PRIMARY
+    }
+}
+
 /// Owns one character-position index for a borrowed source.
 ///
 /// Line starts index a shared character-to-byte boundary table.
@@ -693,7 +711,9 @@ fn render(expr: &Expr, source: &Source<'_>, depth: usize) -> (Doc, Level) {
             }
             (out, Level::PRIMARY)
         }
-        Expr::Literal { span, .. } => (verbatim_doc(render_literal(*span)), Level::PRIMARY),
+        Expr::Literal { value, span } => {
+            (verbatim_doc(render_literal(*span)), literal_level(value))
+        }
         Expr::Ident { name, .. } => (Doc::text(name.clone()), Level::PRIMARY),
         Expr::Logical { op, lhs, rhs, .. } => {
             let level = match op {

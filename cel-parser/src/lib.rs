@@ -392,6 +392,16 @@ pub type Result<T> = std::result::Result<T, ParseError>;
 fn push_literal_token<C: ParserContext>(output: &mut C, lit: CelLiteral) -> Result<()> {
     let lit = lex_lexer::normalize_literal(lit)
         .map_err(|error| ParseError::new(error.to_string(), error.span()))?;
+    push_normalized_literal(output, lit)
+}
+
+/// Pushes a normalized syntax literal's concrete value.
+///
+/// # Errors
+/// Returns an error for an unsupported literal or an unrepresentable numeric value.
+///
+/// - Complexity: O(n) time and space for n literal characters.
+fn push_normalized_literal<C: ParserContext>(output: &mut C, lit: CelLiteral) -> Result<()> {
     match lit {
         CelLiteral::Int(integer) => {
             let span = integer.span();
@@ -591,6 +601,114 @@ pub fn validate_literal(lit: &CelLiteral) -> Result<()> {
     push_literal_token(&mut DynSegmentContext::new_context(), lit.clone())
 }
 
+/// Validates `literal_pattern = ["-"] literal.` against its signed value.
+///
+/// Signed minima are valid only with a leading minus. Negated unsigned and
+/// non-numeric literals are rejected. Floating-point overflow produces infinity.
+///
+/// # Errors
+/// Returns an error for an invalid literal, unsupported suffix, or invalid negation.
+///
+/// - Complexity: O(n) time and space for n literal characters.
+///
+/// # Examples
+/// ```
+/// let literal: syn::Lit = syn::parse_str("9223372036854775808i64")?;
+/// cel_parser::validate_literal_pattern(&literal, true)?;
+/// assert!(cel_parser::validate_literal_pattern(&literal, false).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn validate_literal_pattern(lit: &CelLiteral, negated: bool) -> Result<()> {
+    let span = lit.span();
+    push_literal_pattern_token(
+        &mut DynSegmentContext::new_context(),
+        &OpLookup::new(),
+        lit.clone(),
+        negated,
+        ExprSpan {
+            start: span,
+            end: span,
+        },
+    )
+}
+
+/// Pushes a directly negated signed minimum, or leaves `output` unchanged.
+///
+/// Returns whether the token's magnitude is its signed type's minimum magnitude.
+/// Other tokens remain subject to ordinary literal validation and negation.
+///
+/// - Complexity: O(n) time for n integer digits.
+fn push_negated_minimum<C: ParserContext>(
+    output: &mut C,
+    lit: &CelLiteral,
+    span: ExprSpan,
+) -> bool {
+    let CelLiteral::Int(integer) = lit else {
+        return false;
+    };
+    let Ok(magnitude) = integer.base10_parse::<u128>() else {
+        return false;
+    };
+    macro_rules! push_minimum {
+        ($ty:ty) => {
+            if magnitude == <$ty>::MIN.unsigned_abs() as u128 {
+                output.push_literal(<$ty>::MIN, span.start.join(span.end).unwrap_or(span.end));
+                return true;
+            }
+        };
+    }
+    match integer.suffix() {
+        "" | "i32" => push_minimum!(i32),
+        "i8" => push_minimum!(i8),
+        "i16" => push_minimum!(i16),
+        "i64" => push_minimum!(i64),
+        "i128" => push_minimum!(i128),
+        "isize" => push_minimum!(isize),
+        _ => {}
+    }
+    false
+}
+
+/// Emits a literal pattern, combining a signed minimum before magnitude validation.
+///
+/// # Errors
+/// Returns a literal-validation or negation-dispatch error.
+///
+/// - Complexity: O(n) time and space for n literal characters, plus operator lookup.
+fn push_literal_pattern_token<C: ParserContext>(
+    output: &mut C,
+    lookup: &OpLookup,
+    lit: CelLiteral,
+    negated: bool,
+    span: ExprSpan,
+) -> Result<()> {
+    let lit = lex_lexer::normalize_literal(lit)
+        .map_err(|error| ParseError::new(error.to_string(), error.span()))?;
+    if negated
+        && !match &lit {
+            CelLiteral::Int(integer) => matches!(
+                integer.suffix(),
+                "" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
+            ),
+            CelLiteral::Float(_) => true,
+            _ => false,
+        }
+    {
+        return Err(ParseError::new(
+            "literal pattern: `-` can only negate a signed integer or float literal",
+            span.start,
+        ));
+    }
+    if negated && push_negated_minimum(output, &lit, span) {
+        return Ok(());
+    }
+    push_normalized_literal(output, lit)?;
+    if negated {
+        output.apply_op(lookup, "-", 1, span.start, span.end)?;
+    }
+    Ok(())
+}
+
 /// Converts one syntax literal into retained expression syntax without executing code.
 ///
 /// Preserves the token's source span and concrete numeric width using the same validation
@@ -616,6 +734,34 @@ pub fn validate_literal(lit: &CelLiteral) -> Result<()> {
 pub fn literal_expr(lit: &CelLiteral) -> Result<Expr> {
     let mut context = AstContext::new_context();
     push_literal_token(&mut context, lit.clone())?;
+    Ok(context.into_expr())
+}
+
+/// Converts a literal pattern into retained syntax with its sign and concrete numeric width.
+///
+/// `span` covers the optional minus and literal token. Floating-point overflow
+/// produces infinity.
+///
+/// # Errors
+/// Returns an error for an invalid literal, unsupported suffix, or invalid negation.
+///
+/// - Complexity: O(n) time and space for n literal characters.
+///
+/// # Examples
+/// ```
+/// use cel_parser::{Expr, ExprSpan, Literal, literal_pattern_expr};
+/// let mut tokens = "-128i8".parse::<proc_macro2::TokenStream>()?.into_iter();
+/// let start = tokens.next().unwrap().span();
+/// let token = tokens.next().unwrap();
+/// let span = ExprSpan { start, end: token.span() };
+/// let literal = syn::parse2(token.into())?;
+/// assert!(matches!(literal_pattern_expr(&literal, true, span)?,
+///     Expr::Literal { value: Literal::I8(-128), .. }));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn literal_pattern_expr(lit: &CelLiteral, negated: bool, span: ExprSpan) -> Result<Expr> {
+    let mut context = AstContext::new_context();
+    push_literal_pattern_token(&mut context, &OpLookup::new(), lit.clone(), negated, span)?;
     Ok(context.into_expr())
 }
 
@@ -1737,7 +1883,36 @@ impl<C: ParserContext> Parser<C> {
         };
 
         if let Some(op_name) = op_name {
-            if !self.is_unary_expression()? {
+            if op_name == "-"
+                && let Some(Token::Literal(lit)) = self.peek_token()
+            {
+                let lit = lit.clone();
+                let literal_span = lit.span();
+                self.advance();
+                let has_postfix = matches!(self.peek_token(),
+                    Some(Token::Punct { op, .. }) if op == ".")
+                    || matches!(
+                        self.peek_token(),
+                        Some(Token::OpenDelim {
+                            delimiter: Delimiter::Parenthesis,
+                            ..
+                        })
+                    );
+                if !has_postfix
+                    && push_negated_minimum(
+                        &mut self.context,
+                        &lit,
+                        ExprSpan {
+                            start: start_span.expect("production has token at start"),
+                            end: self.last_span,
+                        },
+                    )
+                {
+                    return Ok(true);
+                }
+                push_literal_token(&mut self.context, lit)?;
+                self.postfix_suffixes(literal_span)?;
+            } else if !self.is_unary_expression()? {
                 return Err(self.error_at("expected unary_expression"));
             }
             self.context.apply_op(
@@ -1771,16 +1946,16 @@ impl<C: ParserContext> Parser<C> {
             Some(Token::Literal(lit)) => {
                 let lit_clone = lit.clone();
                 self.advance();
-                push_literal_token(&mut self.context, lit_clone)?;
-                if negated {
-                    self.context.apply_op(
-                        &self.op_lookup,
-                        "-",
-                        1,
-                        start_span.expect("production has token at start"),
-                        self.last_span,
-                    )?;
-                }
+                push_literal_pattern_token(
+                    &mut self.context,
+                    &self.op_lookup,
+                    lit_clone,
+                    negated,
+                    ExprSpan {
+                        start: start_span.expect("production has token at start"),
+                        end: self.last_span,
+                    },
+                )?;
                 Ok(true)
             }
             _ if negated => Err(self.error_at("expected literal after `-`")),
@@ -1810,6 +1985,18 @@ impl<C: ParserContext> Parser<C> {
         if !self.is_primary_expression()? {
             return Ok(false);
         }
+        self.postfix_suffixes(start_span.expect("production has token at start"))?;
+        Ok(true)
+    }
+
+    /// `postfix_suffixes = { postfix_suffix }.`
+    ///
+    /// - Precondition: the primary expression starting at `start_span` is emitted.
+    /// - Complexity: O(n) in the suffix tokens and argument expressions.
+    ///
+    /// # Errors
+    /// Returns malformed suffix or context-emission errors.
+    fn postfix_suffixes(&mut self, start_span: Span) -> Result<()> {
         loop {
             if let Some(arg_count) = self.postfix_arguments()? {
                 // Stack order is [callee, arg1, arg2, ...]; lookup peeks top (arg_count + 1) entries.
@@ -1817,7 +2004,7 @@ impl<C: ParserContext> Parser<C> {
                     &self.op_lookup,
                     "()",
                     arg_count + 1,
-                    start_span.expect("production has token at start"),
+                    start_span,
                     self.last_span,
                 )?;
             } else if self.is_punctuation(".") {
@@ -1835,7 +2022,7 @@ impl<C: ParserContext> Parser<C> {
                             &name,
                             name_span,
                             explicit_args,
-                            start_span.expect("production has token at start"),
+                            start_span,
                             self.last_span,
                         )?;
                     }
@@ -1851,10 +2038,7 @@ impl<C: ParserContext> Parser<C> {
                                 integer.span(),
                             )
                         })?;
-                        self.apply_tuple_index(
-                            index,
-                            start_span.expect("production has token at start"),
-                        )?;
+                        self.apply_tuple_index(index, start_span)?;
                     }
                     Some(Token::Literal(CelLiteral::Float(float))) => {
                         let float = float.clone();
@@ -1888,9 +2072,8 @@ impl<C: ParserContext> Parser<C> {
                                 float.span(),
                             )
                         })?;
-                        let idx_start = start_span.expect("production has token at start");
-                        self.apply_tuple_index(first_index, idx_start)?;
-                        self.apply_tuple_index(second_index, idx_start)?;
+                        self.apply_tuple_index(first_index, start_span)?;
+                        self.apply_tuple_index(second_index, start_span)?;
                     }
                     _ => return Err(self.error_at("expected integer or member name after '.'")),
                 }
@@ -1898,7 +2081,7 @@ impl<C: ParserContext> Parser<C> {
                 break;
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     /// `postfix_arguments = [ "(" [ parameter_list ] ")" ].`

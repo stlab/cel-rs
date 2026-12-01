@@ -2332,6 +2332,33 @@ mod tests {
         assert_eq!(*sheet.read::<i32>(y_id).unwrap(), 1);
     }
 
+    /// Selects and releases a branch keyed on the minimum signed integer.
+    #[test]
+    fn conditional_branch_signed_minimum_key_matches() {
+        let mut sheet = parser()
+            .parse_str(
+                "sheet s {
+                    cell mode: i64 = -9223372036854775807i64 - 1i64;
+                    cell x: i32 = 1;
+                    cell y: i32 = 0;
+                    conditional mode {
+                        -9223372036854775808i64 => { relationship { y := x; } }
+                    }
+                }",
+            )
+            .unwrap();
+        sheet.propagate().unwrap();
+        assert_eq!(*sheet.read::<i32>(sheet.cell_names["y"].0).unwrap(), 1);
+        let conditional = sheet.conditionals().next().unwrap();
+        assert_eq!(
+            sheet.conditional_active_branch(conditional).unwrap(),
+            Some(0)
+        );
+        let mode = sheet.cell_names["mode"].0;
+        sheet.write(mode, 0i64).unwrap();
+        assert_eq!(sheet.conditional_active_branch(conditional).unwrap(), None);
+    }
+
     /// Rejects a negated unsigned branch key.
     #[test]
     fn conditional_branch_negating_unsigned_literal_key_is_error() {
