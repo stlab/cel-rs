@@ -456,7 +456,7 @@ pub(crate) fn arrow_up(dom: &mut VirtualDom, id: ElementId) {
         frame(dom, id, "up", "");
         return;
     }
-    use keyboard_types::{Code, Location, Modifiers};
+    use dioxus_html::{Code, Location, Modifiers};
     dioxus_html::set_event_converter(Box::new(dioxus_html::SerializedHtmlEventConverter));
     let data = dioxus_html::SerializedKeyboardData::new(
         Key::ArrowUp,
