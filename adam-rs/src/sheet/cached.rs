@@ -3,7 +3,10 @@
 //! Propagation takes eligibility out of the sheet, borrows prepared artifacts while
 //! staging fresh values, and restores eligibility only on success. Structural mutations
 //! drop all entries and shared signatures; writes independently drop claiming phases.
-//! The last successful prepared snapshot remains available for display through either.
+//! Each guard batch stages its input cone before activating branches; later batches
+//! observe those effective values. All phases share one value stage and seed cache,
+//! but only immutable preparation survives a successful propagation.
+//! The last successful prepared snapshot remains available for display after invalidation.
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};

@@ -1,6 +1,6 @@
 # Complete #186 with dependency-ordered conditional evaluation
 
-**Status:** Approved on 2026-11-30; implementation plan pending review.
+**Status:** Approved on 2026-11-30; runtime implemented, final verification in progress.
 
 **Issue:** [#186](https://github.com/stlab/cel-rs/issues/186)
 

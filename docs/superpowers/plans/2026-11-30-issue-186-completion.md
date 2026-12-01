@@ -78,7 +78,7 @@ same worktree.
 - Task 2 consumes the immutable schedule through `Rc::clone`; no cell values
   belong in this structure.
 
-- [ ] **Step 1: Add failing schedule-contract tests.**
+- [x] **Step 1: Add failing schedule-contract tests.**
 
   Add `guard_batches_follow_dependencies_not_registration`,
   `computed_guard_waits_for_all_upstream_decisions`,
@@ -90,11 +90,11 @@ same worktree.
   Keep the existing guard-cycle path assertions when replacing the private
   `guard_violation()` helper.
 
-- [ ] **Step 2: Run the tests and confirm missing-interface failures.**
+- [x] **Step 2: Run the tests and confirm missing-interface failures.**
 
   Run `cargo test --locked -p adam-rs --lib sheet::dependency`.
 
-- [ ] **Step 3: Implement graph analysis and validation caching.**
+- [x] **Step 3: Implement graph analysis and validation caching.**
 
   Reuse `static_dependency_graph()`, its SCC analysis, and its deterministic
   guard-cycle path reconstruction. Condense SCCs and use Kahn topological
@@ -109,14 +109,14 @@ same worktree.
   mutations; preserve behavior for rejected mutations. Keep the existing
   `last_plan` display snapshot independent of this cache.
 
-- [ ] **Step 4: Verify the new schedule and existing graph diagnostics.**
+- [x] **Step 4: Verify the new schedule and existing graph diagnostics.**
 
   Run `cargo test --locked -p adam-rs --lib sheet::dependency`, then
   `cargo test --locked -p adam-rs --test dependency_guards`.
   Both commands must pass without warnings. Check that ordinary reversible
   method cycles remain allowed and guard-edge cycles remain rejected.
 
-- [ ] **Step 5: Format and commit only Task 1 files.**
+- [x] **Step 5: Format and commit only Task 1 files.**
 
   Run `cargo fmt --all`. Commit the task-owned changes with the required
   `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>` trailer.
@@ -152,7 +152,7 @@ Add public-contract regressions to `adam-rs/tests/integration.rs`.
   Result<(), Error>` to own the ordered phase loop. Keep public `propagate()`
   unchanged.
 
-- [ ] **Step 1: Add the consistent forcing regressions before changing staging.**
+- [x] **Step 1: Add the consistent forcing regressions before changing staging.**
 
   Add an affine guard fixture using the approved sheet's values, not the
   older deliberately non-inverse guard fixture. Register every conditional
@@ -175,13 +175,13 @@ Add public-contract regressions to `adam-rs/tests/integration.rs`.
   `result`. Repeat activation/release twice. Add
   `same_value_forcing_preserves_downstream_guard` with forced value 11.
 
-- [ ] **Step 2: Confirm the existing activation conflict.**
+- [x] **Step 2: Confirm the existing activation conflict.**
 
   Run `cargo test --locked -p adam-rs --test integration upfront_guard` and
   `cargo test --locked -p adam-rs --test integration same_value_forcing`.
   Expect the new propagation-success assertions to fail with `Conflict`.
 
-- [ ] **Step 3: Implement batch-specific prerequisite preparation and execution.**
+- [x] **Step 3: Implement batch-specific prerequisite preparation and execution.**
 
   Generalize the existing guard-cone helper to the supplied input slice.
   Add its focused test `requested_guard_cone_omits_other_guard_prerequisites`.
@@ -209,7 +209,7 @@ Add public-contract regressions to `adam-rs/tests/integration.rs`.
   committing. Reuse the existing final execution, reclassification, requirement,
   filter-diagnostic, post-processing, and display-publication path.
 
-- [ ] **Step 4: Preserve phase eligibility and invalidation.**
+- [x] **Step 4: Preserve phase eligibility and invalidation.**
 
   Store the owned prerequisite input frontier in `PreparedPlan`; compare
   borrowed slices on hits. Reuse requires matching active relationships,
@@ -219,7 +219,7 @@ Add public-contract regressions to `adam-rs/tests/integration.rs`.
   Successful propagation restores eligibility; errors restore none.
   Keep signatures shared across all stages of unchanged structure.
 
-- [ ] **Step 5: Add and run generalization and differential regressions.**
+- [x] **Step 5: Add and run generalization and differential regressions.**
 
   Add direct-subject, computed-subject, multi-input, and three-conditional-chain
   variants of the effective-value contract. Add a shared-branch-relationship
@@ -252,7 +252,7 @@ Add public-contract regressions to `adam-rs/tests/integration.rs`.
   Run `cargo test --locked -p adam-rs`. All existing tests and the added
   regressions must pass without warnings.
 
-- [ ] **Step 6: Format and commit Task 2.**
+- [x] **Step 6: Format and commit Task 2.**
 
   Run `cargo fmt --all`. Commit only task-owned files with the required trailer.
 
@@ -265,7 +265,7 @@ implementation status and add `docs/superpowers/2026-11-30-issue-186-handoff.md`
 **Interfaces:** Consume unchanged `AdamParser::parse_str()`, `ParsedSheet` writes,
 `source()`, and `propagate()`. No new public runtime or language API.
 
-- [ ] **Step 1: Add the authored-sheet regression.**
+- [x] **Step 1: Add the authored-sheet regression.**
 
   Add `conditional_chain_observes_forced_effective_values` using the complete
   approved sheet verbatim. Write `guard=22`, then `a=11`; check initial
@@ -274,7 +274,7 @@ implementation status and add `docs/superpowers/2026-11-30-issue-186-handoff.md`
   11. The native differential regressions in Task 2 own callback-error and
   display/commit assertions; do not duplicate them through parser setup.
 
-- [ ] **Step 2: Verify the authored integration and geometry scope.**
+- [x] **Step 2: Verify the authored integration and geometry scope.**
 
   Run `cargo test --locked -p adam-lang conditional_chain_observes_forced_effective_values`.
   The new regression must pass with Task 2.

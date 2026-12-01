@@ -2104,24 +2104,28 @@ impl Sheet {
     /// cell values and diagnostics. The phases below describe the current algorithm,
     /// not a callback invocation contract.
     ///
-    /// Retains at most one prepared unconditional plan and one prepared main plan,
+    /// Retains one prepared plan per guard batch and one prepared main plan,
     /// each with its own released sources and active relationships. Successful writes
     /// to released sources preserve that phase's eligibility; writes to claimed cells
     /// (including self-referencing claimants) discard it. Filter reclamps do not claim
-    /// released sources. Actual structural mutations discard both entries.
+    /// released sources. Actual structural mutations discard every entry and the
+    /// validated guard schedule.
     /// Prepared plans retain structural seed recipes, not values from earlier calls.
     ///
     /// **Phase 0 — Staging:** propagation starts from each cell's source value, excluding
     /// every derived override from the previous round, but does not mutate live cells.
     ///
-    /// **Phase 1 — Pre-plan:** when conditionals exist, an eligible prepared unconditional
-    /// plan is obtained or a new one is prepared. Its selected guard-prerequisite cone
-    /// executes so derived guard values are current before branch evaluation.
+    /// **Phase 1 — Guard prerequisites:** conditionals follow a validated dependency
+    /// schedule, independent of registration order. Each batch obtains a prepared plan
+    /// under the branches selected by earlier batches. Only its selected input cone
+    /// executes, so guards read upstream forced effective values, not source aspirations.
     /// Unrelated filters remain deferred until the final active plan, after the relationships
     /// that produce their arguments.
     ///
-    /// **Phase 2 — Conditional evaluation:** each conditional's match cell value is
-    /// read and compared against branch keys; the active relationship set is built.
+    /// **Phase 2 — Conditional evaluation:** each batch's settled match values select
+    /// branches whose relationships join the active set. Phases 1 and 2 repeat for each
+    /// batch; independent conditionals share a batch. Shared relationships remain active
+    /// when any owner selects them. Guard decisions never persist across propagation calls.
     ///
     /// **Phase 3 — General plan:** an eligible prepared main plan is obtained for the active
     /// set, or the Adam algorithm selects and prepares a new one. Seed-cycle
@@ -2163,6 +2167,10 @@ impl Sheet {
     ///   Current strength gates and local sibling sorts still run (O(S log S) comparisons
     ///   for S siblings, with structural signature comparison costs). Fresh staged
     ///   execution, seed evaluation, commit, and diagnostics retain their costs.
+    ///   B guard batches require B prerequisite plans plus the final plan; preparation
+    ///   and active-set comparisons apply to each phase. Cached artifacts can occupy
+    ///   O((B + 1)A) space for maximum single-plan artifact size A. Structural schedule
+    ///   analysis takes O(V + E + N + I) time and space for N conditionals and I match inputs.
     ///   Discarding final owners of prepared artifacts of total size A can take O(A).
     ///
     /// # Errors
