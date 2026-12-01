@@ -186,8 +186,8 @@ pub struct Sheet {
     last_plan: Option<Rc<PreparedPlan>>,
     /// Number of cells with a priority retained through conditional forcing.
     remembered_strength_count: usize,
-    /// Eligible prepared unconditional plan, independent of the display snapshot.
-    pre_plan_cache: Option<CachedPlan>,
+    /// Eligible prerequisite plans in validated guard-batch order.
+    pre_plan_caches: Vec<Option<CachedPlan>>,
     /// Eligible prepared final active plan, independent of the unconditional plan.
     main_plan_cache: Option<CachedPlan>,
     /// Ordered method signatures retained until the graph structure changes.
@@ -365,7 +365,7 @@ impl Sheet {
             next_strength: 0,
             last_plan: None,
             remembered_strength_count: 0,
-            pre_plan_cache: None,
+            pre_plan_caches: Vec::new(),
             main_plan_cache: None,
             seed_signatures: None,
             #[cfg(test)]
@@ -637,6 +637,8 @@ impl Sheet {
     /// set for `propagate`. Branches are evaluated in definition order; first match wins.
     /// `default` holds relationships activated when no branch matches; pass an empty `Vec`
     /// for no default.
+    /// Multiple conditionals may activate the same relationship; it remains active while
+    /// any owner selects it.
     ///
     /// # Errors
     ///
@@ -645,7 +647,7 @@ impl Sheet {
     ///   type doesn't match the expression's declared type for that input.
     /// - `Error::InvalidConditional` — the match subject's output type does not match `T`;
     ///   a referenced relationship does not exist; a relationship already appears in
-    ///   another conditional branch; or a branch has no keys.
+    ///   another branch or default in this call; or a branch has no keys.
     /// - `Error::InvalidCellKind` — a referenced relationship is a fixed `Out` writer.
     ///
     /// Guard independence is checked by [`Sheet::validate`] and by [`Sheet::propagate`],
@@ -709,11 +711,6 @@ impl Sheet {
             {
                 return Err(Error::InvalidCellKind {
                     sites: vec![ErrorSite::Relationship(rel_id), ErrorSite::Cell(*output)],
-                });
-            }
-            if self.conditional_relationships.contains(&rel_id) {
-                return Err(Error::InvalidConditional {
-                    sites: vec![ErrorSite::Relationship(rel_id)],
                 });
             }
         }
@@ -1674,27 +1671,27 @@ impl Sheet {
         }
     }
 
-    /// Builds the active relationship set against staged propagation state.
+    /// Adds a batch's selected relationships to the active set.
     ///
     /// Every conditional reads `stage`'s writes first and otherwise falls back to cell
     /// `source` values rather than any live
     /// `derived` override already present on the sheet.
     ///
+    /// - Complexity: O(I + K + R), for declared match inputs I, tested keys K, and
+    ///   selected relationships R, plus match callback and equality costs.
+    ///
     /// # Errors
     ///
     /// - `Error::MethodFailed` — an expression-sourced conditional's function returned an
     ///   error.
-    fn build_active_set_staged(
+    fn activate_conditional_batch(
         &self,
+        conditionals: &[ConditionalId],
         stage: &PropagationStage,
-    ) -> Result<HashSet<RelationshipId>, Error> {
-        let mut active: HashSet<RelationshipId> = self
-            .relationships
-            .keys()
-            .filter(|id| !self.conditional_relationships.contains(id))
-            .collect();
-
-        for (id, cond) in &self.conditionals {
+        active: &mut HashSet<RelationshipId>,
+    ) -> Result<(), Error> {
+        for &id in conditionals {
+            let cond = &self.conditionals[id];
             let value = self.evaluate_match_source_staged(id, cond, stage)?;
             let value_ref = value.as_dyn();
             let eq_fn = self.match_eq_fn(cond);
@@ -1716,7 +1713,7 @@ impl Sheet {
             }
         }
 
-        Ok(active)
+        Ok(())
     }
 
     /// Records the actual dependency producers and write classifications for `plan`.
@@ -2181,11 +2178,11 @@ impl Sheet {
     /// - `Error::TypeMismatch` — a method output's runtime type does not match the
     ///   cell's registered type.
     pub fn propagate(&mut self) -> Result<(), Error> {
-        let mut pre = self.pre_plan_cache.take();
+        let mut pre = std::mem::take(&mut self.pre_plan_caches);
         let mut main = self.main_plan_cache.take();
         let result = self.propagate_with_caches(&mut pre, &mut main);
         if result.is_ok() {
-            self.pre_plan_cache = pre;
+            self.pre_plan_caches = pre;
             self.main_plan_cache = main;
         }
         result
@@ -2978,7 +2975,7 @@ mod tests {
     }
 
     #[test]
-    /// Checks duplicate conditional ownership rejection and its relationship site.
+    /// Checks duplicate relationships within one conditional and their diagnostic site.
     fn invalid_conditional_duplicate_relationship_names_that_relationship() {
         let mut sheet = Sheet::new();
         let a = sheet.add_cell(0_i32);
@@ -2986,19 +2983,10 @@ mod tests {
         let dup_rel = sheet
             .add_relationship(vec![Method::from_fn_1_1(a, b, |x: &i32| Ok(*x))])
             .unwrap();
-        // Add dup_rel to the first conditional.
-        sheet
-            .add_conditional(
-                MatchExpr::cell(a),
-                vec![(vec![0_i32], vec![dup_rel])],
-                vec![],
-            )
-            .unwrap();
-        // Try to add the same relationship to a second conditional.
         let result = sheet.add_conditional(
             MatchExpr::cell(a),
-            vec![(vec![1_i32], vec![dup_rel])],
-            vec![],
+            vec![(vec![0_i32], vec![dup_rel])],
+            vec![dup_rel],
         );
         let err = result.unwrap_err();
         assert!(matches!(err, Error::InvalidConditional { .. }));
