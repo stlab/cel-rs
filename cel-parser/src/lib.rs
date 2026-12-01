@@ -684,26 +684,25 @@ fn push_literal_pattern_token<C: ParserContext>(
 ) -> Result<()> {
     let lit = lex_lexer::normalize_literal(lit)
         .map_err(|error| ParseError::new(error.to_string(), error.span()))?;
-    if negated
-        && !match &lit {
-            CelLiteral::Int(integer) => matches!(
-                integer.suffix(),
-                "" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
-            ),
-            CelLiteral::Float(_) => true,
-            _ => false,
-        }
-    {
-        return Err(ParseError::new(
-            "literal pattern: `-` can only negate a signed integer or float literal",
-            span.start,
-        ));
-    }
+    let can_negate = match &lit {
+        CelLiteral::Int(integer) => matches!(
+            integer.suffix(),
+            "" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
+        ),
+        CelLiteral::Float(_) => true,
+        _ => false,
+    };
     if negated && push_negated_minimum(output, &lit, span) {
         return Ok(());
     }
     push_normalized_literal(output, lit)?;
     if negated {
+        if !can_negate {
+            return Err(ParseError::new(
+                "literal pattern: `-` can only negate a signed integer or float literal",
+                span.start,
+            ));
+        }
         output.apply_op(lookup, "-", 1, span.start, span.end)?;
     }
     Ok(())

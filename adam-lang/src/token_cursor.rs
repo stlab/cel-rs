@@ -377,7 +377,14 @@ impl TokenCursor {
         let minus_span = self.peek_span();
         let negated = self.consume_punct("-");
         let (lit, lit_span) = self.consume_literal()?;
-        cel_parser::validate_literal_pattern(&lit, negated)?;
+        cel_parser::literal_pattern_expr(
+            &lit,
+            negated,
+            cel_parser::ExprSpan {
+                start: if negated { minus_span } else { lit_span },
+                end: lit_span,
+            },
+        )?;
         Ok((
             negated,
             lit,
@@ -738,7 +745,8 @@ mod tests {
     fn consume_literal_pattern_rejects_a_negated_unsigned_integer() {
         let stream = proc_macro2::TokenStream::from_str("-5u32").unwrap();
         let mut cursor = TokenCursor::new(LexLexer::new(stream.into_iter()).peekable());
-        assert!(cursor.consume_literal_pattern().is_err());
+        let error = cursor.consume_literal_pattern().unwrap_err();
+        assert_eq!(error.span().source_text().as_deref(), Some("-"));
     }
 
     /// Rejects negation of a Boolean literal pattern.
