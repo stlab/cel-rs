@@ -1,6 +1,6 @@
 # Nonexecuting checking and host metadata
 
-Status: proposed for maintainer approval.
+Status: approved by the maintainer on 2026-12-02.
 
 This design gives library maintainers and embedding-application authors one
 callback-free checking path for Adam sources. It addresses structural diagnostic
