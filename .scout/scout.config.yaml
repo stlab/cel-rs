@@ -1,5 +1,8 @@
 repository:
   repo_type: code
+index:
+  exclude_paths:
+  - .claude/worktrees/
 ignore:
 - '**/target/'
 - '**/node_modules/'
