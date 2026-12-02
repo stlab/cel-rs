@@ -122,7 +122,7 @@ mod tests {
     #[test]
     fn propagation_rejects_named_requirements() {
         let mut parsed = parser()
-            .parse_str("sheet s { source x: f64 = 1.0 require { @positive x > 0.0; }; }")
+            .parse_str("sheet s { source x: f64 = 1.0 require { x > 0.0, positive; }; }")
             .unwrap();
         propagate(&mut parsed).unwrap();
         let x = parsed.cell_names["x"].0;

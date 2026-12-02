@@ -116,7 +116,7 @@ fn requirements_filter_diagnostic_preserves_derived_value() {
 #[test]
 fn requirements_are_diagnostics_not_input_gates() {
     for kind in ["source", "cell"] {
-        let source = format!("sheet s {{ {kind} value = 1 require {{ @positive value > 0; }}; }}");
+        let source = format!("sheet s {{ {kind} value = 1 require {{ value > 0, positive; }}; }}");
         let mut parsed = adam_lang_book::support::parser()
             .parse_str(&source)
             .unwrap();

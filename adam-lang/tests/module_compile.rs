@@ -146,7 +146,7 @@ fn compiled_bodies_switch_branches_and_keep_instances_fresh() {
             "body.adm2",
             "sheet helper(a: i32, b: i32) { relationship { b := a; } }
          sheet all(a: i32, b: i32, flag: bool) {
-           cell private: i32 = 4 filter _ - _ + 4 require { private >= 0; @positive private > 0; };
+           cell private: i32 = 4 filter _ - _ + 4 require { private >= 0; private > 0, positive; };
            source limit: i32 = 10 filter 0..=20;
            cell empty: (i32, [f64]);
            out result := private + limit;
@@ -170,7 +170,7 @@ fn compiled_bodies_switch_branches_and_keep_instances_fresh() {
             "body.adm2",
             "sheet helper(a: i32, b: i32) { relationship { b := a; } }
          sheet all(a: i32, b: i32, flag: bool) {
-           cell private: i32 = 4 filter _ - _ + 4 require { private >= 0; @positive private > 0; };
+           cell private: i32 = 4 filter _ - _ + 4 require { private >= 0; private > 0, positive; };
            source limit: i32 = 10 filter 0..=20;
            cell empty: (i32, [f64]);
            out result := private + limit;

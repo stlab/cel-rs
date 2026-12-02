@@ -3,6 +3,126 @@
 use adam_lang::{AdamAstParser, TypeRegistry};
 use std::any::TypeId;
 
+/// Separates suffix metadata from commas within tuples, calls, arrays, records, and closures.
+#[test]
+fn requirement_suffix_follows_complete_nested_expressions() {
+    /// A host record whose fields participate in requirement predicates.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct Flags {
+        /// The first Boolean field.
+        left: bool,
+        /// The second Boolean field.
+        right: bool,
+    }
+    /// Registers the record constructor and field accessor used by both frontends.
+    fn environment() -> (TypeRegistry, cel_parser::OpLookup) {
+        let mut registry = TypeRegistry::new();
+        registry.register::<Flags>("Flags");
+        let boolean =
+            cel_parser::ResolvedLeafType::new("bool", cel_runtime::ValueType::leaf::<bool>());
+        let flags =
+            cel_parser::ResolvedLeafType::new("Flags", cel_runtime::ValueType::leaf::<Flags>());
+        let mut ops = cel_parser::OpLookup::new();
+        ops.register_record(cel_parser::RecordSchema {
+            ty: flags.clone(),
+            fields: vec![
+                cel_parser::RecordField {
+                    name: "left",
+                    ty: boolean.clone().into(),
+                },
+                cel_parser::RecordField {
+                    name: "right",
+                    ty: boolean.clone().into(),
+                },
+            ],
+            emit: Box::new(|body, _, _, _| {
+                body.op2(|left: bool, right: bool| Flags { left, right })
+            }),
+        })
+        .unwrap();
+        ops.register_operation(cel_parser::OperationSignature {
+            name: "left",
+            operands: vec![flags.into()],
+            result: boolean.into(),
+            emit: Box::new(|body, _| body.op1(|flags: Flags| flags.left)),
+        })
+        .unwrap();
+        (registry, ops)
+    }
+    let (registry, ops) = environment();
+    let (live_registry, live_ops) = environment();
+    let mut parser = adam_lang::AdamParser::new(live_registry, live_ops);
+    for predicate in [
+        "(|pair: (i32, i32)| true)((x, x))",
+        "(|a: i32, b: i32| a == b)(x, x)",
+        "(|values: [i32]| true)([x, x])",
+        "Flags { left: x > 0, right: x < 10 }.left",
+        "(|value: i32| value > 0)(x)",
+    ] {
+        let source = format!("sheet s {{ cell x: i32 = 1 require {{ {predicate}, x; }}; }}");
+        let formatted = adam_lang::format_source(&source).unwrap();
+        assert_eq!(adam_lang::format_source(&formatted).unwrap(), formatted);
+        for text in [&source, &formatted] {
+            let sheet = AdamAstParser::new().parse_str(text).unwrap();
+            assert!(sheet.errors.is_empty(), "{:?}", sheet.errors);
+            let adam_lang::ast::SheetItem::Cell(cell) = &sheet.items[0] else {
+                panic!("expected cell");
+            };
+            let requirement = &cell.require.as_ref().unwrap().requirements[0];
+            assert_eq!(requirement.name.as_deref(), Some("x"));
+            assert_eq!(
+                requirement
+                    .name_span
+                    .unwrap()
+                    .start
+                    .source_text()
+                    .as_deref(),
+                Some("x")
+            );
+            assert!(
+                adam_lang::check_sheet(&sheet, &registry, &ops).is_empty(),
+                "{text}"
+            );
+            let mut parsed = parser.parse_str(text).unwrap();
+            parsed.propagate().unwrap();
+            let x = parsed.cell_names["x"].0;
+            assert!(parsed.violated_requirements(x).next().is_none());
+            let id = parsed.cell_requirements(x).unwrap()[0];
+            assert_eq!(parsed.requirement_names[&id], "x");
+        }
+    }
+}
+
+/// Rejects malformed labels on every owner and recovers the following declaration.
+#[test]
+fn requirement_suffix_rejects_invalid_labels_and_preserves_recovery() {
+    for owner in ["cell x: i32 = 1", "source x: i32 = 1", "out x := 1"] {
+        for body in [
+            "@positive x > 0;",
+            "x > 0, \"positive\";",
+            "x > 0, @positive;",
+            "x > 0,;",
+            "x > 0, positive, another;",
+        ] {
+            let source = format!("sheet s {{ {owner} require {{ {body} }}; cell kept: i32 = 2; }}");
+            assert!(
+                adam_lang::AdamParser::new(TypeRegistry::new(), cel_parser::OpLookup::new())
+                    .parse_str(&source)
+                    .is_err(),
+                "{source}"
+            );
+            let sheet = AdamAstParser::new().parse_str(&source).unwrap();
+            assert!(!sheet.errors.is_empty(), "{source}");
+            assert!(
+                sheet.items.iter().any(|item| matches!(
+                    item, adam_lang::ast::SheetItem::Cell(cell) if cell.name == "kept"
+                )),
+                "{source}"
+            );
+        }
+    }
+}
+
 /// Preserves nested block payloads and valid fixed-point output at leading, inline, and closing gaps.
 #[test]
 fn nested_block_comments_survive_formatting_and_reparsing() {

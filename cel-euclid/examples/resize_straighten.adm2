@@ -9,43 +9,43 @@ sheet resize_straighten {
     cell width_pixels: i32 = 1600 filter min(_, 300000);
     cell height_pixels: i32 = 1200 filter min(_, 300000);
     cell width_inches: f64 = 5.333333333333333 require {
-        @positive_finite_width width_inches > 0.0 && width_inches <= 1.7976931348623157e308;
+        width_inches > 0.0 && width_inches <= 1.7976931348623157e308, positive_finite_width;
     };
     cell height_inches: f64 = 4.0 require {
-        @positive_finite_height height_inches > 0.0 && height_inches <= 1.7976931348623157e308;
+        height_inches > 0.0 && height_inches <= 1.7976931348623157e308, positive_finite_height;
     };
     source width_per_height: f64 = 1600.0 / 1200.0 require {
-        @positive_finite_aspect width_per_height > 0.0 && width_per_height <= 1.7976931348623157e308;
+        width_per_height > 0.0 && width_per_height <= 1.7976931348623157e308, positive_finite_aspect;
     };
     source resolution: f64 = 300.0 require {
-        @positive_finite_resolution resolution > 0.0 && resolution <= 1.7976931348623157e308;
+        resolution > 0.0 && resolution <= 1.7976931348623157e308, positive_finite_resolution;
     };
     cell image: Rect = Rect {
         origin: Point2D { x: 0.0, y: 0.0 },
         size: Size2D { width: 1600.0, height: 1200.0 }
     } require {
-        @valid_image image.is_finite() && image.width > 0.0 && image.height > 0.0
+        image.is_finite() && image.width > 0.0 && image.height > 0.0
             && image.max_x > image.min_x && image.max_y > image.min_y
-            && Point2D { x: image.max_x, y: image.max_y }.is_finite();
-        @width_max width_pixels <= 300000;
-        @height_max height_pixels <= 300000;
+            && Point2D { x: image.max_x, y: image.max_y }.is_finite(), valid_image;
+        width_pixels <= 300000, width_max;
+        height_pixels <= 300000, height_max;
     };
     source transform: Transform2D = identity_transform();
     cell crop: Rect = Rect {
         origin: Point2D { x: 0.0, y: 0.0 },
         size: Size2D { width: 1600.0, height: 1200.0 }
     } require {
-        @positive_effective_crop crop.is_finite() && crop.width > 0.0 && crop.height > 0.0
+        crop.is_finite() && crop.width > 0.0 && crop.height > 0.0
             && crop.max_x > crop.min_x && crop.max_y > crop.min_y
-            && Point2D { x: crop.max_x, y: crop.max_y }.is_finite();
+            && Point2D { x: crop.max_x, y: crop.max_y }.is_finite(), positive_effective_crop;
     };
     cell shrink: f64 = 1.0 require {
-        @representable_shrink shrink > 0.0 && shrink <= 1.0
-            && 1.0 / shrink <= 1.7976931348623157e308;
+        shrink > 0.0 && shrink <= 1.0
+            && 1.0 / shrink <= 1.7976931348623157e308, representable_shrink;
     };
-    cell precise: bool = true require { @sufficient_fit_and_presentation_precision precise; };
+    cell precise: bool = true require { precise, sufficient_fit_and_presentation_precision; };
     cell presentation: Transform2D = identity_transform() require {
-        @finite_presentation presentation.is_finite();
+        presentation.is_finite(), finite_presentation;
     };
 
     relationship pixel_axis(inches: width_inches, pixels: width_pixels, resolution: resolution);
@@ -74,5 +74,5 @@ sheet resize_straighten {
                     max(abs(image.min_y), abs(image.max_y))
                 )
             )
-    ) require { @closed_edges coverage; };
+    ) require { coverage, closed_edges; };
 }

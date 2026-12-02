@@ -32,7 +32,7 @@
 //! out_decl           = "out" identifier [":" type_expr] ":=" expression
 //!                        [ cell_filter ] [ require_block ] ";".
 //! require_block      = "require" "{" { requirement } "}".
-//! requirement        = [ "@" identifier ] expression ";".
+//! requirement        = expression [ "," identifier ] ";".
 //! ```
 //!
 //! Every production uses strict LL(1) parsing: a comma commits to another item.

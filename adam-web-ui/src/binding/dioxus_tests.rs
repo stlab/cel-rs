@@ -84,7 +84,7 @@ fn owner_rejects_initial_false_output_requirement() {
         Rc::new(|| {
             crate::build_sheet(
                 "sheet s { cell amount: i32 = 0;
-                    out total := amount require { @positive total > 0; }; }",
+                    out total := amount require { total > 0, positive; }; }",
                 "initial-output.adm2",
             )
         }),
@@ -97,14 +97,14 @@ fn owner_rejects_initial_false_output_requirement() {
     assert_eq!(issues[0].key, "total");
     assert_eq!(issues[0].requirement.as_deref(), Some("positive"));
     let location = issues[0].labels[0].location.as_ref().unwrap();
-    assert!(location.source.text().contains("@positive total > 0"));
+    assert!(location.source.text().contains("total > 0, positive"));
 }
 
 /// Builds an editable value and a validation boundary.
 fn factory() -> ModelFactory {
     Rc::new(|| {
         crate::build_sheet(
-            "sheet s { cell x: i32 = 1; out result := x require { @positive x > 0; }; }",
+            "sheet s { cell x: i32 = 1; out result := x require { x > 0, positive; }; }",
             "same.adm2",
         )
     })

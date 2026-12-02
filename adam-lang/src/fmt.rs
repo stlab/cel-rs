@@ -795,7 +795,7 @@ fn write_cell_clauses(
     ));
 }
 
-/// Writes one `[ "@" identifier " " ] ...;` requirement.
+/// Writes one `expression [ "," identifier ] ";"` requirement, retaining source-gap comments.
 ///
 /// - Complexity: O(v + b + g + c + p + T) time and O(b + g + h + A) space,
 ///   using the module's writer cost dimensions for the requirement and its expression.
@@ -812,22 +812,22 @@ fn write_requirement(
         depth,
     );
     out.push_str(&indent(depth));
+    let suffix_columns = req.name.as_ref().map_or(1, |name| name.chars().count() + 3);
+    write_expression(out, source, &req.body, depth, suffix_columns);
+    let mut last_span = req.body.span();
     if let Some(name) = &req.name {
-        out.push('@');
+        let name_span = req.name_span.unwrap_or(last_span);
+        out.push_str(&emit_decl_gap(source, last_span, name_span, &[","], depth));
         out.push_str(name);
-        // Recover any comment between the `@label` and the body (e.g. `@c /* keep */ w <= 10`).
-        if let Some(name_span) = req.name_span {
-            out.push_str(&emit_decl_gap(
-                source,
-                name_span,
-                req.body.span(),
-                &[],
-                depth,
-            ));
-        }
-        out.push(' ');
+        last_span = name_span;
     }
-    write_expression(out, source, &req.body, depth, 1);
+    out.push_str(&emit_decl_gap(
+        source,
+        last_span,
+        point_span(req.span.end),
+        &[],
+        depth,
+    ));
     write_line_end(out, ";", req.trailing_line_comment.as_ref(), depth);
 }
 
@@ -1678,8 +1678,8 @@ mod tests {
     /// Preserves requirement order while formatting an output.
     #[test]
     fn formats_an_out_with_requirements_in_declaration_order() {
-        let source = "sheet s {\n    out area: f64 := width * height require {\n        @max_area width * height <= max_area;\n    };\n}";
-        let expected = "sheet s {\n    out area: f64 := width * height require {\n        @max_area width * height <= max_area;\n    };\n}\n";
+        let source = "sheet s {\n    out area: f64 := width * height require {\n        width * height <= max_area, max_area;\n    };\n}";
+        let expected = "sheet s {\n    out area: f64 := width * height require {\n        width * height <= max_area, max_area;\n    };\n}\n";
         assert_eq!(format(source), expected);
     }
 
@@ -1687,7 +1687,7 @@ mod tests {
     #[test]
     fn formats_a_cell_with_a_require_block() {
         let source =
-            "sheet s {\n    cell x: i32 = 5 require {\n        @positive x > 0;\n    };\n}";
+            "sheet s {\n    cell x: i32 = 5 require {\n        x > 0, positive;\n    };\n}";
         assert_eq!(format(source), format!("{source}\n"));
     }
 
@@ -1695,7 +1695,7 @@ mod tests {
     #[test]
     fn formats_a_source_with_a_require_block() {
         let source =
-            "sheet s {\n    source x: i32 = 5 require {\n        @positive x > 0;\n    };\n}";
+            "sheet s {\n    source x: i32 = 5 require {\n        x > 0, positive;\n    };\n}";
         assert_eq!(format(source), format!("{source}\n"));
     }
 
@@ -1879,8 +1879,8 @@ mod tests {
     /// Preserves comments before an output requirement block closes.
     #[test]
     fn formats_a_trailing_comment_before_a_requires_closing_brace() {
-        let source = "sheet s {\n    out area: f64 := w require {\n        @c w <= 10.0;\n        // trailing\n    };\n}";
-        let expected = "sheet s {\n    out area: f64 := w require {\n        @c w <= 10.0;\n        // trailing\n    };\n}\n";
+        let source = "sheet s {\n    out area: f64 := w require {\n        w <= 10.0, c;\n        // trailing\n    };\n}";
+        let expected = "sheet s {\n    out area: f64 := w require {\n        w <= 10.0, c;\n        // trailing\n    };\n}\n";
         assert_eq!(format(source), expected);
     }
 
@@ -1891,8 +1891,8 @@ mod tests {
         // `cell`'s own `require` block — regression test for the comment being silently dropped
         // (never attached, so never written back out) because `attach_trivia` only recovered
         // require-block trivia for `SheetItem::Out`, not `SheetItem::Cell`/`SheetItem::Source`.
-        let source = "sheet s {\n    cell a: i32 = 1 require {\n        @r a > 0;\n        // trailing\n    };\n}";
-        let expected = "sheet s {\n    cell a: i32 = 1 require {\n        @r a > 0;\n        // trailing\n    };\n}\n";
+        let source = "sheet s {\n    cell a: i32 = 1 require {\n        a > 0, r;\n        // trailing\n    };\n}";
+        let expected = "sheet s {\n    cell a: i32 = 1 require {\n        a > 0, r;\n        // trailing\n    };\n}\n";
         assert_eq!(format(source), expected);
     }
 
@@ -1901,8 +1901,8 @@ mod tests {
     fn formats_a_trailing_comment_before_a_sources_requires_closing_brace() {
         // Mirrors `formats_a_trailing_comment_before_a_requires_closing_brace`, but for a
         // `source`'s own `require` block.
-        let source = "sheet s {\n    source a: i32 = 1 require {\n        @r a > 0;\n        // trailing\n    };\n}";
-        let expected = "sheet s {\n    source a: i32 = 1 require {\n        @r a > 0;\n        // trailing\n    };\n}\n";
+        let source = "sheet s {\n    source a: i32 = 1 require {\n        a > 0, r;\n        // trailing\n    };\n}";
+        let expected = "sheet s {\n    source a: i32 = 1 require {\n        a > 0, r;\n        // trailing\n    };\n}\n";
         assert_eq!(format(source), expected);
     }
 
@@ -2075,8 +2075,8 @@ mod tests {
     #[test]
     fn formats_a_same_line_trailing_comment_before_a_requires_closing_brace() {
         let source =
-            "sheet s {\n    out area: f64 := w require {\n        @c w <= 10.0; // note\n    };\n}";
-        let expected = "sheet s {\n    out area: f64 := w require {\n        @c w <= 10.0; // note\n    };\n}\n";
+            "sheet s {\n    out area: f64 := w require {\n        w <= 10.0, c; // note\n    };\n}";
+        let expected = "sheet s {\n    out area: f64 := w require {\n        w <= 10.0, c; // note\n    };\n}\n";
         assert_eq!(format(source), expected);
     }
 
@@ -2205,7 +2205,7 @@ mod tests {
     /// Retains comments preceding a requirement clause.
     #[test]
     fn preserves_a_comment_before_the_require_keyword() {
-        let source = "sheet s {\n    out area: f64 := w /* keep */ require {\n        @c w <= 10.0;\n    };\n}";
+        let source = "sheet s {\n    out area: f64 := w /* keep */ require {\n        w <= 10.0, c;\n    };\n}";
         let once = format_source(source).unwrap();
         assert!(once.contains("/* keep */"), "comment dropped: {once:?}");
     }
@@ -2233,7 +2233,7 @@ mod tests {
     #[test]
     fn preserves_a_comment_between_the_require_keyword_and_brace() {
         assert_comment_survives_and_is_idempotent(
-            "sheet s {\n    out area: f64 := w require /* keep */ {\n        @c w <= 10.0;\n    };\n}",
+            "sheet s {\n    out area: f64 := w require /* keep */ {\n        w <= 10.0, c;\n    };\n}",
         );
     }
 
@@ -2255,9 +2255,48 @@ mod tests {
 
     /// Retains a requirement-label gap comment at a formatting fixed point.
     #[test]
-    fn preserves_a_comment_between_a_requirement_label_and_body() {
+    fn preserves_a_comment_between_a_requirement_body_and_label() {
         assert_comment_survives_and_is_idempotent(
-            "sheet s {\n    out area: f64 := w require {\n        @c /* keep */ w <= 10.0;\n    };\n}",
+            "sheet s {\n    out area: f64 := w require {\n        w <= 10.0, /* keep */ c;\n    };\n}",
+        );
+    }
+
+    /// Preserves suffix and terminator comments once, in order, at a formatting fixed point.
+    #[test]
+    fn requirement_suffix_preserves_comments_and_formatting_fixed_point() {
+        let source = "sheet s {
+            cell x: i32 = 1 require {
+                x > 0 /* before_comma */, /* after_comma */ positive /* before_semi */;
+                x > 0, // before_label
+                    another // before_terminator
+                    ;
+                x > 0 // before_unlabelled_semi
+                    ;
+            };
+        }";
+        let formatted = format_source(source).unwrap();
+        let mut previous = 0;
+        for marker in [
+            "before_comma",
+            "after_comma",
+            "before_semi",
+            "before_label",
+            "before_terminator",
+            "before_unlabelled_semi",
+        ] {
+            assert_eq!(formatted.matches(marker).count(), 1, "{formatted}");
+            let position = formatted.find(marker).unwrap();
+            assert!(position > previous, "{formatted}");
+            previous = position;
+        }
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+
+        let sheet = crate::AdamAstParser::new()
+            .parse_str("sheet s { cell x: i32 = 1 require { x > 0, positive; x < 10; }; }")
+            .unwrap();
+        assert_eq!(
+            format_sheet(&sheet, ""),
+            "sheet s {\n    cell x: i32 = 1 require {\n        x > 0, positive;\n        x < 10;\n    };\n}\n"
         );
     }
 

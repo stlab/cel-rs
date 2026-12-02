@@ -2,6 +2,34 @@
 
 use adam_lang::format_source;
 
+/// Counts suffix identifiers in exact-fit layout, including Unicode scalar columns.
+#[test]
+fn requirement_suffix_participates_in_exact_width_layout() {
+    for label in ["named", "名付け済み"] {
+        for (length, wraps) in [(84, false), (85, true)] {
+            let predicate = format!("{} > 0", "x".repeat(length - 4));
+            let source = format!("sheet s {{ cell x = 1 require {{ {predicate}, {label}; }}; }}");
+            let formatted = format_source(&source).unwrap();
+            assert_eq!(formatted.contains("\n            > "), wraps, "{formatted}");
+            assert!(
+                formatted.lines().all(|line| line.chars().count() <= 100),
+                "{formatted}"
+            );
+            if !wraps {
+                assert!(
+                    formatted.lines().any(|line| line.chars().count() == 100),
+                    "{formatted}"
+                );
+            }
+            assert!(
+                formatted.lines().all(|line| line.trim_end() == line),
+                "{formatted}"
+            );
+            assert_eq!(format_source(&formatted).unwrap(), formatted);
+        }
+    }
+}
+
 /// Declaration prefixes and the terminating semicolon participate in exact-width decisions.
 #[test]
 fn declaration_prefix_and_semicolon_determine_exact_fit() {
@@ -98,7 +126,7 @@ fn expression_sites_respect_the_sheet_width() {
         format!("source value = {expr};"),
         format!("out value := {expr};"),
         format!("cell value = 0 filter |v: i32| {expr};"),
-        format!("cell value = 0 require {{ @named {expr}; }};"),
+        format!("cell value = 0 require {{ {expr}, named; }};"),
         format!("relationship {{ value := {expr}; }}"),
         format!("conditional {expr} {{ _ => {{}} }}"),
     ] {

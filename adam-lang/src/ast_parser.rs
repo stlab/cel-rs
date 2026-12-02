@@ -769,16 +769,16 @@ impl AdamAstParser {
         })
     }
 
-    /// `requirement = [ "@" identifier ] expression ";".`
+    /// `requirement = expression [ "," identifier ] ";".`
     fn parse_requirement(&mut self, cursor: &mut TokenCursor) -> Result<ast::RequirementDecl> {
         let decl_start = cursor.peek_span();
-        let (name, name_span) = if cursor.consume_punct("@") {
+        let body = self.parse_cel_expression(cursor)?;
+        let (name, name_span) = if cursor.consume_punct(",") {
             let (name, span) = cursor.consume_ident()?;
             (Some(name), Some(point(span)))
         } else {
             (None, None)
         };
-        let body = self.parse_cel_expression(cursor)?;
         let semi_span = cursor.expect_punct(";")?;
         Ok(ast::RequirementDecl {
             name,
@@ -1597,8 +1597,8 @@ mod tests {
                 r#"
             sheet s {
                 out area: f64 := width * height require {
-                    @max_area width * height <= max_area;
-                    @max_width width <= max_width;
+                    width * height <= max_area, max_area;
+                    width <= max_width, max_width;
                 };
             }
         "#,

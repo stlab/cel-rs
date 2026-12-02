@@ -64,7 +64,7 @@ fn recursive_sources_update_twice() {
             source pairs: [(i32, [f64])] filter _.head;
             cell copy: [(i32, [f64])];
             relationship { copy := pairs; }
-            out wrapped: ([(i32, [f64])],) := (copy,) require { @valid copy.nonempty; };
+            out wrapped: ([(i32, [f64])],) := (copy,) require { copy.nonempty, valid; };
         }",
         )
         .unwrap();
@@ -766,7 +766,7 @@ fn compound_dependencies_drive_conditionals_and_requirements() {
     let mut sheet = AdamParser::new(types, ops)
         .parse_str(
             "sheet s {
-            source pairs: [(i32, [f64])] require { @valid pairs.nonempty; };
+            source pairs: [(i32, [f64])] require { pairs.nonempty, valid; };
             source a: i32 = 11; source b: i32 = 22; cell result: i32;
             conditional pairs.nonempty {
                 true => { relationship { result := a; } }

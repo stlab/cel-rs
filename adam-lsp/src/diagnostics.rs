@@ -268,6 +268,29 @@ mod tests {
         assert!(diagnostics.iter().any(|d| d.message.contains("operand")));
     }
 
+    /// Includes the suffix label while locating a non-Boolean predicate, not its metadata.
+    #[test]
+    fn requirement_suffix_reports_the_label_and_predicate_range() {
+        assert!(
+            diagnostics_for_source(
+                "sheet s {\n    cell x: i32 = 1 require {\n        x > 0, positive;\n    };\n}"
+            )
+            .is_empty()
+        );
+        let diagnostics = diagnostics_for_source(
+            "sheet s {\n    cell x: i32 = 1 require {\n        x, positive;\n    };\n}",
+        );
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(
+            diagnostics[0].message.contains("positive"),
+            "{diagnostics:?}"
+        );
+        assert_eq!(
+            diagnostics[0].range,
+            Range::new(Position::new(2, 8), Position::new(2, 9))
+        );
+    }
+
     /// Accepts a clean typed initializer.
     #[test]
     fn clean_sheet_has_no_diagnostics() {

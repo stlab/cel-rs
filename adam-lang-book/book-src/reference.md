@@ -36,7 +36,7 @@ conditional_branch = (literal_pattern | "_") "=>" "{"
 out_decl           = "out" identifier [ ":" type_expr ] ":=" expression
                        [ cell_filter ] [ require_block ] ";".
 require_block      = "require" "{" { requirement } "}".
-requirement        = [ "@" identifier ] expression ";".
+requirement        = expression [ "," identifier ] ";".
 ```
 
 `expression`, literals, identifiers, operators, `if`/`else`, casts, ranges, closures,
@@ -279,8 +279,11 @@ See the [filters chapter](filters.md) for the full model and worked examples.
 - `out name := expr;` declares a cell derived only by `expr`.
   Host writes, relationships, and additional `out` declarations cannot write it.
   Later declarations may read it; see [outputs and requirements](outputs.md).
-- `require { [ "@" name ] expr; ... }` attaches boolean checks, each with an optional
-  `@name` label to a `cell`, `source`, or `out` declaration, after any filter.
+- `require { expr [ "," identifier ]; ... }` attaches boolean checks to a `cell`,
+  `source`, or `out` declaration, after any filter. The optional suffix identifier
+  is a display label, unique within that declaration, not a cell reference or
+  runtime identity. Different declarations can reuse labels; unlabelled checks
+  have no synthetic name. String labels are invalid.
   Each requirement deduces its dependencies separately from the declaration's expression.
   A failing requirement does not stop resolution or value computation; hosts query its
   diagnostic through the [embedding API](#the-host-embedding-api).

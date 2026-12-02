@@ -41,7 +41,7 @@ pub struct RuntimeFailure {
 pub struct ValidationIssue {
     /// Stable public name or authored label of the affected cell.
     pub key: String,
-    /// Explicit `@name` requirement label, when present.
+    /// Explicit requirement suffix label, when present.
     pub requirement: Option<String>,
     /// Source labels for the false requirement.
     pub labels: Vec<SourceLabel>,
@@ -429,7 +429,7 @@ mod tests {
     #[test]
     fn construction_rejects_initial_requirement_violation() {
         let result = build_sheet(
-            "sheet s { cell x: i64 = -1i64 require { @positive x > 0i64; }; }",
+            "sheet s { cell x: i64 = -1i64 require { x > 0i64, positive; }; }",
             "s.adm2",
         );
         let Err(error) = result else {
@@ -446,7 +446,7 @@ mod tests {
                 label
                     .location
                     .as_ref()
-                    .is_some_and(|location| location.source.text().contains("@positive"))
+                    .is_some_and(|location| location.source.text().contains(", positive;"))
             }),
             "validation issue should retain its authored requirement source"
         );
@@ -461,7 +461,7 @@ mod tests {
     #[test]
     fn validation_diagnostic_uses_requested_file_name() {
         let error = build_sheet(
-            "sheet s { cell x: i64 = -1i64 require { @positive x > 0i64; }; }",
+            "sheet s { cell x: i64 = -1i64 require { x > 0i64, positive; }; }",
             "s.adm2",
         )
         .err()

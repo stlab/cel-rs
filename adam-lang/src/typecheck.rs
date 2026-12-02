@@ -1097,7 +1097,7 @@ mod tests {
     /// Diagnoses a non-Boolean cell requirement.
     #[test]
     fn cell_requirement_non_bool_body_is_a_diagnostic() {
-        let sheet = parse("sheet s { cell x: i32 = 5 require { @positive x; }; }");
+        let sheet = parse("sheet s { cell x: i32 = 5 require { x, positive; }; }");
         let diagnostics = check_sheet(&sheet, &TypeRegistry::new(), &cel_parser::OpLookup::new());
         assert_eq!(diagnostics.len(), 1);
     }
@@ -1381,7 +1381,7 @@ mod tests {
         let sheet = parse(
             "sheet s { cell width: f64; cell max_width: f64; \
              out area: f64 := width require { \
-                 @max_width width <= max_width; \
+                 width <= max_width, max_width; \
              }; }",
         );
         let diags = check_sheet(&sheet, &TypeRegistry::new(), &cel_parser::OpLookup::new());
@@ -1394,7 +1394,7 @@ mod tests {
         let sheet = parse(
             "sheet s { cell width: f64; \
              out area: f64 := width require { \
-                 @bogus width; \
+                 width, bogus; \
              }; }",
         );
         let diags = check_sheet(&sheet, &TypeRegistry::new(), &cel_parser::OpLookup::new());

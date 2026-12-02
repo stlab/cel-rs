@@ -26,7 +26,7 @@ fn factory() -> ModelFactory {
                 cell ranged: i64 = 9007199254740993i64
                     filter 9007199254740992i64..=9007199254740994i64;
                 cell unused: i32 = 2;
-                out result := (text, flag, a, b, ranged) require { @keep flag; };
+                out result := (text, flag, a, b, ranged) require { flag, keep; };
             }"#,
             "same.adm2",
         )?;
@@ -497,7 +497,7 @@ fn output_requirement_rejection_preserves_accepted_views_and_authored_diagnostic
                     "sheet validation {
                         cell amount: i32 = 1;
                         out total := amount require {
-                            @positive total > 0;
+                            total > 0, positive;
                             total != 0;
                         };
                     }",
@@ -559,7 +559,7 @@ fn output_requirement_rejection_preserves_accepted_views_and_authored_diagnostic
         assert_eq!(issue.labels.len(), 1);
         assert!(!issue.labels[0].label.is_empty());
         let location = issue.labels[0].location.as_ref().unwrap();
-        assert!(location.source.text().contains("@positive total > 0"));
+        assert!(location.source.text().contains("total > 0, positive"));
         assert!(location.source.text().contains("total != 0"));
     }
     drop(state);
