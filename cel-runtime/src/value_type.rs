@@ -815,7 +815,15 @@ impl ValueType {
     }
 
     /// Returns whether the frozen plan can format every required child.
-    pub(crate) fn can_debug(&self) -> bool {
+    ///
+    /// # Examples
+    /// ```
+    /// use cel_runtime::{Leaf, ValueType};
+    /// assert!(!ValueType::leaf::<i32>().can_debug());
+    /// let debuggable = ValueType::leaf::<i32>().with_debug::<Leaf<i32>>().unwrap();
+    /// assert!(debuggable.can_debug());
+    /// ```
+    pub fn can_debug(&self) -> bool {
         self.0.debuggable
     }
 

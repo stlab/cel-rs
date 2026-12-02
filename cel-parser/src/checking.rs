@@ -1,0 +1,1397 @@
+//! Owns callback-free checking catalogs.
+//!
+//! Project host registrations once, or import a validated description, then borrow
+//! the resulting environment for every expression:
+//!
+//! ```
+//! use cel_parser::checking::{CheckingBuilder, CheckingEnvironment};
+//! let environment = CheckingBuilder::new().finish().unwrap();
+//! let imported = CheckingEnvironment::from_description(environment.description().clone()).unwrap();
+//! assert!(imported.resolve_type("i32").is_some());
+//! ```
+
+use crate::{Expr, ExprSpan, OpLookup, ParseError, ResolvedLeafType, ResolvedType, Ty, TypeExpr};
+use serde::{Deserialize, Serialize};
+use std::{
+    any::TypeId,
+    collections::{HashMap, HashSet},
+    fmt,
+    sync::Arc,
+};
+
+/// Describes value operations without retaining their implementations.
+///
+/// # Examples
+/// See the module example for catalog construction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    /// A default value is registered.
+    pub default_available: bool,
+    /// Values support argument cloning.
+    pub cloneable: bool,
+    /// Values support comparison.
+    pub comparable: bool,
+    /// Values support diagnostic formatting.
+    pub debuggable: bool,
+}
+
+/// Distinguishes transient host identities from identities owned by one catalog.
+#[derive(Clone, Debug)]
+enum Identity {
+    Host(TypeId),
+    Catalog(Arc<()>, u32),
+}
+
+/// A nominal identity, diagnostic name, and callback-free capabilities.
+///
+/// Equality ignores aliases and capabilities. Independent catalogs never share identities.
+/// Host leaves are rebound at the checking boundary; imported leaves have no runtime identity.
+///
+/// # Examples
+/// See [`CheckingEnvironment::resolve_type`].
+#[derive(Clone, Debug)]
+pub struct NominalLeaf {
+    identity: Identity,
+    name: Arc<str>,
+    /// Value capabilities retained by projection.
+    pub capabilities: Capabilities,
+}
+
+impl PartialEq for NominalLeaf {
+    /// Compares nominal identity, independently of diagnostic spelling.
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.identity, &other.identity) {
+            (Identity::Host(a), Identity::Host(b)) => a == b,
+            (Identity::Catalog(a, i), Identity::Catalog(b, j)) => Arc::ptr_eq(a, b) && i == j,
+            _ => false,
+        }
+    }
+}
+impl Eq for NominalLeaf {}
+
+impl NominalLeaf {
+    /// Copies semantic facts from a host leaf without retaining executable descriptors.
+    ///
+    /// - Complexity: O(l) for diagnostic name length l.
+    pub(crate) fn from_host(leaf: &ResolvedLeafType) -> Self {
+        Self {
+            identity: Identity::Host(leaf.type_id()),
+            name: Arc::from(leaf.type_name()),
+            capabilities: Capabilities {
+                cloneable: leaf.element_type().can_clone_for_argument(),
+                comparable: leaf.element_type().can_compare(),
+                debuggable: leaf.element_type().can_debug(),
+                default_available: false,
+            },
+        }
+    }
+
+    /// Borrows the diagnostic name.
+    ///
+    /// # Examples
+    /// See [`CheckingEnvironment::resolve_type`].
+    pub fn type_name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns a host binding identity, or `None` for catalog-owned leaves.
+    ///
+    /// # Examples
+    /// See the module example; imported identities are catalog-local.
+    pub fn type_id(&self) -> Option<TypeId> {
+        match self.identity {
+            Identity::Host(id) => Some(id),
+            Identity::Catalog(..) => None,
+        }
+    }
+}
+
+/// Describes a recursive shape using catalog-local leaf references.
+///
+/// Structural nodes form owned trees; nominal record references may be recursive.
+///
+/// # Examples
+/// See [`CheckingDescription`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum CheckingType {
+    /// A nominal catalog reference.
+    Leaf(u32),
+    /// A homogeneous array.
+    Array(Box<CheckingType>),
+    /// A source-ordered tuple.
+    Tuple(Vec<CheckingType>),
+    /// Ordered parameters and a result.
+    Callable(Vec<CheckingType>, Box<CheckingType>),
+}
+
+/// Describes a nominal leaf and its source aliases.
+///
+/// # Examples
+/// See [`CheckingDescription`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeDescription {
+    /// The catalog-local identity.
+    pub id: u32,
+    /// The canonical diagnostic name.
+    pub name: String,
+    /// Declared source aliases and reserved builtin literal-kind names.
+    pub aliases: Vec<String>,
+    /// A language primitive name, when this is a primitive.
+    pub primitive: Option<String>,
+    /// Available value operations.
+    pub capabilities: Capabilities,
+    /// The element accepted by inclusive-range filtering.
+    pub range_element: Option<u32>,
+}
+
+/// Describes an overload; member operands begin with the receiver.
+///
+/// # Examples
+/// See [`CheckingBuilder::register_lookup`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationDescription {
+    /// The callable operation name.
+    pub name: String,
+    /// Ordered operand shapes.
+    pub operands: Vec<CheckingType>,
+    /// The result shape.
+    pub result: CheckingType,
+}
+
+/// Describes required record fields in canonical order.
+///
+/// # Examples
+/// See [`CheckingBuilder::register_lookup`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordDescription {
+    /// The constructor's source name.
+    pub name: String,
+    /// The constructed nominal identity.
+    pub ty: u32,
+    /// Required field names and complete shapes.
+    pub fields: Vec<(String, CheckingType)>,
+}
+
+/// Describes a function-value marker and its dispatch name.
+///
+/// # Examples
+/// See [`CheckingBuilder::register_lookup`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionDescription {
+    /// The source callable name.
+    pub name: String,
+    /// The nominal function marker.
+    pub marker: u32,
+}
+
+/// An owned serializable checking catalog without Rust identities or callbacks.
+///
+/// Leaf IDs are local references, not cross-environment equality.
+///
+/// # Examples
+/// ```
+/// let environment = cel_parser::checking::CheckingBuilder::new().finish().unwrap();
+/// let description = environment.description().clone();
+/// assert!(!description.types.is_empty());
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckingDescription {
+    /// The language builtin/checker contract.
+    pub builtin_contract: u32,
+    /// Nominal identities and aliases.
+    pub types: Vec<TypeDescription>,
+    /// Persistent operation overloads.
+    pub operations: Vec<OperationDescription>,
+    /// Record field contracts.
+    pub records: Vec<RecordDescription>,
+    /// Function marker contracts.
+    pub functions: Vec<FunctionDescription>,
+}
+
+/// Rejects invalid descriptions or registrations lacking checking metadata.
+///
+/// # Examples
+/// See [`CheckingEnvironment::from_description`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetadataError(pub String);
+impl fmt::Display for MetadataError {
+    /// Formats the failing metadata condition.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for MetadataError {}
+
+/// Records whether the catalog is authoritative for application declarations.
+///
+/// # Examples
+/// See [`check_expr_with_environment`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetadataAvailability {
+    /// Unknown declarations are errors.
+    Complete,
+    /// Missing host facts produce incomplete-check diagnostics.
+    Unavailable,
+}
+
+/// Retains an inferred value, definite errors, and unavailable-metadata diagnostics.
+///
+/// # Examples
+/// See [`check_expr_with_environment`].
+pub struct CheckingReport<T> {
+    /// The best-effort checking result.
+    pub value: T,
+    /// Definite source errors.
+    pub diagnostics: Vec<ParseError>,
+    /// Checks requiring unavailable host metadata.
+    pub incomplete: Vec<ParseError>,
+}
+
+/// Owns validated nominal identities and indexed semantic contracts.
+///
+/// No environment contains executable descriptors or callbacks.
+///
+/// # Examples
+/// See the module example.
+pub struct CheckingEnvironment {
+    description: CheckingDescription,
+    types: HashMap<u32, Ty>,
+    type_indices: HashMap<u32, usize>,
+    names: HashMap<String, u32>,
+    generic_names: HashMap<(String, Vec<CheckingType>), u32>,
+    operations: HashMap<String, Vec<SemanticOperation>>,
+    records: HashMap<String, SemanticRecord>,
+    functions: HashMap<String, Ty>,
+    function_names: HashMap<u32, String>,
+}
+
+/// Stores a lowered operation shape for repeated checking.
+pub(crate) struct SemanticOperation {
+    pub(crate) operands: Vec<Ty>,
+    pub(crate) result: Ty,
+}
+/// Stores a lowered required-field schema.
+pub(crate) struct SemanticRecord {
+    pub(crate) ty: Ty,
+    pub(crate) fields: Vec<(String, Ty)>,
+}
+
+impl CheckingEnvironment {
+    /// Validates and owns a description with fresh catalog-local nominal identities.
+    ///
+    /// - Complexity: Expected O(n log n + n · d) time and O(n) space for
+    ///   description size n and concrete-alias nesting depth d.
+    ///
+    /// # Errors
+    /// Rejects incompatible builtin contracts, duplicate identities/names/signatures,
+    /// unresolved references, invalid primitives, and shapes deeper than 128 nodes.
+    ///
+    /// # Examples
+    /// See the module example.
+    pub fn from_description(description: CheckingDescription) -> Result<Self, MetadataError> {
+        validate(&description)?;
+        Self::from_validated_description(description)
+    }
+
+    /// Lowers validated facts into indexed, freshly owned semantic identities.
+    ///
+    /// - Complexity: Expected O(n log n + n · d) for description size n and alias depth d.
+    fn from_validated_description(description: CheckingDescription) -> Result<Self, MetadataError> {
+        let owner = Arc::new(());
+        let types: HashMap<_, _> = description
+            .types
+            .iter()
+            .map(|leaf| {
+                let ty = leaf
+                    .primitive
+                    .as_deref()
+                    .and_then(Ty::from_name)
+                    .unwrap_or_else(|| {
+                        Ty::Registered(NominalLeaf {
+                            identity: Identity::Catalog(owner.clone(), leaf.id),
+                            name: Arc::from(leaf.name.as_str()),
+                            capabilities: leaf.capabilities,
+                        })
+                    });
+                (leaf.id, ty)
+            })
+            .collect();
+        let names = description
+            .types
+            .iter()
+            .flat_map(|leaf| {
+                leaf.aliases
+                    .iter()
+                    .map(move |alias| (alias.clone(), leaf.id))
+            })
+            .collect();
+        let mut operations: HashMap<String, Vec<SemanticOperation>> = HashMap::new();
+        for operation in &description.operations {
+            operations
+                .entry(operation.name.clone())
+                .or_default()
+                .push(SemanticOperation {
+                    operands: operation
+                        .operands
+                        .iter()
+                        .map(|ty| lower(ty, &types))
+                        .collect(),
+                    result: lower(&operation.result, &types),
+                });
+        }
+        let mut records = HashMap::new();
+        for record in &description.records {
+            records.insert(
+                record.name.clone(),
+                SemanticRecord {
+                    ty: types[&record.ty].clone(),
+                    fields: record
+                        .fields
+                        .iter()
+                        .map(|(name, ty)| (name.clone(), lower(ty, &types)))
+                        .collect(),
+                },
+            );
+        }
+        let functions = description
+            .functions
+            .iter()
+            .map(|function| (function.name.clone(), types[&function.marker].clone()))
+            .collect();
+        let function_names = description
+            .functions
+            .iter()
+            .map(|function| (function.marker, function.name.clone()))
+            .collect();
+        let type_indices = description
+            .types
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| (ty.id, index))
+            .collect();
+        let mut environment = Self {
+            description,
+            types,
+            type_indices,
+            names,
+            generic_names: HashMap::new(),
+            operations,
+            records,
+            functions,
+            function_names,
+        };
+        environment.index_generic_names()?;
+        Ok(environment)
+    }
+
+    /// Borrows the validated wire description.
+    ///
+    /// # Examples
+    /// See [`CheckingDescription`].
+    pub fn description(&self) -> &CheckingDescription {
+        &self.description
+    }
+
+    /// Resolves a registered source name, preserving aliases and catalog ownership.
+    ///
+    /// - Complexity: Expected O(l + t) for name bytes l and returned shape size t.
+    ///
+    /// # Examples
+    /// ```
+    /// let env = cel_parser::checking::CheckingBuilder::new().finish().unwrap();
+    /// assert_eq!(env.resolve_type("i32"), Some(cel_parser::Ty::I32));
+    /// ```
+    pub fn resolve_type(&self, name: &str) -> Option<Ty> {
+        self.names.get(name).map(|id| self.types[id].clone())
+    }
+
+    /// Returns value capabilities for a nominal or primitive type in this catalog.
+    ///
+    /// Structural and foreign-catalog types have no nominal capability entry.
+    ///
+    /// # Examples
+    /// ```
+    /// let env = cel_parser::checking::CheckingBuilder::new().finish().unwrap();
+    /// assert!(env.capabilities(&cel_parser::Ty::I32).unwrap().cloneable);
+    /// ```
+    pub fn capabilities(&self, ty: &Ty) -> Option<Capabilities> {
+        let id = self.nominal_id(ty)?;
+        Some(self.description.types[self.type_indices[&id]].capabilities)
+    }
+
+    /// Returns the element accepted by a registered inclusive range.
+    ///
+    /// Types without range capability and foreign-catalog identities return `None`.
+    ///
+    /// # Examples
+    /// ```
+    /// let env = cel_parser::checking::CheckingBuilder::new().finish().unwrap();
+    /// let range = env.resolve_type("RangeInclusive(i32)").unwrap();
+    /// assert_eq!(env.range_element(&range), Some(cel_parser::Ty::I32));
+    /// ```
+    pub fn range_element(&self, ty: &Ty) -> Option<Ty> {
+        let id = self.nominal_id(ty)?;
+        self.description.types[self.type_indices[&id]]
+            .range_element
+            .map(|id| self.types[&id].clone())
+    }
+
+    /// Borrows all overloads for one name.
+    pub(crate) fn operation_signatures(
+        &self,
+        name: &str,
+    ) -> impl Iterator<Item = &SemanticOperation> {
+        self.operations.get(name).into_iter().flatten()
+    }
+    /// Borrows the required-field contract for one record alias.
+    pub(crate) fn record_schema(&self, name: &str) -> Option<&SemanticRecord> {
+        self.records.get(name)
+    }
+    /// Copies the marker for a registered callable.
+    pub(crate) fn registered_function_type(&self, name: &str) -> Option<Ty> {
+        self.functions.get(name).cloned()
+    }
+    /// Borrows the dispatch name for a registered function marker.
+    pub(crate) fn registered_function_name(&self, marker: &Ty) -> Option<&str> {
+        self.function_names
+            .get(&self.nominal_id(marker)?)
+            .map(String::as_str)
+    }
+
+    /// Resolves structural annotations without constructing runtime descriptors.
+    ///
+    /// - Complexity: O(n + b) for annotation nodes n and formatted name bytes b.
+    pub(crate) fn resolve_annotation(&self, expr: &TypeExpr) -> Result<Ty, ParseError> {
+        match expr {
+            TypeExpr::Array { element, .. } => {
+                Ok(Ty::Array(Box::new(self.resolve_annotation(element)?)))
+            }
+            TypeExpr::Tuple { elements, .. } => Ok(Ty::Tuple(
+                elements
+                    .iter()
+                    .map(|ty| self.resolve_annotation(ty))
+                    .collect::<Result<_, _>>()?,
+            )),
+            TypeExpr::Named { name, args, span } if name == "Fn" => {
+                if let [parameters, result] = args.as_slice()
+                    && let Ty::Tuple(parameters) = self.resolve_annotation(parameters)?
+                {
+                    return Ok(Ty::Callable(
+                        parameters,
+                        Box::new(self.resolve_annotation(result)?),
+                    ));
+                }
+                Err(ParseError::new_range(
+                    "Fn requires a parameter tuple and result type",
+                    span.start,
+                    span.end,
+                ))
+            }
+            TypeExpr::Named { name, args, span } => {
+                if args.is_empty() {
+                    return self
+                        .resolve_type(name)
+                        .ok_or_else(|| missing(format!("unknown type `{name}`"), *span));
+                }
+                let arguments = args
+                    .iter()
+                    .map(|arg| self.resolve_annotation(arg))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let keys = arguments
+                    .iter()
+                    .map(|ty| self.reference(ty))
+                    .collect::<Option<Vec<_>>>();
+                keys.and_then(|keys| self.generic_names.get(&(name.clone(), keys)))
+                    .map(|id| self.types[id].clone())
+                    .ok_or_else(|| {
+                        missing(
+                            format!(
+                                "unknown concrete type `{name}({})`",
+                                arguments
+                                    .iter()
+                                    .map(Ty::name)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                            *span,
+                        )
+                    })
+            }
+        }
+    }
+
+    /// Converts an owned catalog shape into its local structural reference.
+    ///
+    /// - Complexity: O(n) for shape nodes n.
+    fn reference(&self, ty: &Ty) -> Option<CheckingType> {
+        Some(match ty {
+            Ty::Array(element) => CheckingType::Array(Box::new(self.reference(element)?)),
+            Ty::Tuple(elements) => CheckingType::Tuple(
+                elements
+                    .iter()
+                    .map(|ty| self.reference(ty))
+                    .collect::<Option<_>>()?,
+            ),
+            Ty::Callable(parameters, result) => CheckingType::Callable(
+                parameters
+                    .iter()
+                    .map(|ty| self.reference(ty))
+                    .collect::<Option<_>>()?,
+                Box::new(self.reference(result)?),
+            ),
+            Ty::Any => return None,
+            nominal => CheckingType::Leaf(self.nominal_id(nominal)?),
+        })
+    }
+
+    /// Returns the local identity of a primitive or an owned nominal leaf.
+    fn nominal_id(&self, ty: &Ty) -> Option<u32> {
+        match ty {
+            Ty::Registered(leaf) => {
+                let Identity::Catalog(_, id) = leaf.identity else {
+                    return None;
+                };
+                (self.types.get(&id) == Some(ty)).then_some(id)
+            }
+            Ty::Array(_) | Ty::Tuple(_) | Ty::Callable(..) | Ty::Any => None,
+            primitive => self.names.get(primitive.name().as_ref()).copied(),
+        }
+    }
+
+    /// Indexes concrete named applications by resolved argument identity.
+    ///
+    /// - Complexity: O(n log n + n · d) for alias syntax size n and maximum nesting d.
+    fn index_generic_names(&mut self) -> Result<(), MetadataError> {
+        let mut parser = crate::CELParser::new(OpLookup::new());
+        let mut aliases = Vec::new();
+        for (alias, &id) in &self.names {
+            if matches!(alias.as_str(), "byte string" | "C string") {
+                continue;
+            }
+            let syntax = parser
+                .parse_type_expr_str(alias)
+                .map_err(|error| MetadataError(format!("invalid type alias `{alias}`: {error}")))?;
+            if !matches!(&syntax, TypeExpr::Named { name, .. } if name != "Fn") {
+                return Err(MetadataError(format!(
+                    "type alias `{alias}` must name a nominal type"
+                )));
+            }
+            aliases.push((annotation_depth(&syntax), syntax, id));
+        }
+        aliases.sort_by_key(|(depth, _, _)| *depth);
+        for (_, syntax, id) in aliases {
+            let TypeExpr::Named { name, args, .. } = syntax else {
+                return Err(MetadataError(
+                    "nominal alias must name a concrete type".into(),
+                ));
+            };
+            if args.is_empty() {
+                if self
+                    .names
+                    .insert(name, id)
+                    .is_some_and(|previous| previous != id)
+                {
+                    return Err(MetadataError("conflicting nominal aliases".into()));
+                }
+                continue;
+            }
+            let arguments = args
+                .iter()
+                .map(|arg| {
+                    let ty = self
+                        .resolve_annotation(arg)
+                        .map_err(|error| MetadataError(error.to_string()))?;
+                    self.reference(&ty)
+                        .ok_or_else(|| MetadataError("unresolved generic argument identity".into()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if self
+                .generic_names
+                .insert((name, arguments), id)
+                .is_some_and(|previous| previous != id)
+            {
+                return Err(MetadataError("conflicting concrete generic aliases".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Returns annotation nesting for dependency-ordered concrete alias indexing.
+///
+/// - Complexity: O(n) time and O(d) stack space for nodes n at depth d.
+fn annotation_depth(expr: &TypeExpr) -> usize {
+    match expr {
+        TypeExpr::Named { args, .. } => 1 + args.iter().map(annotation_depth).max().unwrap_or(0),
+        TypeExpr::Tuple { elements, .. } => {
+            1 + elements.iter().map(annotation_depth).max().unwrap_or(0)
+        }
+        TypeExpr::Array { element, .. } => 1 + annotation_depth(element),
+    }
+}
+
+/// Builds an offline catalog by reading retained host registration facts.
+///
+/// Runtime descriptors remain in the caller's registrations, never in the finished environment.
+///
+/// # Examples
+/// See the module example.
+pub struct CheckingBuilder {
+    description: CheckingDescription,
+    bindings: HashMap<TypeId, u32>,
+}
+
+impl Default for CheckingBuilder {
+    /// Creates a builtin-seeded builder.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CheckingBuilder {
+    /// Creates a builder seeded with language primitive and range contracts.
+    ///
+    /// # Examples
+    /// See the module example.
+    pub fn new() -> Self {
+        let mut builder = Self {
+            description: CheckingDescription {
+                builtin_contract: 1,
+                types: vec![],
+                operations: vec![],
+                records: vec![],
+                functions: vec![],
+            },
+            bindings: HashMap::new(),
+        };
+        for name in crate::op_table::BUILTIN_SCALAR_NAMES {
+            let scalar = crate::op_table::builtin_scalar_type(name).expect("builtin scalar");
+            builder
+                .register_type(
+                    name,
+                    &ResolvedLeafType::new(*name, (scalar.value_type)()),
+                    true,
+                )
+                .expect("builtin metadata");
+        }
+        for range in [
+            "Range",
+            "RangeInclusive",
+            "RangeFrom",
+            "RangeTo",
+            "RangeToInclusive",
+        ] {
+            for element in crate::op_table::BUILTIN_SCALAR_NAMES {
+                if let Some(scalar) = crate::op_table::builtin_generic_type(range, element) {
+                    let leaf = ResolvedLeafType::new(scalar.type_name, (scalar.value_type)());
+                    builder
+                        .register_type(leaf.type_name(), &leaf, false)
+                        .expect("builtin range alias");
+                    let id = builder.intern(&leaf).expect("builtin range");
+                    if range == "RangeInclusive" {
+                        let element =
+                            crate::op_table::builtin_scalar_type(element).expect("builtin element");
+                        builder.description.types[id as usize].range_element = builder
+                            .bindings
+                            .get(&(element.value_type)().type_id())
+                            .copied();
+                    }
+                }
+            }
+        }
+        let full = crate::op_table::builtin_generic_type_0("RangeFull").expect("full range");
+        let full = ResolvedLeafType::new(full.type_name, (full.value_type)());
+        builder
+            .register_type(full.type_name(), &full, false)
+            .expect("builtin range");
+        builder
+            .register_type(
+                "char",
+                &ResolvedLeafType::leaf::<char>("char").expect("char leaf"),
+                false,
+            )
+            .expect("char metadata");
+        let bytes = builder
+            .intern(&ResolvedLeafType::leaf::<Vec<u8>>("byte string").expect("bytes leaf"))
+            .expect("bytes metadata");
+        builder.description.types[bytes as usize]
+            .aliases
+            .push("byte string".into());
+        let cstring = builder
+            .intern(
+                &ResolvedLeafType::leaf::<std::ffi::CString>("C string").expect("C string leaf"),
+            )
+            .expect("C string metadata");
+        builder.description.types[cstring as usize]
+            .aliases
+            .push("C string".into());
+        builder
+    }
+
+    /// Registers a source alias and default availability for a concrete host leaf.
+    ///
+    /// - Complexity: O(t + l) for registered types t and name bytes l.
+    ///
+    /// # Errors
+    /// Rejects names exceeding metadata limits and conflicting source aliases.
+    /// [`Self::finish`] additionally validates source alias grammar.
+    ///
+    /// # Examples
+    /// ```
+    /// let mut builder = cel_parser::checking::CheckingBuilder::new();
+    /// let leaf = cel_parser::ResolvedLeafType::leaf::<std::path::PathBuf>("Path").unwrap();
+    /// builder.register_type("Path", &leaf, false).unwrap();
+    /// ```
+    pub fn register_type(
+        &mut self,
+        name: &str,
+        leaf: &ResolvedLeafType,
+        default_available: bool,
+    ) -> Result<(), MetadataError> {
+        if !valid_metadata_name(name) {
+            return Err(MetadataError("invalid type alias".into()));
+        }
+        let id = self.intern(leaf)?;
+        if self
+            .description
+            .types
+            .iter()
+            .any(|ty| ty.id != id && ty.aliases.iter().any(|alias| alias == name))
+        {
+            return Err(MetadataError(format!("duplicate type alias `{name}`")));
+        }
+        let ty = &mut self.description.types[id as usize];
+        if !ty.aliases.iter().any(|alias| alias == name) {
+            ty.aliases.push(name.into());
+        }
+        ty.capabilities.default_available |= default_available;
+        Ok(())
+    }
+
+    /// Registers an inclusive range's accepted element identity and both source names.
+    ///
+    /// - Complexity: O(t + l) for types t and copied name bytes l.
+    ///
+    /// # Errors
+    /// Rejects conflicting range element identities.
+    ///
+    /// # Examples
+    /// See [`Self::register_type`] for creating host leaves.
+    pub fn register_range(
+        &mut self,
+        range: &ResolvedLeafType,
+        element: &ResolvedLeafType,
+    ) -> Result<(), MetadataError> {
+        self.register_type(range.type_name(), range, false)?;
+        self.register_type(element.type_name(), element, false)?;
+        let range = self.intern(range)?;
+        let element = self.intern(element)?;
+        let slot = &mut self.description.types[range as usize].range_element;
+        if slot.is_some_and(|previous| previous != element) {
+            return Err(MetadataError("conflicting range element".into()));
+        }
+        *slot = Some(element);
+        Ok(())
+    }
+
+    /// Projects persistent operation, function, and record metadata without invoking callbacks.
+    ///
+    /// - Complexity: O(n · t) for registration shape size n and catalog types t.
+    ///
+    /// # Errors
+    /// Rejects callback-only scopes, legacy tuple registrations, and conflicting metadata.
+    ///
+    /// # Examples
+    /// ```
+    /// let mut builder = cel_parser::checking::CheckingBuilder::new();
+    /// builder.register_lookup(&cel_parser::OpLookup::new()).unwrap();
+    /// ```
+    pub fn register_lookup(&mut self, lookup: &OpLookup) -> Result<(), MetadataError> {
+        if let Some(category) = lookup.unsupported_checking_metadata() {
+            return Err(MetadataError(format!(
+                "{category} lacks complete checking metadata"
+            )));
+        }
+        self.project_lookup(lookup)
+    }
+
+    /// Projects retained metadata while allowing executing legacy callers to retain opaque scopes.
+    ///
+    /// - Complexity: O(n · t) for registration shape size n and catalog types t.
+    pub(crate) fn project_lookup(&mut self, lookup: &OpLookup) -> Result<(), MetadataError> {
+        for operation in &lookup.registered.operations {
+            let operands = operation
+                .operands
+                .iter()
+                .map(|ty| self.shape(ty))
+                .collect::<Result<_, _>>()?;
+            let result = self.shape(&operation.result)?;
+            if self
+                .description
+                .operations
+                .iter()
+                .any(|previous| previous.name == operation.name && previous.operands == operands)
+            {
+                return Err(MetadataError(format!(
+                    "duplicate operation signature `{}`",
+                    operation.name
+                )));
+            }
+            self.description.operations.push(OperationDescription {
+                name: operation.name.into(),
+                operands,
+                result,
+            });
+        }
+        for record in &lookup.registered.records {
+            if self
+                .description
+                .records
+                .iter()
+                .any(|previous| previous.name == record.ty.type_name())
+            {
+                return Err(MetadataError(format!(
+                    "duplicate record constructor `{}`",
+                    record.ty.type_name()
+                )));
+            }
+            let ty = self.intern(&record.ty)?;
+            let fields = record
+                .fields
+                .iter()
+                .map(|field| Ok((field.name.into(), self.shape(&field.ty)?)))
+                .collect::<Result<_, MetadataError>>()?;
+            let name = record.ty.type_name();
+            if !self.description.types[ty as usize]
+                .aliases
+                .iter()
+                .any(|alias| alias == name)
+            {
+                self.description.types[ty as usize]
+                    .aliases
+                    .push(name.into());
+            }
+            self.description.records.push(RecordDescription {
+                name: name.into(),
+                ty,
+                fields,
+            });
+        }
+        for function in &lookup.registered.functions {
+            if self
+                .description
+                .functions
+                .iter()
+                .any(|previous| previous.name == function.name)
+            {
+                return Err(MetadataError(format!(
+                    "duplicate function name `{}`",
+                    function.name
+                )));
+            }
+            let marker = self.intern(&function.marker)?;
+            self.description.functions.push(FunctionDescription {
+                name: function.name.into(),
+                marker,
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates and transfers the accumulated description into a fresh environment.
+    ///
+    /// - Complexity: O(n log n · m) time and O(n) space for description size n
+    ///   and largest compared name or shape size m.
+    ///
+    /// # Errors
+    /// Returns the description-validation errors documented by that method.
+    ///
+    /// # Examples
+    /// See the module example.
+    pub fn finish(self) -> Result<CheckingEnvironment, MetadataError> {
+        self.finish_with_bindings()
+            .map(|(environment, _)| environment)
+    }
+
+    /// Finalizes one deterministic projection together with its host-side identity binding.
+    ///
+    /// - Complexity: O(n log n · m) for description size n and largest compared name or shape m.
+    pub(crate) fn finish_with_bindings(
+        mut self,
+    ) -> Result<(CheckingEnvironment, HashMap<TypeId, u32>), MetadataError> {
+        validate(&self.description)?;
+        self.canonicalize();
+        let environment = CheckingEnvironment::from_validated_description(self.description)?;
+        Ok((environment, self.bindings))
+    }
+
+    /// Orders validated records and reassigns all local references consistently.
+    ///
+    /// - Complexity: O(n log n · m) for description size n and largest compared name or shape m.
+    fn canonicalize(&mut self) {
+        for ty in &mut self.description.types {
+            ty.aliases.sort();
+        }
+        self.description
+            .types
+            .sort_by(|left, right| (&left.name, &left.aliases).cmp(&(&right.name, &right.aliases)));
+        let identities: HashMap<_, _> = self
+            .description
+            .types
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| (ty.id, u32::try_from(index).expect("validated catalog size")))
+            .collect();
+        for ty in &mut self.description.types {
+            ty.id = identities[&ty.id];
+            ty.range_element = ty.range_element.map(|id| identities[&id]);
+        }
+        for id in self.bindings.values_mut() {
+            *id = identities[id];
+        }
+        for operation in &mut self.description.operations {
+            for operand in &mut operation.operands {
+                remap_shape(operand, &identities);
+            }
+            remap_shape(&mut operation.result, &identities);
+        }
+        self.description.operations.sort_by(|left, right| {
+            (&left.name, &left.operands).cmp(&(&right.name, &right.operands))
+        });
+        for record in &mut self.description.records {
+            record.ty = identities[&record.ty];
+            for (_, field) in &mut record.fields {
+                remap_shape(field, &identities);
+            }
+        }
+        self.description
+            .records
+            .sort_by(|left, right| left.name.cmp(&right.name));
+        for function in &mut self.description.functions {
+            function.marker = identities[&function.marker];
+        }
+        self.description
+            .functions
+            .sort_by(|left, right| left.name.cmp(&right.name));
+    }
+
+    /// Interns concrete identity and capabilities without declaring source aliases.
+    ///
+    /// - Complexity: O(t + l) for types t and name bytes l.
+    fn intern(&mut self, leaf: &ResolvedLeafType) -> Result<u32, MetadataError> {
+        if !valid_metadata_name(leaf.type_name()) {
+            return Err(MetadataError("invalid nominal diagnostic name".into()));
+        }
+        if let Some(&id) = self.bindings.get(&leaf.type_id()) {
+            let ty = &mut self.description.types[id as usize];
+            // Metadata can add capabilities through a complete descriptor.
+            ty.capabilities.cloneable |= leaf.element_type().can_clone_for_argument();
+            ty.capabilities.comparable |= leaf.element_type().can_compare();
+            ty.capabilities.debuggable |= leaf.element_type().can_debug();
+            return Ok(id);
+        }
+        let id = u32::try_from(self.description.types.len())
+            .map_err(|_| MetadataError("too many nominal types".into()))?;
+        let primitive = Ty::from_type_id(leaf.type_id());
+        self.description.types.push(TypeDescription {
+            id,
+            name: leaf.type_name().into(),
+            aliases: vec![],
+            primitive: (primitive != Ty::Any).then(|| primitive.name().into_owned()),
+            capabilities: NominalLeaf::from_host(leaf).capabilities,
+            range_element: None,
+        });
+        self.bindings.insert(leaf.type_id(), id);
+        Ok(id)
+    }
+
+    /// Projects a complete runtime shape into catalog-local references.
+    ///
+    /// - Complexity: O(n · t) for shape nodes n and catalog types t.
+    fn shape(&mut self, ty: &ResolvedType) -> Result<CheckingType, MetadataError> {
+        Ok(match ty {
+            ResolvedType::Scalar(leaf) => CheckingType::Leaf(self.intern(leaf)?),
+            ResolvedType::Array { element } => CheckingType::Array(Box::new(self.shape(element)?)),
+            ResolvedType::Tuple { elements } => CheckingType::Tuple(
+                elements
+                    .iter()
+                    .map(|ty| self.shape(ty))
+                    .collect::<Result<_, _>>()?,
+            ),
+            ResolvedType::Callable { parameters, result } => CheckingType::Callable(
+                parameters
+                    .iter()
+                    .map(|ty| self.shape(ty))
+                    .collect::<Result<_, _>>()?,
+                Box::new(self.shape(result)?),
+            ),
+        })
+    }
+}
+
+/// Reassigns leaf references in one validated structural shape.
+///
+/// - Complexity: O(n) time and O(d) stack space for nodes n at depth d.
+fn remap_shape(shape: &mut CheckingType, identities: &HashMap<u32, u32>) {
+    match shape {
+        CheckingType::Leaf(id) => *id = identities[id],
+        CheckingType::Array(element) => remap_shape(element, identities),
+        CheckingType::Tuple(elements) => {
+            for element in elements {
+                remap_shape(element, identities);
+            }
+        }
+        CheckingType::Callable(parameters, result) => {
+            for parameter in parameters {
+                remap_shape(parameter, identities);
+            }
+            remap_shape(result, identities);
+        }
+    }
+}
+
+/// Lowers one validated shape, preserving nominal references without record expansion.
+///
+/// - Complexity: O(n) time and result space for shape nodes n.
+fn lower(shape: &CheckingType, types: &HashMap<u32, Ty>) -> Ty {
+    match shape {
+        CheckingType::Leaf(id) => types[id].clone(),
+        CheckingType::Array(element) => Ty::Array(Box::new(lower(element, types))),
+        CheckingType::Tuple(elements) => {
+            Ty::Tuple(elements.iter().map(|ty| lower(ty, types)).collect())
+        }
+        CheckingType::Callable(parameters, result) => Ty::Callable(
+            parameters.iter().map(|ty| lower(ty, types)).collect(),
+            Box::new(lower(result, types)),
+        ),
+    }
+}
+
+/// Validates external nominal references and structural depth before lowering.
+///
+/// - Complexity: Expected O(n) time and space for description size n, including shapes.
+fn validate(description: &CheckingDescription) -> Result<(), MetadataError> {
+    let fail = |message: &str| MetadataError(message.into());
+    if description.builtin_contract != 1 {
+        return Err(fail("unsupported builtin checking contract"));
+    }
+    let mut ids = HashSet::new();
+    let mut names = HashMap::new();
+    let mut primitives = HashSet::new();
+    for leaf in &description.types {
+        if !ids.insert(leaf.id) {
+            return Err(fail("duplicate nominal identity"));
+        }
+        if !valid_metadata_name(&leaf.name) {
+            return Err(fail("invalid canonical type name"));
+        }
+        for alias in &leaf.aliases {
+            if !valid_metadata_name(alias) || names.insert(alias.as_str(), leaf).is_some() {
+                return Err(fail("duplicate or invalid type alias"));
+            }
+        }
+        if let Some(primitive) = &leaf.primitive
+            && (Ty::from_name(primitive).is_none()
+                || !primitives.insert(primitive)
+                || !leaf.aliases.contains(primitive))
+        {
+            return Err(fail("invalid or duplicate primitive identity"));
+        }
+    }
+    validate_builtins(&names)?;
+    for leaf in &description.types {
+        if leaf.range_element.is_some_and(|id| !ids.contains(&id)) {
+            return Err(fail("unresolved range element"));
+        }
+    }
+    let mut shapes = Vec::new();
+    for operation in &description.operations {
+        if !valid_metadata_name(&operation.name) {
+            return Err(fail("invalid operation name"));
+        }
+        shapes.extend(operation.operands.iter().map(|ty| (ty, 0usize)));
+        shapes.push((&operation.result, 0));
+    }
+    let mut records = HashSet::new();
+    for record in &description.records {
+        if !ids.contains(&record.ty)
+            || !records.insert(&record.name)
+            || names
+                .get(record.name.as_str())
+                .is_none_or(|ty| ty.id != record.ty)
+        {
+            return Err(fail(
+                "unresolved record identity or duplicate constructor name",
+            ));
+        }
+        let mut fields = HashSet::new();
+        for (name, ty) in &record.fields {
+            if !valid_metadata_name(name) || !fields.insert(name) {
+                return Err(fail("duplicate or invalid field name"));
+            }
+            shapes.push((ty, 0));
+        }
+    }
+    let mut functions = HashSet::new();
+    let mut markers = HashSet::new();
+    for function in &description.functions {
+        if !valid_metadata_name(&function.name)
+            || !functions.insert(&function.name)
+            || !markers.insert(function.marker)
+            || !ids.contains(&function.marker)
+        {
+            return Err(fail("invalid function identity or name"));
+        }
+    }
+    while let Some((shape, depth)) = shapes.pop() {
+        if depth > 128 {
+            return Err(fail("checking shape exceeds maximum depth 128"));
+        }
+        match shape {
+            CheckingType::Leaf(id) if !ids.contains(id) => {
+                return Err(fail("unresolved shape leaf"));
+            }
+            CheckingType::Leaf(_) => {}
+            CheckingType::Array(element) => shapes.push((element, depth + 1)),
+            CheckingType::Tuple(elements) => {
+                shapes.extend(elements.iter().map(|ty| (ty, depth + 1)))
+            }
+            CheckingType::Callable(parameters, result) => {
+                shapes.extend(parameters.iter().map(|ty| (ty, depth + 1)));
+                shapes.push((result, depth + 1));
+            }
+        }
+    }
+    let mut signatures = HashSet::new();
+    for operation in &description.operations {
+        if !signatures.insert((operation.name.as_str(), operation.operands.as_slice())) {
+            return Err(fail("duplicate operation signature"));
+        }
+    }
+    Ok(())
+}
+
+/// Verifies that serialized builtin facts agree with the supported language contract.
+///
+/// - Complexity: Expected O(1), since the builtin vocabulary is fixed.
+fn validate_builtins(names: &HashMap<&str, &TypeDescription>) -> Result<(), MetadataError> {
+    let fail = |message: &str| MetadataError(message.into());
+    for name in crate::op_table::BUILTIN_SCALAR_NAMES {
+        let Some(leaf) = names.get(name) else {
+            return Err(fail("missing builtin primitive"));
+        };
+        if leaf.primitive.as_deref() != Some(*name)
+            || !leaf.capabilities.cloneable
+            || !leaf.capabilities.comparable
+            || !leaf.capabilities.debuggable
+            || !leaf.capabilities.default_available
+            || leaf.range_element.is_some()
+        {
+            return Err(fail(
+                "inconsistent builtin primitive capabilities or identity",
+            ));
+        }
+    }
+    for name in ["char", "byte string", "C string", "RangeFull"] {
+        if names.get(name).is_none_or(|leaf| leaf.primitive.is_some()) {
+            return Err(fail("missing or inconsistent builtin nominal identity"));
+        }
+    }
+    for range in [
+        "Range",
+        "RangeInclusive",
+        "RangeFrom",
+        "RangeTo",
+        "RangeToInclusive",
+    ] {
+        for element in crate::op_table::BUILTIN_SCALAR_NAMES
+            .iter()
+            .filter(|name| !matches!(**name, "bool" | "String"))
+        {
+            let name = format!("{range}({element})");
+            let Some(leaf) = names.get(name.as_str()) else {
+                return Err(fail("missing builtin range identity"));
+            };
+            let expected = (range == "RangeInclusive").then_some(names[element].id);
+            if leaf.primitive.is_some() || leaf.range_element != expected {
+                return Err(fail("inconsistent builtin range capability"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bounds metadata name storage and syntax nesting before invoking the type parser.
+///
+/// - Complexity: O(l) for name bytes l.
+fn valid_metadata_name(name: &str) -> bool {
+    if name.trim().is_empty() || name.len() > 4096 {
+        return false;
+    }
+    let mut depth = 0usize;
+    for byte in name.bytes() {
+        if matches!(byte, b'(' | b'[') {
+            depth += 1;
+            if depth > 64 {
+                return false;
+            }
+        } else if matches!(byte, b')' | b']') {
+            depth = depth.saturating_sub(1);
+        }
+    }
+    true
+}
+
+/// Identifies a missing semantic fact without classifying unrelated errors as incomplete.
+#[derive(Debug)]
+struct MissingMetadata {
+    legacy_ignored: bool,
+}
+impl fmt::Display for MissingMetadata {
+    /// Formats the missing-fact category.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("missing checking metadata")
+    }
+}
+impl std::error::Error for MissingMetadata {}
+
+/// Creates a source diagnostic carrying the unavailable-metadata category.
+pub(crate) fn missing(message: String, span: ExprSpan) -> ParseError {
+    ParseError::new_range(message, span.start, span.end).with_cause(MissingMetadata {
+        legacy_ignored: false,
+    })
+}
+
+/// Marks an unknown name accepted by the older best-effort checking entry points.
+pub(crate) fn optional_missing(message: String, span: ExprSpan) -> ParseError {
+    ParseError::new_range(message, span.start, span.end).with_cause(MissingMetadata {
+        legacy_ignored: true,
+    })
+}
+
+/// Checks an expression using only catalog facts and lexical declarations.
+///
+/// `Some(Ty::Any)` declares an unresolved value; `None` permits function-name lookup.
+/// Closure bodies remain noncapturing. Unavailable host facts do not erase definite
+/// errors in children. No host emitter, constructor, or value operation is invoked.
+///
+/// - Complexity: Matches [`crate::ty::check_expr_with_type_resolver`], excluding projection.
+///
+/// # Examples
+/// ```
+/// use cel_parser::{AstContext, OpLookup, Parser, Ty};
+/// use cel_parser::checking::*;
+/// let expr = Parser::<AstContext>::new(OpLookup::new()).parse_str_ast("1i32 + 2i32").unwrap();
+/// let env = CheckingBuilder::new().finish().unwrap();
+/// let report = check_expr_with_environment(&expr, &|_| None, &env, MetadataAvailability::Complete);
+/// assert_eq!(report.value, Ty::I32);
+/// assert!(report.diagnostics.is_empty());
+/// ```
+pub fn check_expr_with_environment(
+    expr: &Expr,
+    resolve_ident: &dyn Fn(&str) -> Option<Ty>,
+    environment: &CheckingEnvironment,
+    availability: MetadataAvailability,
+) -> CheckingReport<Ty> {
+    let (value, errors) = crate::ty::check_semantic_expr(
+        expr,
+        resolve_ident,
+        &|ty| environment.resolve_annotation(ty),
+        environment,
+    );
+    let (incomplete, diagnostics) = errors
+        .into_iter()
+        .partition(|error| availability == MetadataAvailability::Unavailable && is_missing(error));
+    CheckingReport {
+        value,
+        diagnostics,
+        incomplete,
+    }
+}
+
+/// Reports whether an error specifically requires absent host metadata.
+pub(crate) fn is_missing(error: &ParseError) -> bool {
+    use std::error::Error;
+    error
+        .source()
+        .is_some_and(|cause| cause.is::<MissingMetadata>())
+}
+
+/// Reports an unresolved value or operation tolerated by legacy checker contracts.
+pub(crate) fn legacy_ignored(error: &ParseError) -> bool {
+    use std::error::Error;
+    error
+        .source()
+        .and_then(|cause| cause.downcast_ref::<MissingMetadata>())
+        .is_some_and(|missing| missing.legacy_ignored)
+}
+
+/// Restores transient host identities for legacy runtime-oriented checker callers.
+///
+/// - Complexity: Expected O(n) for result nodes n.
+pub(crate) fn unbind(
+    ty: Ty,
+    bindings: &HashMap<u32, TypeId>,
+    environment: &CheckingEnvironment,
+) -> Ty {
+    let local_id = environment.nominal_id(&ty);
+    match ty {
+        Ty::Registered(mut leaf) => {
+            if let Some(id) = local_id
+                && let Some(host) = bindings.get(&id)
+            {
+                leaf.identity = Identity::Host(*host);
+            }
+            Ty::Registered(leaf)
+        }
+        Ty::Array(element) => Ty::Array(Box::new(unbind(*element, bindings, environment))),
+        Ty::Tuple(elements) => Ty::Tuple(
+            elements
+                .into_iter()
+                .map(|ty| unbind(ty, bindings, environment))
+                .collect(),
+        ),
+        Ty::Callable(parameters, result) => Ty::Callable(
+            parameters
+                .into_iter()
+                .map(|ty| unbind(ty, bindings, environment))
+                .collect(),
+            Box::new(unbind(*result, bindings, environment)),
+        ),
+        ty => ty,
+    }
+}
+
+/// Rebinds transient host leaf identities into the projected catalog recursively.
+///
+/// - Complexity: O(n) for shape nodes n.
+pub(crate) fn bind(
+    ty: Ty,
+    bindings: &HashMap<TypeId, u32>,
+    environment: &CheckingEnvironment,
+) -> Ty {
+    match ty {
+        Ty::Registered(ref leaf) => {
+            if let Some(id) = leaf.type_id().and_then(|id| bindings.get(&id)) {
+                environment.types[id].clone()
+            } else {
+                ty
+            }
+        }
+        Ty::Array(element) => Ty::Array(Box::new(bind(*element, bindings, environment))),
+        Ty::Tuple(elements) => Ty::Tuple(
+            elements
+                .into_iter()
+                .map(|ty| bind(ty, bindings, environment))
+                .collect(),
+        ),
+        Ty::Callable(parameters, result) => Ty::Callable(
+            parameters
+                .into_iter()
+                .map(|ty| bind(ty, bindings, environment))
+                .collect(),
+            Box::new(bind(*result, bindings, environment)),
+        ),
+        ty => ty,
+    }
+}

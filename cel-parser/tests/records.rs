@@ -378,7 +378,7 @@ fn mixed_operator_overloads_preserve_unresolved_operands() {
         ("1 + 2", Ty::I32),
         (
             "TestPoint { x: 1.0, y: 2.0 } + TestPoint { x: 3.0, y: 4.0 }",
-            Ty::Registered(leaf::<TestPoint>("TestPoint")),
+            Ty::from_leaf(&leaf::<TestPoint>("TestPoint")),
         ),
     ] {
         let expr = Parser::<AstContext>::new(OpLookup::new())

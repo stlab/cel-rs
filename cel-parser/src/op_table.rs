@@ -1444,7 +1444,6 @@ macro_rules! builtin_scalars {
     ($($name:literal => $ty:ty),* $(,)?) => {
         /// Every built-in scalar type name, in table order. Used by the cross-table consistency
         /// tests that keep this table, [`crate::Ty`], and the CEL type resolver in agreement.
-        #[cfg(test)]
         pub(crate) const BUILTIN_SCALAR_NAMES: &[&str] = &[$($name),*];
 
         /// Returns complete scalar metadata from concrete registration factories.
@@ -1673,6 +1672,17 @@ pub struct OpLookup {
 }
 
 impl OpLookup {
+    /// Reports opaque scopes and legacy signatures that cannot describe offline checking.
+    pub(crate) fn unsupported_checking_metadata(&self) -> Option<&'static str> {
+        if self.scopes.len() != 1 {
+            Some("callback-only scope")
+        } else if !self.tuple_signatures.is_empty() {
+            Some("legacy tuple registration")
+        } else {
+            None
+        }
+    }
+
     /// Creates a new operation lookup with only built-in operations - the
     /// infix/prefix operators, the cast operator (`as`), and range syntax.
     ///
