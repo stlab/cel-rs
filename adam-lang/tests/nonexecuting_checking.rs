@@ -184,6 +184,198 @@ fn conditional_expression_results_retain_independent_errors() {
     }
 }
 
+/// Preserves definite tuple siblings through both checkers.
+#[test]
+fn partial_results_preserve_independent_context_errors() {
+    for (source, authored) in [
+        (
+            "sheet app { cell result: (i32, i32); relationship { result := (Missing {}, true); } }",
+            "true",
+        ),
+        (
+            "sheet app { cell result: (i32, (i32, i32)); relationship { result := (0, (Missing {}, true)); } }",
+            "true",
+        ),
+    ] {
+        assert_independent_findings(source, &[("type mismatch", authored)], true);
+    }
+}
+
+/// Checks each Boolean requirement result despite missing facts in another arm.
+#[test]
+fn requirements_preserve_independent_result_errors() {
+    assert_independent_findings(
+        "sheet app { cell x: i32 require { if true { Missing {} } else { 1 }; }; }",
+        &[("type mismatch", "1")],
+        true,
+    );
+}
+
+/// Retains child conditional errors when contextual checking diagnoses a tuple sibling.
+#[test]
+fn tuple_context_preserves_nested_child_errors() {
+    let source = "sheet app { cell x: (bool, i32); relationship { x := ((if true { true } else { 1 }) == true, true); } }";
+    let sheet = AdamAstParser::new().parse_str(source).unwrap();
+    let errors = check_sheet(&sheet, &TypeRegistry::new(), &OpLookup::new());
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message() == "if branch type mismatch")
+    );
+    let mut modules = ModuleSet::new();
+    modules
+        .insert_source("app".parse().unwrap(), "app.adm2", source)
+        .unwrap();
+    let errors = check_module(
+        &"app".parse().unwrap(),
+        &modules,
+        &TypeRegistry::new(),
+        &OpLookup::new(),
+    );
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message == "if branch type mismatch")
+    );
+}
+
+/// Checks rejected policies using their own candidate type without installing graph guards.
+#[test]
+fn duplicate_declarations_preserve_independent_policy_errors() {
+    for source in [
+        "sheet app { cell x: i32; cell x: i32 filter _ + true require { 1; }; }",
+        "sheet app { cell x: bool; cell x: i32 filter _ + true require { 1; }; }",
+        "sheet app { cell x: i32; cell x: i32 filter _ + x require { 1; }; }",
+    ] {
+        assert_independent_findings(
+            source,
+            &[("duplicate cell", "x"), ("requirement", "1")],
+            false,
+        );
+    }
+}
+
+/// Verifies authored ranges and metadata classification through both public checking entry points.
+fn assert_independent_findings(source: &str, expected: &[(&str, &str)], missing: bool) {
+    use adam_lang::{
+        check_module_with_environment, check_sheet_with_environment, checking_environment,
+    };
+    use cel_parser::{SourceSpan, checking::MetadataAvailability};
+    let environment = checking_environment(&TypeRegistry::new(), &OpLookup::new()).unwrap();
+    let sheet = AdamAstParser::new().parse_str(source).unwrap();
+    let mut modules = ModuleSet::new();
+    modules
+        .insert_source("app".parse().unwrap(), "app.adm2", source)
+        .unwrap();
+    for availability in [
+        MetadataAvailability::Complete,
+        MetadataAvailability::Unavailable,
+    ] {
+        let standalone = check_sheet_with_environment(&sheet, &environment, availability);
+        let module = check_module_with_environment(
+            &"app".parse().unwrap(),
+            &modules,
+            &environment,
+            availability,
+        );
+        let standalone_findings: Vec<_> = standalone
+            .diagnostics
+            .iter()
+            .map(|error| {
+                (
+                    error.message(),
+                    SourceSpan::from_proc_macro2_range(
+                        error.span(),
+                        error.end_span().unwrap_or(error.span()),
+                    ),
+                )
+            })
+            .collect();
+        let module_findings: Vec<_> = module
+            .diagnostics
+            .iter()
+            .map(|error| {
+                (
+                    error.message.as_str(),
+                    error.labels[0].location.as_ref().unwrap().span,
+                )
+            })
+            .collect();
+        for findings in [&standalone_findings, &module_findings] {
+            if missing {
+                let missing_diagnostic =
+                    usize::from(availability == MetadataAvailability::Complete);
+                assert_eq!(
+                    findings.len(),
+                    expected.len() + missing_diagnostic,
+                    "{findings:?}"
+                );
+            }
+            for &(message, authored) in expected {
+                assert!(
+                    findings.iter().any(|(text, span)| text.contains(message)
+                        && &source[span.start.column..span.end.column] == authored),
+                    "{source}: {findings:?}"
+                );
+            }
+        }
+        if missing && availability == MetadataAvailability::Unavailable {
+            assert!(
+                standalone
+                    .incomplete
+                    .iter()
+                    .any(|e| e.message().contains("Missing"))
+            );
+            assert!(
+                module
+                    .incomplete
+                    .iter()
+                    .any(|e| e.message.contains("Missing"))
+            );
+        } else if missing {
+            assert!(
+                standalone
+                    .diagnostics
+                    .iter()
+                    .any(|e| e.message().contains("Missing"))
+            );
+            assert!(
+                module
+                    .diagnostics
+                    .iter()
+                    .any(|e| e.message.contains("Missing"))
+            );
+        } else {
+            assert!(!standalone.incomplete.is_empty());
+            assert!(!module.incomplete.is_empty());
+            assert!(
+                !standalone
+                    .diagnostics
+                    .iter()
+                    .any(|e| e.message().contains("cycle"))
+            );
+            assert!(
+                !module
+                    .diagnostics
+                    .iter()
+                    .any(|e| e.message.contains("cycle"))
+            );
+            if source.contains("_ + true") {
+                for findings in [&standalone_findings, &module_findings] {
+                    assert!(
+                        findings.iter().any(|(message, _)| message.contains("i32")
+                            && message.contains("bool")
+                            && !message.contains("requirement")),
+                        "{findings:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Projects the effective default policy rather than unioning historical aliases.
 #[test]
 fn effective_default_availability_matches_runtime() {

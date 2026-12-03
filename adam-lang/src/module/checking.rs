@@ -504,7 +504,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         syntax: &Expr,
         capture: bool,
-        candidate: Option<usize>,
+        candidate: Option<&Ty>,
     ) -> (Ty, Vec<usize>, bool) {
         let inputs = RefCell::new(Vec::new());
         let used = std::cell::Cell::new(false);
@@ -513,10 +513,10 @@ impl<'a> Checker<'a, '_> {
             syntax,
             &|name| {
                 if name == "_"
-                    && let Some(id) = candidate
+                    && let Some(ty) = candidate
                 {
                     used.set(true);
-                    return Some(self.plan.cells[id].ty.clone());
+                    return Some(ty.clone());
                 }
                 self.plan.names.get(name).map(|&id| {
                     if capture {
@@ -641,10 +641,10 @@ impl<'a> Checker<'a, '_> {
         }
     }
 
-    /// Checks each independently typed result arm against its required output type.
+    /// Checks independently typed result arms and tuple elements against their expected types.
     ///
-    /// - Complexity: CEL checking of disjoint result arms plus compared type sizes
-    ///   and retained expression diagnostics.
+    /// - Complexity: CEL checking of disjoint results plus compared type sizes;
+    ///   O(b · d) suppression checks for b contextual branches and d diagnostics.
     fn expect_result(
         &mut self,
         syntax: &Expr,
@@ -654,21 +654,33 @@ impl<'a> Checker<'a, '_> {
         context: &str,
         expression_start: usize,
     ) {
-        if !matches!(syntax, Expr::If { .. }) {
+        if !matches!(syntax, Expr::If { .. } | Expr::Tuple { .. }) {
             self.expect(actual, expected, span, context);
             return;
         }
         let before = self.report.diagnostics.len();
-        let mut pending = vec![syntax];
-        while let Some(branch) = pending.pop() {
+        let mut pending = vec![(syntax, expected)];
+        let mut contextual_branches = Vec::new();
+        while let Some((branch, expected)) = pending.pop() {
             if let Expr::If {
                 then_branch,
                 else_branch,
                 ..
             } = branch
             {
-                pending.extend(else_branch.as_deref());
-                pending.push(then_branch);
+                if let Some(otherwise) = else_branch.as_deref() {
+                    let span = branch.span();
+                    contextual_branches
+                        .push(SourceSpan::from_proc_macro2_range(span.start, span.end));
+                    pending.push((otherwise, expected));
+                }
+                pending.push((then_branch, expected));
+                continue;
+            }
+            if let (Expr::Tuple { elements, .. }, Ty::Tuple(types)) = (branch, expected)
+                && elements.len() == types.len()
+            {
+                pending.extend(elements.iter().zip(types).rev());
                 continue;
             }
             let result = check_expr_with_environment(
@@ -688,7 +700,15 @@ impl<'a> Checker<'a, '_> {
         }
         if self.report.diagnostics.len() != before {
             let mut findings = self.report.diagnostics.split_off(expression_start);
-            findings.retain(|finding| finding.message != "if branch type mismatch");
+            findings.retain(|finding| {
+                finding.message != "if branch type mismatch"
+                    || !finding.labels.iter().any(|label| {
+                        label
+                            .location
+                            .as_ref()
+                            .is_some_and(|location| contextual_branches.contains(&location.span))
+                    })
+            });
             self.report.diagnostics.extend(findings);
         }
     }
@@ -742,13 +762,12 @@ impl<'a> Checker<'a, '_> {
         if initializer.is_none() || kind == Kind::Out {
             self.capabilities(&ty, true, span);
         }
-        let Some(id) = self.declare(name, ty.clone(), kind, span) else {
-            return;
-        };
+        let id = self.declare(name, ty.clone(), kind, span);
         self.plan
             .ineligible
             .get_or_insert_with(|| label(self.owner, span, "private declaration"));
         if kind == Kind::Out
+            && let Some(id) = id
             && let Some((_, inputs, _)) = result
         {
             self.plan.body.push(Body::Relationship {
@@ -761,7 +780,7 @@ impl<'a> Checker<'a, '_> {
             });
         }
         if let Some(filter) = filter {
-            let (actual, inputs, used) = self.expression(&filter.body, true, Some(id));
+            let (actual, inputs, used) = self.expression(&filter.body, true, Some(&ty));
             if let Some(element) = self.environment.range_element(&actual) {
                 self.expect(&element, &ty, filter.span, "filter range bounds");
             } else {
@@ -770,7 +789,9 @@ impl<'a> Checker<'a, '_> {
                     self.error("value filter must reference `_`", filter.span);
                 }
             }
-            if actual != Ty::Any {
+            if actual != Ty::Any
+                && let Some(id) = id
+            {
                 self.plan.body.push(Body::Filter {
                     cell: id,
                     inputs,
@@ -791,16 +812,19 @@ impl<'a> Checker<'a, '_> {
                     requirement.name_span.unwrap_or(requirement.span),
                 );
             }
+            let expression_start = self.report.diagnostics.len();
             let (actual, _, _) = self.expression(&requirement.body, true, None);
             let context = requirement
                 .name
                 .as_ref()
                 .map(|name| format!("requirement `{name}` must be bool"));
-            self.expect(
+            self.expect_result(
+                &requirement.body,
                 &actual,
                 &Ty::Bool,
                 requirement.body.span(),
                 context.as_deref().unwrap_or("requirement must be bool"),
+                expression_start,
             );
         }
     }
