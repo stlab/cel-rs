@@ -911,6 +911,13 @@ impl CheckingBuilder {
 
     /// Validates and transfers the accumulated description into a fresh environment.
     ///
+    /// Ordering ignores registration and hash iteration order for unchanged runtime
+    /// identities. Host-only `TypeId` ordering breaks ties between identical
+    /// diagnostic names and alias lists; no raw `TypeId` is serialized.
+    /// Catalog-local nominal IDs are not stable application identifiers across
+    /// builds. A rebuild may reorder IDs and change description bytes without
+    /// changing checking semantics.
+    ///
     /// - Complexity: O(n log n · m) time and O(n) space for description size n
     ///   and largest compared name or shape size m.
     ///
@@ -940,12 +947,19 @@ impl CheckingBuilder {
     ///
     /// - Complexity: O(n log n · m) for description size n and largest compared name or shape m.
     fn canonicalize(&mut self) {
+        let mut host_ids = vec![None; self.description.types.len()];
+        for (&host, &local) in &self.bindings {
+            host_ids[local as usize] = Some(host);
+        }
+        debug_assert!(host_ids.iter().all(Option::is_some));
         for ty in &mut self.description.types {
             ty.aliases.sort();
         }
-        self.description
-            .types
-            .sort_by(|left, right| (&left.name, &left.aliases).cmp(&(&right.name, &right.aliases)));
+        self.description.types.sort_by(|left, right| {
+            (&left.name, &left.aliases)
+                .cmp(&(&right.name, &right.aliases))
+                .then_with(|| host_ids[left.id as usize].cmp(&host_ids[right.id as usize]))
+        });
         let identities: HashMap<_, _> = self
             .description
             .types

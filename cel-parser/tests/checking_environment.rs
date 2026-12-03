@@ -719,3 +719,38 @@ fn repeated_projection_rejects_each_registration_category() {
         );
     }
 }
+
+/// Aliasless leaves with equal diagnostic names retain deterministic registration references.
+#[test]
+fn aliasless_nominal_descriptions_ignore_registration_order() {
+    let mut descriptions = Vec::new();
+    for reverse in [false, true] {
+        let mut lookup = OpLookup::new();
+        let mut registrations = [
+            ("left", ResolvedLeafType::leaf::<First>("Same").unwrap()),
+            ("right", ResolvedLeafType::leaf::<Second>("Same").unwrap()),
+        ];
+        if reverse {
+            registrations.reverse();
+        }
+        for (name, leaf) in registrations {
+            lookup
+                .register_operation(OperationSignature {
+                    name,
+                    operands: vec![leaf.into()],
+                    result: ResolvedLeafType::leaf::<bool>("bool").unwrap().into(),
+                    emit: Box::new(|_, _| panic!("operation executed")),
+                })
+                .unwrap();
+        }
+        let mut builder = CheckingBuilder::new();
+        builder.register_lookup(&lookup).unwrap();
+        descriptions.push(builder.finish().unwrap().description().clone());
+    }
+    assert!(
+        descriptions[0] == descriptions[1],
+        "operation references differ: {:?} versus {:?}",
+        descriptions[0].operations,
+        descriptions[1].operations,
+    );
+}
