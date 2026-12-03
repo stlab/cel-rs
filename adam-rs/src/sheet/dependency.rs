@@ -65,8 +65,10 @@ impl DependencyPath<CellId, RelationshipId> {
 impl Sheet {
     /// Validates guard independence and returns dependency-ordered conditional batches.
     ///
-    /// - Complexity: Expected O(V + E + C + I) time and space for V cells, E static
-    ///   dependency edges, C conditionals, and I declared match inputs.
+    /// - Complexity: Expected O(V + P + S) time and space for V cells, P candidate
+    ///   method/guard endpoint pairs before overlap exclusion, and S declared
+    ///   relationship, method, and conditional structure, including endpoint,
+    ///   match-input, and branch/default output occurrences.
     ///
     /// # Errors
     ///
@@ -115,9 +117,10 @@ impl Sheet {
 
     /// Returns the static dependency graph and guard-edge list for this sheet.
     ///
-    /// - Complexity: Expected O(V + E) time and space for V cells and E expanded
-    ///   method/guard edges, plus linear time and space in declared method endpoints
-    ///   and conditional structure, including branch/default output occurrences.
+    /// - Complexity: Expected O(V + P + S) time and space for V cells, P candidate
+    ///   method/guard endpoint pairs before overlap exclusion, and S declared
+    ///   relationship, method, and conditional structure, including endpoint,
+    ///   match-input, and branch/default output occurrences.
     fn static_dependency_graph(&self) -> DependencyGraph<CellId, RelationshipId> {
         let mut graph = DependencyGraph::new(self.cells.keys());
 
