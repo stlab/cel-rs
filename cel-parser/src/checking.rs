@@ -35,6 +35,18 @@ pub struct Capabilities {
     pub debuggable: bool,
 }
 
+impl Capabilities {
+    /// Copies host value capabilities without declaring default availability.
+    fn from_host(leaf: &ResolvedLeafType) -> Self {
+        Self {
+            cloneable: leaf.element_type().can_clone_for_argument(),
+            comparable: leaf.element_type().can_compare(),
+            debuggable: leaf.element_type().can_debug(),
+            default_available: false,
+        }
+    }
+}
+
 /// Distinguishes transient host identities from identities owned by one catalog.
 #[derive(Clone, Debug)]
 enum Identity {
@@ -77,12 +89,7 @@ impl NominalLeaf {
         Self {
             identity: Identity::Host(leaf.type_id()),
             name: Arc::from(leaf.type_name()),
-            capabilities: Capabilities {
-                cloneable: leaf.element_type().can_clone_for_argument(),
-                comparable: leaf.element_type().can_compare(),
-                debuggable: leaf.element_type().can_debug(),
-                default_available: false,
-            },
+            capabilities: Capabilities::from_host(leaf),
         }
     }
 
@@ -796,7 +803,9 @@ impl CheckingBuilder {
 
     /// Projects persistent operation, function, and record metadata without invoking callbacks.
     ///
-    /// - Complexity: O(n · t) for registration shape size n and catalog types t.
+    /// - Complexity: O(n · (r + n)) time and O(r + n) peak space for new
+    ///   registration metadata area n and previously accumulated description area r,
+    ///   including names, aliases, and recursive shapes.
     ///
     /// # Errors
     /// Rejects callback-only scopes, legacy tuple registrations, and conflicting metadata.
@@ -817,7 +826,9 @@ impl CheckingBuilder {
 
     /// Projects retained metadata while allowing executing legacy callers to retain opaque scopes.
     ///
-    /// - Complexity: O(n · t) for registration shape size n and catalog types t.
+    /// - Complexity: O(n · (r + n)) time and O(r + n) peak space for new
+    ///   registration metadata area n and previously accumulated description area r,
+    ///   including names, aliases, and recursive shapes.
     pub(crate) fn project_lookup(&mut self, lookup: &OpLookup) -> Result<(), MetadataError> {
         for operation in &lookup.registered.operations {
             let operands = operation
@@ -982,12 +993,13 @@ impl CheckingBuilder {
         if !valid_metadata_name(leaf.type_name()) {
             return Err(MetadataError("invalid nominal diagnostic name".into()));
         }
+        let capabilities = Capabilities::from_host(leaf);
         if let Some(&id) = self.bindings.get(&leaf.type_id()) {
             let ty = &mut self.description.types[id as usize];
             // Metadata can add capabilities through a complete descriptor.
-            ty.capabilities.cloneable |= leaf.element_type().can_clone_for_argument();
-            ty.capabilities.comparable |= leaf.element_type().can_compare();
-            ty.capabilities.debuggable |= leaf.element_type().can_debug();
+            ty.capabilities.cloneable |= capabilities.cloneable;
+            ty.capabilities.comparable |= capabilities.comparable;
+            ty.capabilities.debuggable |= capabilities.debuggable;
             return Ok(id);
         }
         let id = u32::try_from(self.description.types.len())
@@ -998,7 +1010,7 @@ impl CheckingBuilder {
             name: leaf.type_name().into(),
             aliases: vec![],
             primitive: (primitive != Ty::Any).then(|| primitive.name().into_owned()),
-            capabilities: NominalLeaf::from_host(leaf).capabilities,
+            capabilities,
             range_element: None,
         });
         self.bindings.insert(leaf.type_id(), id);
@@ -1176,10 +1188,19 @@ fn validate(description: &CheckingDescription) -> Result<(), MetadataError> {
 /// - Complexity: Expected O(1), since the builtin vocabulary is fixed.
 fn validate_builtins(names: &HashMap<&str, &TypeDescription>) -> Result<(), MetadataError> {
     let fail = |message: &str| MetadataError(message.into());
+    let mut identities = HashSet::new();
+    let mut role = |name: &str| {
+        let leaf = names
+            .get(name)
+            .copied()
+            .ok_or_else(|| fail("missing builtin identity"))?;
+        if !identities.insert(leaf.id) {
+            return Err(fail("distinct builtin roles share one nominal identity"));
+        }
+        Ok(leaf)
+    };
     for name in crate::op_table::BUILTIN_SCALAR_NAMES {
-        let Some(leaf) = names.get(name) else {
-            return Err(fail("missing builtin primitive"));
-        };
+        let leaf = role(name)?;
         if leaf.primitive.as_deref() != Some(*name)
             || !leaf.capabilities.cloneable
             || !leaf.capabilities.comparable
@@ -1193,7 +1214,7 @@ fn validate_builtins(names: &HashMap<&str, &TypeDescription>) -> Result<(), Meta
         }
     }
     for name in ["char", "byte string", "C string", "RangeFull"] {
-        if names.get(name).is_none_or(|leaf| leaf.primitive.is_some()) {
+        if role(name)?.primitive.is_some() {
             return Err(fail("missing or inconsistent builtin nominal identity"));
         }
     }
@@ -1209,9 +1230,7 @@ fn validate_builtins(names: &HashMap<&str, &TypeDescription>) -> Result<(), Meta
             .filter(|name| !matches!(**name, "bool" | "String"))
         {
             let name = format!("{range}({element})");
-            let Some(leaf) = names.get(name.as_str()) else {
-                return Err(fail("missing builtin range identity"));
-            };
+            let leaf = role(&name)?;
             let expected = (range == "RangeInclusive").then_some(names[element].id);
             if leaf.primitive.is_some() || leaf.range_element != expected {
                 return Err(fail("inconsistent builtin range capability"));

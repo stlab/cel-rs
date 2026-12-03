@@ -383,6 +383,13 @@ fn malformed_catalogs_are_rejected_before_use() {
 #[test]
 fn capabilities_and_range_elements_survive_projection_and_import() {
     let mut builder = CheckingBuilder::new();
+    builder
+        .register_type(
+            "First",
+            &ResolvedLeafType::leaf::<First>("First").unwrap(),
+            false,
+        )
+        .unwrap();
     let value = ResolvedLeafType::leaf::<First>("First")
         .unwrap()
         .with_complete_value_type(
@@ -554,4 +561,161 @@ fn runtime_adapter_preserves_foreign_catalog_identity() {
     let other = CheckingBuilder::new().finish().unwrap();
     assert_eq!(other.capabilities(&foreign), None);
     assert_eq!(other.range_element(&foreign), None);
+}
+
+/// Missing-only child diagnostics retain types needed to reject fields and member operands.
+#[test]
+fn missing_only_children_preserve_definite_field_and_member_mismatches() {
+    let boolean = ResolvedLeafType::leaf::<bool>("bool").unwrap();
+    let mut lookup = OpLookup::new();
+    lookup
+        .register_record(RecordSchema {
+            ty: ResolvedLeafType::leaf::<First>("Flag").unwrap(),
+            fields: vec![RecordField {
+                name: "value",
+                ty: boolean.clone().into(),
+            }],
+            emit: Box::new(|_, _, _, _| panic!("constructor executed")),
+        })
+        .unwrap();
+    lookup
+        .register_operation(OperationSignature {
+            name: "bool_only",
+            operands: vec![boolean.clone().into()],
+            result: boolean.into(),
+            emit: Box::new(|_, _| panic!("operation executed")),
+        })
+        .unwrap();
+    let mut builder = CheckingBuilder::new();
+    builder.register_lookup(&lookup).unwrap();
+    let environment = builder.finish().unwrap();
+    for (source, expected) in [
+        ("Flag { value: if missing { 1i32 } else { 2i32 } }", Ty::Any),
+        ("(if missing { 1i32 } else { 2i32 }).bool_only()", Ty::Any),
+        (
+            "Flag { value: if missing { true } else { false } }",
+            environment.resolve_type("Flag").unwrap(),
+        ),
+        ("(if missing { true } else { false }).bool_only()", Ty::Bool),
+    ] {
+        let expr = Parser::<AstContext>::new(OpLookup::new())
+            .parse_str_ast(source)
+            .unwrap();
+        let report = check_expr_with_environment(
+            &expr,
+            &|_| None,
+            &environment,
+            MetadataAvailability::Unavailable,
+        );
+        assert_eq!(report.incomplete.len(), 1, "{source}");
+        assert_eq!(
+            report.diagnostics.len(),
+            usize::from(expected == Ty::Any),
+            "{source}: {:?}",
+            report.diagnostics
+        );
+        assert_eq!(report.value, expected, "{source}");
+    }
+    for source in ["Flag { value: 1i32 + true }", "(1i32 + true).bool_only()"] {
+        let report = check(source, &environment, &|_| None);
+        assert_eq!(
+            report.diagnostics.len(),
+            1,
+            "{source}: {:?}",
+            report.diagnostics
+        );
+    }
+}
+
+/// Required literal roles cannot share one nominal leaf, but each role may have aliases.
+#[test]
+fn imported_literal_roles_reject_merged_nominal_identities() {
+    let environment = CheckingBuilder::new().finish().unwrap();
+    let mut description = environment.description().clone();
+    let character = description
+        .types
+        .iter_mut()
+        .find(|ty| ty.aliases.iter().any(|name| name == "char"))
+        .unwrap();
+    character.aliases.push("Letter".into());
+    let valid = CheckingEnvironment::from_description(description.clone()).unwrap();
+    assert_eq!(valid.resolve_type("Letter"), valid.resolve_type("char"));
+    let bytes = description
+        .types
+        .iter_mut()
+        .find(|ty| ty.aliases.iter().any(|name| name == "byte string"))
+        .unwrap();
+    bytes.aliases.retain(|name| name != "byte string");
+    description
+        .types
+        .iter_mut()
+        .find(|ty| ty.aliases.iter().any(|name| name == "char"))
+        .unwrap()
+        .aliases
+        .push("byte string".into());
+    assert!(CheckingEnvironment::from_description(description).is_err());
+}
+
+/// Distinct noninclusive range roles remain nominally distinct after import.
+#[test]
+fn imported_range_roles_reject_merged_nominal_identities() {
+    let environment = CheckingBuilder::new().finish().unwrap();
+    for (target, merged) in [
+        ("Range(i32)", "RangeFrom(i32)"),
+        ("RangeTo(i32)", "RangeToInclusive(i32)"),
+    ] {
+        let mut description = environment.description().clone();
+        description
+            .types
+            .iter_mut()
+            .find(|ty| ty.aliases.iter().any(|name| name == merged))
+            .unwrap()
+            .aliases
+            .retain(|name| name != merged);
+        description
+            .types
+            .iter_mut()
+            .find(|ty| ty.aliases.iter().any(|name| name == target))
+            .unwrap()
+            .aliases
+            .push(merged.into());
+        assert!(
+            CheckingEnvironment::from_description(description).is_err(),
+            "{target} and {merged}"
+        );
+    }
+}
+
+/// Projection rejects operation, record, and function duplicates accumulated across calls.
+#[test]
+fn repeated_projection_rejects_each_registration_category() {
+    for category in ["operation", "record", "function"] {
+        let mut lookup = OpLookup::new();
+        match category {
+            "operation" => lookup
+                .register_operation(OperationSignature {
+                    name: "same",
+                    operands: vec![ResolvedLeafType::leaf::<First>("First").unwrap().into()],
+                    result: ResolvedLeafType::leaf::<bool>("bool").unwrap().into(),
+                    emit: Box::new(|_, _| panic!("operation executed")),
+                })
+                .unwrap(),
+            "record" => lookup
+                .register_record(RecordSchema {
+                    ty: ResolvedLeafType::leaf::<First>("First").unwrap(),
+                    fields: vec![],
+                    emit: Box::new(|_, _, _, _| panic!("constructor executed")),
+                })
+                .unwrap(),
+            "function" => lookup.register_function("same", Function).unwrap(),
+            _ => unreachable!(),
+        }
+        let mut builder = CheckingBuilder::new();
+        builder.register_lookup(&lookup).unwrap();
+        let error = builder.register_lookup(&lookup).unwrap_err();
+        assert!(
+            error.to_string().contains(&format!("duplicate {category}")),
+            "{error}"
+        );
+    }
 }

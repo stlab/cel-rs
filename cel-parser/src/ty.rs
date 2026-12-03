@@ -635,7 +635,7 @@ pub(crate) fn check_semantic_expr(
             for field in fields {
                 let (actual, child_diags) =
                     check_semantic_expr(&field.value, resolve_ident, resolve_type, lookup);
-                let valid = child_diags.is_empty();
+                let valid = child_diags.iter().all(crate::checking::is_missing);
                 diagnostics.extend(child_diags);
                 let Some(schema) = schema else { continue };
                 let error = if !seen.insert(field.name.as_str()) {
@@ -672,7 +672,7 @@ pub(crate) fn check_semantic_expr(
                         ));
                     }
                 }
-                let ty = if diagnostics.is_empty() {
+                let ty = if diagnostics.iter().all(crate::checking::is_missing) {
                     schema.ty.clone()
                 } else {
                     Ty::Any
@@ -748,7 +748,7 @@ pub(crate) fn check_semantic_expr(
                 .map(|expr| {
                     let (ty, child_diags) =
                         check_semantic_expr(expr, resolve_ident, resolve_type, lookup);
-                    let valid = child_diags.is_empty();
+                    let valid = child_diags.iter().all(crate::checking::is_missing);
                     diagnostics.extend(child_diags);
                     if valid { ty } else { Ty::Any }
                 })
