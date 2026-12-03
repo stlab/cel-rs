@@ -197,6 +197,7 @@
 
 pub mod cell;
 pub mod conditional;
+pub mod dependency;
 pub mod error;
 pub mod filter;
 mod planner;
