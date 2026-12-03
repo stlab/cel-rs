@@ -466,7 +466,7 @@ mod tests {
             {"path":"good","uri":"file:///good","text":"sheet good {}"}
         ]}));
         let output = registry.diagnostics(&HashMap::new());
-        for uri in ["file:///unresolved", "file:///signature", "file:///body"] {
+        for uri in ["file:///unresolved", "file:///body"] {
             assert!(
                 output[uri]
                     .iter()
@@ -474,6 +474,11 @@ mod tests {
                 "{output:?}"
             );
         }
+        assert!(
+            output["file:///signature"]
+                .iter()
+                .any(|d| d.message.contains("incomplete") && d.message.contains("UnknownType"))
+        );
         assert!(output["file:///good"].is_empty(), "{output:?}");
     }
 

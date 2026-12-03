@@ -1,0 +1,504 @@
+//! Verifies callback-free structural checking through both public entry points.
+
+use adam_lang::{AdamAstParser, AdamParser, ModuleSet, TypeRegistry, check_module, check_sheet};
+use cel_parser::{OpLookup, OperationSignature, ResolvedLeafType};
+use cel_runtime::ValueType;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+/// Rejects guard cycles with authored cell and relationship provenance, without evaluation.
+#[test]
+fn guard_cycles_are_reported_without_execution() {
+    for source in [
+        "sheet app { cell a: i32; cell b: i32; conditional a { 0 => { relationship { a := b; b := a; } } } }",
+        "sheet app { cell a: i32; cell b: i32 filter _ + a; relationship { a := b; } }",
+    ] {
+        assert!(
+            AdamParser::new(TypeRegistry::new(), OpLookup::new())
+                .parse_str(source)
+                .is_err()
+        );
+        let sheet = AdamAstParser::new().parse_str(source).unwrap();
+        let errors = check_sheet(&sheet, &TypeRegistry::new(), &OpLookup::new());
+        assert!(
+            errors.iter().any(|e| e.message().contains("cycle")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .filter(|error| error.message().contains("cycle"))
+                .any(|error| error
+                    .secondary()
+                    .iter()
+                    .any(|site| site.label.contains("guard"))),
+            "{errors:?}"
+        );
+        let path = "app".parse().unwrap();
+        let mut modules = ModuleSet::new();
+        modules.insert_source(path, "app.adm2", source).unwrap();
+        let errors = check_module(
+            &"app".parse().unwrap(),
+            &modules,
+            &TypeRegistry::new(),
+            &OpLookup::new(),
+        );
+        let cycle = errors
+            .iter()
+            .find(|e| e.message.contains("cycle"))
+            .expect("static cycle");
+        assert!(cycle.labels.len() >= 2, "{cycle:?}");
+        let site = cycle.labels[0].location.as_ref().unwrap();
+        assert_eq!(site.source.file_name(), "app.adm2");
+        let governed = source[site.span.start.column..site.span.end.column].trim();
+        assert!(matches!(governed, "a" | "b"), "{governed:?}");
+    }
+}
+
+/// Checks emitter-backed expressions without invoking their executable registration.
+#[test]
+fn checking_never_invokes_application_callbacks() {
+    let emitted = Arc::new(AtomicUsize::new(0));
+    let executed = Arc::new(AtomicUsize::new(0));
+    static DEFAULTS: AtomicUsize = AtomicUsize::new(0);
+    /// Supplies a host record whose default construction is observable.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Record {
+        value: i32,
+    }
+    impl Default for Record {
+        /// Counts actual default construction.
+        fn default() -> Self {
+            DEFAULTS.fetch_add(1, Ordering::Relaxed);
+            Self { value: 0 }
+        }
+    }
+    let mut types = TypeRegistry::new();
+    types.register::<Record>("Record");
+    let mut lookup = OpLookup::new();
+    /// Marks the counted host operation as a callable function value.
+    #[derive(Clone)]
+    struct Host;
+    lookup.register_function("host", Host).unwrap();
+    let count = emitted.clone();
+    let run = executed.clone();
+    lookup
+        .register_operation(OperationSignature {
+            name: "host",
+            operands: vec![ResolvedLeafType::new("i32", ValueType::leaf::<i32>()).into()],
+            result: ResolvedLeafType::new("i32", ValueType::leaf::<i32>()).into(),
+            emit: Box::new(move |segment, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+                let run = run.clone();
+                segment.op1(move |x: i32| {
+                    run.fetch_add(1, Ordering::Relaxed);
+                    x
+                })
+            }),
+        })
+        .unwrap();
+    let count = emitted.clone();
+    let run = executed.clone();
+    lookup
+        .register_record(cel_parser::RecordSchema {
+            ty: ResolvedLeafType::new("Record", ValueType::leaf::<Record>()),
+            fields: vec![cel_parser::RecordField {
+                name: "value",
+                ty: ResolvedLeafType::new("i32", ValueType::leaf::<i32>()).into(),
+            }],
+            emit: Box::new(move |segment, _, _, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+                let run = run.clone();
+                segment.op1(move |value: i32| {
+                    run.fetch_add(1, Ordering::Relaxed);
+                    Record { value }
+                })
+            }),
+        })
+        .unwrap();
+    let source = "sheet app {
+        cell a: i32 = host(1) filter _ + host(0) require { host(a) == a, named; };
+        cell defaults: Record;
+        cell initialized: Record = Record { value: host(1) };
+        out nested := Record { value: a };
+        cell b: i32;
+        out c := host(a);
+        relationship { b := host(a); }
+        conditional host(a) { 0 => { relationship { b := host(a); } } _ => {} }
+    }";
+    let sheet = AdamAstParser::new().parse_str(source).unwrap();
+    assert!(check_sheet(&sheet, &types, &lookup).is_empty());
+    let path = "app".parse().unwrap();
+    let mut modules = ModuleSet::new();
+    modules.insert_source(path, "app.adm2", source).unwrap();
+    assert!(check_module(&"app".parse().unwrap(), &modules, &types, &lookup,).is_empty());
+    assert_eq!(
+        emitted.load(Ordering::Relaxed),
+        0,
+        "checking must not emit executable operations"
+    );
+    assert_eq!(executed.load(Ordering::Relaxed), 0);
+    assert_eq!(DEFAULTS.load(Ordering::Relaxed), 0);
+}
+
+/// Keeps independently checkable bodies when resolution or metadata fails.
+#[test]
+fn failed_prerequisites_preserve_independent_body_errors() {
+    use adam_lang::{check_module_with_environment, checking_environment};
+    use cel_parser::checking::MetadataAvailability;
+    let environment = checking_environment(&TypeRegistry::new(), &OpLookup::new()).unwrap();
+    for source in [
+        "use missing::copy; sheet app { cell x: i32 = true; out y := 1 + true; }",
+        "sheet bad(a: Missing) { relationship { a := 1 + true; } } sheet app { cell x: i32 = true; }",
+        "use missing::copy; sheet app { cell a: i32; cell b: i32; conditional a { 0 => { relationship { a := b; b := a; } } } }",
+    ] {
+        let mut modules = ModuleSet::new();
+        modules
+            .insert_source("app".parse().unwrap(), "app.adm2", source)
+            .unwrap();
+        let report = check_module_with_environment(
+            &"app".parse().unwrap(),
+            &modules,
+            &environment,
+            MetadataAvailability::Unavailable,
+        );
+        assert!(report.diagnostics.len() >= 2, "{:?}", report.diagnostics);
+        assert!(!report.incomplete.is_empty());
+    }
+}
+
+/// Checks independent conditional-expression results even after another arm fails.
+#[test]
+fn conditional_expression_results_retain_independent_errors() {
+    for expression in [
+        "if true { true } else { 1.0 }",
+        "if true { Missing {} } else { true }",
+    ] {
+        let source =
+            format!("sheet app {{ cell result: i32; relationship {{ result := {expression}; }} }}");
+        let sheet = AdamAstParser::new().parse_str(&source).unwrap();
+        let errors = check_sheet(&sheet, &TypeRegistry::new(), &OpLookup::new());
+        assert_eq!(errors.len(), 2, "{source}: {errors:?}");
+    }
+}
+
+/// Projects the effective default policy rather than unioning historical aliases.
+#[test]
+fn effective_default_availability_matches_runtime() {
+    /// Supplies a host leaf with replaceable default registration.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct Value;
+    for primitive in [false, true] {
+        let mut types = TypeRegistry::new();
+        let name = if primitive {
+            types.register_no_default::<i32>("i32");
+            "i32"
+        } else {
+            types.register::<Value>("OldName");
+            types.register_no_default::<Value>("Value");
+            "OldName"
+        };
+        let source = format!("sheet app {{ cell x: {name}; }}");
+        let sheet = AdamAstParser::new().parse_str(&source).unwrap();
+        let errors = check_sheet(&sheet, &types, &OpLookup::new());
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message().contains("has no default")),
+            "{errors:?}"
+        );
+        assert!(
+            AdamParser::new(types, OpLookup::new())
+                .parse_str(&source)
+                .is_err()
+        );
+    }
+}
+
+/// Preserves ordinary relationship cycles and ignores non-value syntax and closure-local names.
+#[test]
+fn symbolic_component_aliases_and_lexical_dependencies_are_exact() {
+    let source = "sheet copy(a: i32, b: i32) {
+        cell private: i32 filter _ + a require { true, b; };
+        out local := (|b: i32| b)(1);
+        relationship { b := a; }
+    }
+
+    sheet app {
+        source fixed: i32;
+        cell x: i32;
+        cell y: i32;
+        relationship copy(a: fixed, b: x);
+        relationship copy(a: fixed, b: y);
+        relationship { x := y; y := x; }
+        conditional fixed { 0 => { relationship { x := y; y := x; } } _ => {} }
+    }";
+    let path = "app".parse().unwrap();
+    let mut modules = ModuleSet::new();
+    modules.insert_source(path, "app.adm2", source).unwrap();
+    let errors = check_module(
+        &"app".parse().unwrap(),
+        &modules,
+        &TypeRegistry::new(),
+        &OpLookup::new(),
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// Keeps private identities distinct and applies specialization to every branch.
+#[test]
+fn symbolic_specializations_branches_and_private_cells_match_runtime() {
+    let valid = "sheet copy(a: i32, b: i32) {
+        cell private: i32 filter (|b: i32| b)(_) + a require { true, b; };
+        relationship { b := private; }
+    }
+    sheet app { cell x: i32; cell y: i32; cell z: i32;
+        relationship copy(a: x, b: y);
+        relationship copy(a: y, b: z);
+    }";
+    let mut modules = ModuleSet::new();
+    modules
+        .insert_source("app".parse().unwrap(), "app.adm2", valid)
+        .unwrap();
+    assert!(
+        check_module(
+            &"app".parse().unwrap(),
+            &modules,
+            &TypeRegistry::new(),
+            &OpLookup::new()
+        )
+        .is_empty()
+    );
+    assert!(
+        AdamParser::new(TypeRegistry::new(), OpLookup::new())
+            .parse_str(valid)
+            .is_ok()
+    );
+    for source in [
+        "sheet app { cell a: i32; cell b: i32; conditional a { 1 => {} _ => { relationship { a := b; b := a; } } } }",
+        "sheet pair(a: i32, b: i32) { relationship { a := b; b := a; } } sheet app { source a: i32; source b: i32; conditional false { true => {} _ => { relationship pair(a: a, b: b); } } }",
+        "sheet pair(a: i32, b: i32, c: i32) { relationship { (a,b) := (c,c); c := a+b; } } sheet app { source a: i32; cell b: i32; source c: i32; relationship pair(a:a,b:b,c:c); }",
+    ] {
+        let mut modules = ModuleSet::new();
+        modules
+            .insert_source("app".parse().unwrap(), "app.adm2", source)
+            .unwrap();
+        assert!(
+            !check_module(
+                &"app".parse().unwrap(),
+                &modules,
+                &TypeRegistry::new(),
+                &OpLookup::new()
+            )
+            .is_empty(),
+            "{source}"
+        );
+        assert!(
+            AdamParser::new(TypeRegistry::new(), OpLookup::new())
+                .parse_str(source)
+                .is_err(),
+            "{source}"
+        );
+    }
+}
+
+/// Checks native filter/conditional guards while excluding requirements and pruned methods.
+#[test]
+fn native_structural_guards_and_factories_are_checked_without_execution() {
+    use adam_lang::{CompositionBuilder, type_registry::TypeShape};
+    use cel_runtime::DynSegment;
+    let emitted = Arc::new(AtomicUsize::new(0));
+    for cycle in [false, true] {
+        let mut builder = CompositionBuilder::new(TypeRegistry::new());
+        let shape = TypeShape::Named(std::any::TypeId::of::<i32>());
+        let a = builder.parameter("a", shape.clone()).unwrap();
+        let b = builder
+            .cell("b", shape, {
+                let emitted = emitted.clone();
+                move || {
+                    emitted.fetch_add(1, Ordering::Relaxed);
+                    let mut segment = DynSegment::new::<()>();
+                    segment.op0(|| 0i32);
+                    Ok(segment)
+                }
+            })
+            .unwrap();
+        let method = builder
+            .method(std::slice::from_ref(&b), std::slice::from_ref(&a), {
+                let emitted = emitted.clone();
+                move || {
+                    emitted.fetch_add(1, Ordering::Relaxed);
+                    let mut segment = DynSegment::new::<()>();
+                    segment.push_arg::<i32>(0);
+                    Ok(segment)
+                }
+            })
+            .unwrap();
+        let group = builder.relationship(vec![method]).unwrap();
+        if cycle {
+            builder
+                .filter(&b, std::slice::from_ref(&a), {
+                    let emitted = emitted.clone();
+                    move || {
+                        emitted.fetch_add(1, Ordering::Relaxed);
+                        let mut segment = DynSegment::new::<()>();
+                        segment.push_arg::<i32>(0);
+                        segment.push_arg::<i32>(1);
+                        segment.op2r(|a: i32, b: i32| {
+                            a.checked_add(b).ok_or_else(|| anyhow::anyhow!("overflow"))
+                        })?;
+                        Ok(segment)
+                    }
+                })
+                .unwrap();
+        } else {
+            builder
+                .require(&b, std::slice::from_ref(&a), {
+                    let emitted = emitted.clone();
+                    move || {
+                        emitted.fetch_add(1, Ordering::Relaxed);
+                        let mut segment = DynSegment::new::<()>();
+                        segment.push_arg::<i32>(0);
+                        segment.op1(|_: i32| true)?;
+                        Ok(segment)
+                    }
+                })
+                .unwrap();
+            builder
+                .conditional(
+                    &[],
+                    {
+                        let emitted = emitted.clone();
+                        move || {
+                            emitted.fetch_add(1, Ordering::Relaxed);
+                            let mut segment = DynSegment::new::<()>();
+                            segment.op0(|| 1i32);
+                            Ok(segment)
+                        }
+                    },
+                    vec![(vec![0i32], vec![])],
+                    vec![group],
+                )
+                .unwrap();
+        }
+        let mut modules = ModuleSet::new();
+        modules
+            .insert_template("native".parse().unwrap(), "copy", builder.finish().unwrap())
+            .unwrap();
+        modules
+            .insert_source(
+                "app".parse().unwrap(),
+                "app.adm2",
+                "use native::copy; sheet app { cell x: i32; relationship copy(a: x); }",
+            )
+            .unwrap();
+        emitted.store(0, Ordering::Relaxed);
+        let errors = check_module(
+            &"app".parse().unwrap(),
+            &modules,
+            &TypeRegistry::new(),
+            &OpLookup::new(),
+        );
+        assert_eq!(
+            errors.iter().any(|error| error.message.contains("cycle")),
+            cycle,
+            "{errors:?}"
+        );
+        assert_eq!(emitted.load(Ordering::Relaxed), 0);
+        if cycle {
+            modules
+                .insert_source(
+                    "broken".parse().unwrap(),
+                    "broken.adm2",
+                    "use missing::thing; sheet broken {}",
+                )
+                .unwrap();
+            let errors = check_module(
+                &"app".parse().unwrap(),
+                &modules,
+                &TypeRegistry::new(),
+                &OpLookup::new(),
+            );
+            assert!(
+                errors.iter().any(|error| error.message.contains("cycle")),
+                "{errors:?}"
+            );
+            assert_eq!(emitted.load(Ordering::Relaxed), 0);
+        }
+    }
+}
+
+/// Requires explicit native identity binding and retains unrelated parsed errors.
+#[test]
+fn native_catalog_binding_is_explicit_and_environment_owned() {
+    use adam_lang::type_registry::TypeShape;
+    use adam_lang::{
+        CompositionBuilder, check_module_with_environment, checking_environment_with_binding,
+    };
+    use cel_parser::checking::{CheckingEnvironment, HostTypeBinding, MetadataAvailability};
+    /// Supplies a nominal native parameter distinct from every language primitive.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct Native;
+    let mut types = TypeRegistry::new();
+    types.register::<Native>("Native");
+    let mut builder = CompositionBuilder::new(types.clone());
+    builder
+        .parameter("value", TypeShape::Named(std::any::TypeId::of::<Native>()))
+        .unwrap();
+    let mut modules = ModuleSet::new();
+    let path = "app".parse().unwrap();
+    modules
+        .insert_template(path, "native", builder.finish().unwrap())
+        .unwrap();
+    let (environment, binding) =
+        checking_environment_with_binding(&types, &OpLookup::new()).unwrap();
+    modules.set_native_binding(binding);
+    let report = check_module_with_environment(
+        &"app".parse().unwrap(),
+        &modules,
+        &environment,
+        MetadataAvailability::Complete,
+    );
+    assert!(report.diagnostics.is_empty() && report.incomplete.is_empty());
+    let imported =
+        CheckingEnvironment::from_description(environment.description().clone()).unwrap();
+    let report = check_module_with_environment(
+        &"app".parse().unwrap(),
+        &modules,
+        &imported,
+        MetadataAvailability::Complete,
+    );
+    assert!(
+        !report.incomplete.is_empty(),
+        "another catalog cannot reuse host bindings"
+    );
+    let mut binding = HostTypeBinding::new(&imported);
+    binding
+        .bind::<Native>(&imported, imported.resolve_type("Native").unwrap())
+        .unwrap();
+    modules.set_native_binding(binding);
+    let report = check_module_with_environment(
+        &"app".parse().unwrap(),
+        &modules,
+        &imported,
+        MetadataAvailability::Complete,
+    );
+    assert!(report.diagnostics.is_empty() && report.incomplete.is_empty());
+    modules
+        .insert_source(
+            "other".parse().unwrap(),
+            "other.adm2",
+            "sheet bad { cell x: i32 = true; out y := unknown(1 + true); }",
+        )
+        .unwrap();
+    let report = check_module_with_environment(
+        &"app".parse().unwrap(),
+        &modules,
+        &environment,
+        MetadataAvailability::Complete,
+    );
+    assert!(!report.incomplete.is_empty());
+    assert!(report.diagnostics.len() >= 2, "{:?}", report.diagnostics);
+}

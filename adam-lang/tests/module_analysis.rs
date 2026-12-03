@@ -217,10 +217,19 @@ fn module_analysis_never_executes_host_code() {
             .insert_source(path.clone(), "host.adm2", &body)
             .unwrap();
         let errors = check_module(&path, &modules, &types, &lookup);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.contains("callback-only scope")),
+            "{errors:?}"
+        );
         if body.contains("a := true") {
-            assert!(!errors.is_empty());
-        } else {
-            assert!(errors.is_empty(), "{errors:?}");
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.message.contains("type mismatch")),
+                "{errors:?}"
+            );
         }
         CALLS.with(|count| assert_eq!(count.get(), 0));
         DEFAULTS.with(|count| assert_eq!(count.get(), 0));
@@ -263,7 +272,12 @@ fn module_analysis_never_executes_host_code() {
             )
             .unwrap();
         let errors = check_module(&path, &modules, &types, &lookup);
-        assert_eq!(errors.is_empty(), valid, "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.contains("callback-only scope")),
+            "{errors:?}"
+        );
         if !valid {
             assert!(
                 errors

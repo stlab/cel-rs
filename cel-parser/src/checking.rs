@@ -261,6 +261,7 @@ pub struct CheckingReport<T> {
 /// # Examples
 /// See the module example.
 pub struct CheckingEnvironment {
+    owner: Arc<()>,
     description: CheckingDescription,
     types: HashMap<u32, Ty>,
     type_indices: HashMap<u32, usize>,
@@ -377,6 +378,7 @@ impl CheckingEnvironment {
             .map(|(index, ty)| (ty.id, index))
             .collect();
         let mut environment = Self {
+            owner,
             description,
             types,
             type_indices,
@@ -441,6 +443,49 @@ impl CheckingEnvironment {
         self.description.types[self.type_indices[&id]]
             .range_element
             .map(|id| self.types[&id].clone())
+    }
+
+    /// Checks an annotation without constructing runtime descriptors.
+    ///
+    /// Missing host types follow `availability`; invalid language type syntax
+    /// remains a definite diagnostic.
+    /// - Complexity: O(n + b) for annotation nodes n and formatted name bytes b.
+    ///
+    /// # Examples
+    /// ```
+    /// use cel_parser::checking::*;
+    /// let environment = CheckingBuilder::new().finish().unwrap();
+    /// let ty = cel_parser::CELParser::new(cel_parser::OpLookup::new())
+    ///     .parse_type_expr_str("i32").unwrap();
+    /// assert_eq!(environment.check_annotation(&ty, MetadataAvailability::Complete).value,
+    ///     cel_parser::Ty::I32);
+    /// ```
+    pub fn check_annotation(
+        &self,
+        expr: &TypeExpr,
+        availability: MetadataAvailability,
+    ) -> CheckingReport<Ty> {
+        match self.resolve_annotation(expr) {
+            Ok(value) => CheckingReport {
+                value,
+                diagnostics: vec![],
+                incomplete: vec![],
+            },
+            Err(error)
+                if availability == MetadataAvailability::Unavailable && is_missing(&error) =>
+            {
+                CheckingReport {
+                    value: Ty::Any,
+                    diagnostics: vec![],
+                    incomplete: vec![error],
+                }
+            }
+            Err(error) => CheckingReport {
+                value: Ty::Any,
+                diagnostics: vec![error],
+                incomplete: vec![],
+            },
+        }
     }
 
     /// Borrows all overloads for one name.
@@ -648,6 +693,76 @@ pub struct CheckingBuilder {
     bindings: HashMap<TypeId, u32>,
 }
 
+/// Binds host nominal identities explicitly to one checking catalog.
+///
+/// This object contains no executable descriptors and is never serialized.
+/// A separately imported catalog requires a new binding, even with identical bytes.
+///
+/// # Examples
+/// ```
+/// use cel_parser::{Ty, checking::*};
+/// let environment = CheckingBuilder::new().finish().unwrap();
+/// let mut binding = HostTypeBinding::new(&environment);
+/// binding.bind::<i32>(&environment, Ty::I32).unwrap();
+/// assert_eq!(binding.resolve(&environment, std::any::TypeId::of::<i32>()), Some(Ty::I32));
+/// ```
+#[derive(Clone)]
+pub struct HostTypeBinding {
+    owner: Arc<()>,
+    types: HashMap<TypeId, Ty>,
+}
+
+impl HostTypeBinding {
+    /// Creates an empty binding owned by `environment`.
+    ///
+    /// # Examples
+    /// See the [type example](Self).
+    pub fn new(environment: &CheckingEnvironment) -> Self {
+        Self {
+            owner: environment.owner.clone(),
+            types: HashMap::new(),
+        }
+    }
+
+    /// Binds `T` to the explicitly selected nominal type.
+    ///
+    /// # Errors
+    /// Rejects foreign catalogs, structural/unknown types, and conflicting bindings.
+    /// - Complexity: Expected O(t) type comparison and retained type size t.
+    ///
+    /// # Examples
+    /// See the [type example](Self).
+    pub fn bind<T: 'static>(
+        &mut self,
+        environment: &CheckingEnvironment,
+        ty: Ty,
+    ) -> Result<(), MetadataError> {
+        if !Arc::ptr_eq(&self.owner, &environment.owner) || environment.nominal_id(&ty).is_none() {
+            return Err(MetadataError(
+                "native binding requires a nominal type from its owning catalog".into(),
+            ));
+        }
+        let id = TypeId::of::<T>();
+        if self.types.get(&id).is_some_and(|prior| *prior != ty) {
+            return Err(MetadataError("conflicting native type binding".into()));
+        }
+        self.types.insert(id, ty);
+        Ok(())
+    }
+
+    /// Resolves a host identity only in this binding's owning catalog.
+    ///
+    /// - Complexity: Expected O(t) for returned type size t.
+    ///
+    /// # Examples
+    /// See the [type example](Self).
+    pub fn resolve(&self, environment: &CheckingEnvironment, id: TypeId) -> Option<Ty> {
+        Arc::ptr_eq(&self.owner, &environment.owner)
+            .then(|| self.types.get(&id).cloned())
+            .flatten()
+    }
+}
+
 impl Default for CheckingBuilder {
     /// Creates a builtin-seeded builder.
     fn default() -> Self {
@@ -772,6 +887,36 @@ impl CheckingBuilder {
             ty.aliases.push(name.into());
         }
         ty.capabilities.default_available |= default_available;
+        Ok(())
+    }
+
+    /// Selects the effective host default availability for an already registered leaf.
+    ///
+    /// Unlike adding an alias, this replaces prior availability, including builtin
+    /// defaults. It does not construct a value.
+    ///
+    /// # Errors
+    /// Rejects leaves not registered in this builder.
+    ///
+    /// # Examples
+    /// ```
+    /// use cel_parser::{checking::*, ResolvedLeafType};
+    /// let mut builder = CheckingBuilder::new();
+    /// builder.set_default_available(&ResolvedLeafType::leaf::<i32>("i32").unwrap(), false).unwrap();
+    /// let environment = builder.finish().unwrap();
+    /// assert!(!environment.capabilities(&cel_parser::Ty::I32).unwrap().default_available);
+    /// ```
+    pub fn set_default_available(
+        &mut self,
+        leaf: &ResolvedLeafType,
+        available: bool,
+    ) -> Result<(), MetadataError> {
+        let id = self.bindings.get(&leaf.type_id()).ok_or_else(|| {
+            MetadataError("default availability requires a registered leaf".into())
+        })?;
+        self.description.types[*id as usize]
+            .capabilities
+            .default_available = available;
         Ok(())
     }
 
@@ -929,6 +1074,31 @@ impl CheckingBuilder {
     pub fn finish(self) -> Result<CheckingEnvironment, MetadataError> {
         self.finish_with_bindings()
             .map(|(environment, _)| environment)
+    }
+
+    /// Finalizes a catalog and its explicit, nonserializable host identity binding.
+    ///
+    /// # Errors
+    /// Reports the same invalid-registration conditions as [`Self::finish`].
+    /// - Complexity: Catalog finalization plus expected O(n) host bindings.
+    ///
+    /// # Examples
+    /// ```
+    /// let (environment, binding) = cel_parser::checking::CheckingBuilder::new()
+    ///     .finish_with_host_binding().unwrap();
+    /// assert_eq!(binding.resolve(&environment, std::any::TypeId::of::<i32>()),
+    ///     Some(cel_parser::Ty::I32));
+    /// ```
+    pub fn finish_with_host_binding(
+        self,
+    ) -> Result<(CheckingEnvironment, HostTypeBinding), MetadataError> {
+        let (environment, ids) = self.finish_with_bindings()?;
+        let mut binding = HostTypeBinding::new(&environment);
+        binding.types.extend(
+            ids.into_iter()
+                .map(|(host, local)| (host, environment.types[&local].clone())),
+        );
+        Ok((environment, binding))
     }
 
     /// Finalizes one deterministic projection together with its host-side identity binding.
@@ -1219,7 +1389,6 @@ fn validate_builtins(names: &HashMap<&str, &TypeDescription>) -> Result<(), Meta
             || !leaf.capabilities.cloneable
             || !leaf.capabilities.comparable
             || !leaf.capabilities.debuggable
-            || !leaf.capabilities.default_available
             || leaf.range_element.is_some()
         {
             return Err(fail(
@@ -1426,5 +1595,52 @@ pub(crate) fn bind(
             Box::new(bind(*result, bindings, environment)),
         ),
         ty => ty,
+    }
+}
+
+#[cfg(test)]
+mod host_binding_tests {
+    use super::*;
+
+    /// Retains explicit default removal through data-only import and rejects unknown leaves.
+    #[test]
+    fn default_selection_replaces_seeded_facts() {
+        let mut builder = CheckingBuilder::new();
+        let unregistered = ResolvedLeafType::leaf::<std::path::PathBuf>("Path").unwrap();
+        assert!(builder.set_default_available(&unregistered, true).is_err());
+        builder
+            .set_default_available(&ResolvedLeafType::leaf::<i32>("i32").unwrap(), false)
+            .unwrap();
+        let environment = builder.finish().unwrap();
+        let imported =
+            CheckingEnvironment::from_description(environment.description().clone()).unwrap();
+        assert!(!imported.capabilities(&Ty::I32).unwrap().default_available);
+    }
+
+    /// Rejects foreign owners, nonnominal shapes, and conflicting explicit selections.
+    #[test]
+    fn binding_checks_ownership_shape_and_conflicts() {
+        let environment = CheckingBuilder::new().finish().unwrap();
+        let imported =
+            CheckingEnvironment::from_description(environment.description().clone()).unwrap();
+        let mut binding = HostTypeBinding::new(&environment);
+        assert!(binding.bind::<i32>(&imported, Ty::I32).is_err());
+        assert!(binding.bind::<i32>(&environment, Ty::Any).is_err());
+        assert!(
+            binding
+                .bind::<i32>(&environment, Ty::Array(Box::new(Ty::I32)))
+                .is_err()
+        );
+        let foreign = imported.resolve_type("char").unwrap();
+        assert!(binding.bind::<char>(&environment, foreign).is_err());
+        binding.bind::<i32>(&environment, Ty::I32).unwrap();
+        binding.bind::<i32>(&environment, Ty::I32).unwrap();
+        assert!(binding.bind::<i32>(&environment, Ty::F64).is_err());
+        assert_eq!(
+            binding.resolve(&environment, TypeId::of::<i32>()),
+            Some(Ty::I32)
+        );
+        assert_eq!(binding.resolve(&imported, TypeId::of::<i32>()), None);
+        assert_eq!(binding.resolve(&environment, TypeId::of::<bool>()), None);
     }
 }

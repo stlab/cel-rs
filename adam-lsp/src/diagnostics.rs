@@ -8,23 +8,25 @@
 //! ```
 
 use adam_lang::{
-    AdamAstParser, ModuleDiagnostic, ModulePath, ModuleSet, TypeRegistry, ast, check_module,
-    check_sheet,
+    AdamAstParser, ModuleDiagnostic, ModulePath, ModuleSet, TypeRegistry, ast,
+    check_module_with_environment, check_sheet_with_environment, checking_environment,
 };
+use cel_parser::checking::MetadataAvailability;
 use cel_parser::{CELError, SourceSpan};
 use lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range};
 
 /// Parses and checks one complete Adam module without executing its expressions.
 ///
 /// Returns every recovered syntax error. Checks syntactically clean modules,
-/// including local component definitions and named bindings, with [`check_module`].
-/// A single root without component uses retains [`check_sheet`]'s recovered
+/// including local component definitions and named bindings, with [`check_module_with_environment`].
+/// A single root without component uses retains [`check_sheet_with_environment`]'s recovered
 /// syntax/type diagnostics and expression-level ranges.
 /// External imports require the explicit source collection accepted by
 /// [`diagnostics_for_module`]; this convenience checker does no source discovery.
 ///
 /// The environment explicitly includes the standard library and optional Euclid geometry,
-/// matching the executing web/book hosts. Unresolved call-result shapes remain best-effort.
+/// matching the executing web/book hosts. Missing application facts produce explicit
+/// incomplete-checking findings; the editor never invokes application setup.
 /// Diagnostic columns count UTF-16 code units in the supplied text.
 ///
 /// - Complexity: parsing, environment setup and module checking costs plus O(en + b)
@@ -49,12 +51,30 @@ pub fn diagnostics_for_source(source: &str) -> Vec<Diagnostic> {
         && !requires_module_checking(sheet)
     {
         let (types, lookup) = configured_environment();
+        let environment = match checking_environment(&types, &lookup) {
+            Ok(environment) => environment,
+            Err(error) => {
+                return vec![Diagnostic {
+                    message: error.to_string(),
+                    severity: Some(DiagnosticSeverity::ERROR),
+                    ..Default::default()
+                }];
+            }
+        };
+        let report =
+            check_sheet_with_environment(sheet, &environment, MetadataAvailability::Unavailable);
         return sheet
             .errors
             .iter()
             .cloned()
-            .chain(check_sheet(sheet, &types, &lookup))
+            .chain(report.diagnostics)
             .map(|error| to_diagnostic(error.into(), source))
+            .chain(
+                report
+                    .incomplete
+                    .into_iter()
+                    .map(|error| incomplete_diagnostic(error.into(), source)),
+            )
             .collect();
     }
     if !module.errors.is_empty() {
@@ -104,7 +124,7 @@ fn requires_module_checking(sheet: &ast::Sheet) -> bool {
 /// Uses the same standard and Euclid libraries as [`diagnostics_for_source`].
 /// Includes all registered definitions and retains the actual source owners.
 /// An unknown requested module returns a diagnostic, never a source-only fallback.
-/// - Complexity: the configured libraries' setup plus [`check_module`]'s analysis cost.
+/// - Complexity: Library setup plus [`check_module_with_environment`]'s analysis cost.
 ///
 /// # Examples
 ///
@@ -118,7 +138,50 @@ fn requires_module_checking(sheet: &ast::Sheet) -> bool {
 /// ```
 pub fn diagnostics_for_module(module: &ModulePath, modules: &ModuleSet) -> Vec<ModuleDiagnostic> {
     let (types, lookup) = configured_environment();
-    check_module(module, modules, &types, &lookup)
+    match checking_environment(&types, &lookup) {
+        Ok(environment) => {
+            let report = check_module_with_environment(
+                module,
+                modules,
+                &environment,
+                MetadataAvailability::Unavailable,
+            );
+            report
+                .diagnostics
+                .into_iter()
+                .chain(report.incomplete.into_iter().map(|mut diagnostic| {
+                    diagnostic.message = incomplete_message(&diagnostic.message);
+                    diagnostic
+                }))
+                .collect()
+        }
+        Err(error) => vec![ModuleDiagnostic {
+            message: error.to_string(),
+            labels: Vec::new(),
+            cause: None,
+        }],
+    }
+}
+
+/// Marks unavailable facts without repeating an existing incomplete-checking prefix.
+///
+/// - Complexity: O(n) message bytes.
+fn incomplete_message(message: &str) -> String {
+    if message.starts_with("incomplete checking:") {
+        message.to_owned()
+    } else {
+        format!("incomplete checking: unavailable metadata or failed prerequisites: {message}")
+    }
+}
+
+/// Projects an incomplete source finding as a warning.
+///
+/// - Complexity: Source-range projection plus copied message bytes.
+fn incomplete_diagnostic(error: CELError, source: &str) -> Diagnostic {
+    let mut diagnostic = to_diagnostic(error, source);
+    diagnostic.message = incomplete_message(&diagnostic.message);
+    diagnostic.severity = Some(DiagnosticSeverity::WARNING);
+    diagnostic
 }
 
 /// Creates the common source-only and module-aware nonexecuting type environment.
@@ -159,7 +222,7 @@ fn to_module_diagnostic(error: ModuleDiagnostic) -> Diagnostic {
         .unwrap_or_default();
     let mut message = error.message;
     for label in error.labels {
-        if label.location.is_none() {
+        if label.location.is_none() && label.label != message {
             message.push('\n');
             message.push_str(&label.label);
         }
@@ -199,6 +262,21 @@ pub(crate) fn source_range(source: &str, span: SourceSpan) -> Range {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Marks missing facts once and preserves warning severity and source ranges.
+    #[test]
+    fn incomplete_findings_are_explicit_warnings() {
+        assert_eq!(
+            incomplete_message("incomplete checking: native binding missing"),
+            "incomplete checking: native binding missing"
+        );
+        let source = "sheet s { cell x: Missing; }";
+        let findings = diagnostics_for_source(source);
+        assert!(findings.iter().any(|finding| finding.severity
+            == Some(DiagnosticSeverity::WARNING)
+            && finding.message.contains("Missing")
+            && finding.range.start.character > 0));
+    }
 
     /// Converts parsed type and lexical error columns to exact UTF-16 offsets.
     #[test]
@@ -258,7 +336,18 @@ mod tests {
     fn unknown_record_and_child_errors_reach_lsp_diagnostics() {
         let diagnostics =
             diagnostics_for_source("sheet s {\n    out value := Missing { x: true + 1 }.x;\n}");
-        assert_eq!(diagnostics.len(), 2);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .count(),
+            1
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("incomplete checking"))
+        );
         let missing = diagnostics
             .iter()
             .find(|d| d.message.contains("Missing"))
@@ -325,7 +414,14 @@ mod tests {
     fn source_modules_report_unresolved_imports() {
         let diagnostics =
             diagnostics_for_source("/* 😀 */ use missing::ordered as ord; sheet app {}");
-        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|d| !d.message.contains("incomplete checking"))
+                .count(),
+            1,
+            "{diagnostics:?}"
+        );
         assert!(
             diagnostics[0].message.contains("missing"),
             "{diagnostics:?}"
@@ -345,7 +441,19 @@ mod tests {
             "conditional false { _ => { relationship missing(); } }",
         ] {
             let diagnostics = diagnostics_for_source(&format!("sheet app {{ {body} }}"));
-            assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .filter(|d| !d.message.contains("incomplete checking"))
+                    .count(),
+                1,
+                "{diagnostics:?}"
+            );
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|d| d.message.contains("incomplete checking"))
+            );
             assert!(
                 diagnostics[0].message.contains("missing"),
                 "{diagnostics:?}"

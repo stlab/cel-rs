@@ -349,13 +349,25 @@ fn range_bounds_impl<T: Clone + 'static>(
 }
 
 impl TypeRegistry {
-    /// Returns a registered leaf's source-facing name and complete CEL element descriptor.
+    /// Copies registered aliases and capabilities into the data-only catalog.
     ///
-    /// - Complexity: O(l) to clone the registered name of length l.
-    pub(crate) fn resolved_leaf_type(&self, type_id: TypeId) -> Option<ResolvedLeafType> {
-        let name = self.by_type_id.get(&type_id)?;
-        let entry = self.by_name.get(name)?;
-        Some(ResolvedLeafType::new(name.clone(), (entry.value_type_fn)()))
+    /// # Errors
+    /// Rejects inconsistent catalog names or identities.
+    /// - Complexity: O(n² + b) registration work for n names totaling b bytes.
+    pub(crate) fn register_checking_types(
+        &self,
+        builder: &mut cel_parser::checking::CheckingBuilder,
+    ) -> Result<(), cel_parser::checking::MetadataError> {
+        for (name, entry) in &self.by_name {
+            let leaf = ResolvedLeafType::new(name.clone(), (entry.value_type_fn)());
+            builder.register_type(name, &leaf, false)?;
+        }
+        for name in self.by_type_id.values() {
+            let entry = &self.by_name[name];
+            let leaf = ResolvedLeafType::new(name.clone(), (entry.value_type_fn)());
+            builder.set_default_available(&leaf, entry.default_fn.is_some())?;
+        }
+        Ok(())
     }
 
     /// Builds a CEL-facing resolver snapshot from this registry's registered leaf types.

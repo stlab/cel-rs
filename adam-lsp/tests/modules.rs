@@ -6,6 +6,43 @@ use lsp_server::{Connection, Message, Notification, Request};
 use serde_json::json;
 use std::time::Duration;
 
+/// Reports imported guard cycles with both definition and invocation ownership.
+#[test]
+fn configured_imported_guard_cycles_are_reported_without_execution() {
+    for definition in [
+        "sheet loop(a: i32, b: i32) { conditional a { 0 => { relationship { a := b; b := a; } } } }",
+        "sheet loop(a: i32, b: i32) { cell private: i32 filter _ + a; relationship { a := private; } }",
+    ] {
+        let mut modules = ModuleSet::new();
+        modules
+            .insert_source(
+                "constraints".parse().unwrap(),
+                "file:///constraints.adm2",
+                definition,
+            )
+            .unwrap();
+        modules.insert_source("app".parse().unwrap(), "file:///app.adm2",
+        "use constraints::loop; sheet app { cell x: i32; cell y: i32; relationship loop(a: x, b: y); }").unwrap();
+        let errors = diagnostics_for_module(&"app".parse().unwrap(), &modules);
+        let cycle = errors
+            .iter()
+            .find(|e| e.message.contains("cycle"))
+            .expect("imported cycle");
+        assert!(cycle.labels.iter().any(|label| {
+            label
+                .location
+                .as_ref()
+                .is_some_and(|site| site.source.file_name() == "file:///constraints.adm2")
+        }));
+        assert!(cycle.labels.iter().any(|label| {
+            label
+                .location
+                .as_ref()
+                .is_some_and(|site| site.source.file_name() == "file:///app.adm2")
+        }));
+    }
+}
+
 /// Checks explicit modules with the editor's installed operation libraries.
 #[test]
 fn module_diagnostics_check_bindings_branches_imports_and_libraries() {
@@ -80,7 +117,15 @@ fn unregistered_document_supports_module_syntax() {
             "contentChanges":[{"text":"use missing::helper; sheet app {}"}]}),
     );
     let result = published(&client);
-    assert_eq!(result.diagnostics.len(), 1, "{result:?}");
+    assert_eq!(
+        result
+            .diagnostics
+            .iter()
+            .filter(|d| !d.message.contains("incomplete checking"))
+            .count(),
+        1,
+        "{result:?}"
+    );
     assert!(
         result.diagnostics[0].message.contains("missing"),
         "{result:?}"

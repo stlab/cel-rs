@@ -1,574 +1,56 @@
-//! A best-effort static type checker over [`crate::ast::Sheet`] trees, built on
-//! [`cel_parser::ty::check_expr_with_type_resolver`]. Checks each `cell`'s literal or
-//! tuple-shaped initializer against its `: type_name` annotation (a `source`'s initializer is
-//! checked identically — a `source` shares
-//! `cell`'s exact shape, including its optional `filter` clause), each `relationship`/`conditional`
-//! binding's body against its declared outputs (arity: does the body actually produce as many
-//! values as declared; and per-output type), and each `out`'s initializer body against its optional
-//! `: type_name` annotation. Any `cell`, `source`, or `out`'s optional `require { ... }` block has
-//! each of its `requirement` bodies checked to produce `bool` type. Adam cell annotations that
-//! name a type [`crate::TypeRegistry`] doesn't recognize still resolve to [`cel_parser::Ty::Any`]
-//! and are never flagged, while CEL array annotations inside expression bodies resolve named
-//! leaves through the same registry-backed CEL resolver [`check_sheet`] builds per pass. An absent
-//! annotation or a call without metadata resolves to
-//! [`cel_parser::Ty::Any`] and are never flagged — matching adam-lang/CEL's extensible type
-//! system. Not a complete type system; see the design doc's "Type checking (v1)" section.
+//! Checks standalone Adam sheets through the shared data-only symbolic backend.
 
-use cel_parser::{Expr, ExprSpan, Literal, ParseError, Ty, ty::check_expr_with_type_resolver};
+use crate::{TypeRegistry, ast::Sheet};
+use cel_parser::{OpLookup, ParseError, checking::MetadataAvailability};
 
-use crate::TypeRegistry;
-use crate::ast::{BindingDecl, CellFilter, OutDecl, RequireBlock, Sheet, SheetItem, TypeExpr};
-use crate::type_registry::TypeShape;
-
-/// Checks `sheet` against registered types and operation/record metadata, returning diagnostics.
-/// Never fails — an absent Adam annotation, an unresolved identifier, an Adam `cell`/`source`/`out`
-/// annotation `registry` doesn't resolve, or a custom call without metadata falls back to
-/// [`cel_parser::Ty::Any`] and are silently skipped, not reported. CEL array annotations inside
-/// expressions use the same registry-backed CEL resolver, so unknown leaf names such as
-/// `[]: [Missing]` are still reported. Known custom annotations retain their complete leaf
-/// descriptors. Constructors and members use `lookup`'s schemas/signatures, not value names;
-/// unknown constructors and incompatible known fields/operands produce diagnostics.
+/// Projects runtime registrations and checks a sheet without application callbacks.
 ///
-/// Reports parameterized definitions and named relationship uses as requiring module lowering.
+/// Projection failures and incomplete prerequisites produce explicit diagnostics.
+/// Match-key value comparisons and graph solvability remain runtime checks.
 ///
-/// - Complexity: proportional to checking every expression with
-///   [`check_expr_with_type_resolver`], plus O(n) sheet traversal and registry snapshot costs.
+/// - Complexity: Environment projection plus symbolic body and dependency checking.
 ///
 /// # Examples
-///
-/// ```rust
-/// use adam_lang::{AdamAstParser, TypeRegistry, check_sheet};
-///
-/// let sheet = AdamAstParser::new()
-///     .parse_str("sheet s { cell x: i32 = 1.0; }")
-///     .unwrap();
-/// let diagnostics = check_sheet(&sheet, &TypeRegistry::new(), &cel_parser::OpLookup::new());
-/// assert_eq!(diagnostics.len(), 1, "1.0 defaults to f64, mismatching the i32 annotation");
 /// ```
-///
-/// ```rust
-/// use adam_lang::{AdamAstParser, TypeRegistry, check_sheet};
-///
-/// let sheet = AdamAstParser::new()
-///     .parse_str("sheet s { out values := [0, 1]: [f64]; }")
-///     .unwrap();
-/// let diagnostics = check_sheet(&sheet, &TypeRegistry::new(), &cel_parser::OpLookup::new());
-/// assert_eq!(diagnostics.len(), 1);
-/// assert_eq!(
-///     diagnostics[0].message(),
-///     "array elements must match the annotation exactly: expected `f64`, found `i32`"
-/// );
+/// let sheet = adam_lang::AdamAstParser::new()
+///     .parse_str("sheet app { cell x: i32 = true; }").unwrap();
+/// assert!(!adam_lang::check_sheet(&sheet, &adam_lang::TypeRegistry::new(),
+///     &cel_parser::OpLookup::new()).is_empty());
 /// ```
-///
-/// ```rust
-/// use adam_lang::{AdamAstParser, TypeRegistry, check_sheet};
-///
-/// let sheet = AdamAstParser::new()
-///     .parse_str("sheet s { out values := []: [Missing]; }")
-///     .unwrap();
-/// let diagnostics = check_sheet(&sheet, &TypeRegistry::new(), &cel_parser::OpLookup::new());
-/// assert_eq!(diagnostics.len(), 1);
-/// assert_eq!(diagnostics[0].message(), "unknown type `Missing`");
-/// ```
-pub fn check_sheet(
-    sheet: &Sheet,
-    registry: &TypeRegistry,
-    lookup: &cel_parser::OpLookup,
-) -> Vec<ParseError> {
-    let mut diagnostics = Vec::new();
-    if sheet.parameters.is_some() {
-        diagnostics.push(ParseError::new(
-            "parameterized definitions require module lowering",
-            sheet.name_span.start,
-        ));
-    }
-    let declared = declared_cell_types(sheet, registry, lookup);
-    let shapes = &declared.shapes;
-    let resolve = |name: &str| -> Ty { declared.values.get(name).cloned().unwrap_or(Ty::Any) };
-    let type_resolver = registry.cel_type_resolver();
-    for item in &sheet.items {
-        match item {
-            SheetItem::Cell(cell) => {
-                check_cell_initializer(
-                    cell.type_name.as_ref(),
-                    cell.initializer.as_ref(),
-                    registry,
-                    &type_resolver,
-                    lookup,
-                    &mut diagnostics,
-                );
-                check_filter(
-                    &cell.name,
-                    cell.filter.as_ref(),
-                    registry,
-                    &resolve,
-                    &type_resolver,
-                    lookup,
-                    &mut diagnostics,
-                );
-                check_requirements(
-                    cell.require.as_ref(),
-                    &resolve,
-                    &type_resolver,
-                    lookup,
-                    &mut diagnostics,
-                );
-            }
-            SheetItem::Source(source) => {
-                check_cell_initializer(
-                    source.type_name.as_ref(),
-                    source.initializer.as_ref(),
-                    registry,
-                    &type_resolver,
-                    lookup,
-                    &mut diagnostics,
-                );
-                check_filter(
-                    &source.name,
-                    source.filter.as_ref(),
-                    registry,
-                    &resolve,
-                    &type_resolver,
-                    lookup,
-                    &mut diagnostics,
-                );
-                check_requirements(
-                    source.require.as_ref(),
-                    &resolve,
-                    &type_resolver,
-                    lookup,
-                    &mut diagnostics,
-                );
-            }
-            SheetItem::Relationship(rel) => {
-                for binding in &rel.bindings {
-                    check_binding(
-                        binding,
-                        registry,
-                        shapes,
-                        &resolve,
-                        &type_resolver,
-                        lookup,
-                        &mut diagnostics,
-                    );
-                }
-            }
-            SheetItem::RelationshipUse(call) => {
-                diagnostics.push(ParseError::new(
-                    "relationship uses require module lowering",
-                    call.span.start,
-                ));
-            }
-            SheetItem::Conditional(cond) => {
-                diagnostics.extend(
-                    check_expr_with_type_resolver(
-                        &cond.match_expr,
-                        &resolve,
-                        &type_resolver,
-                        lookup,
-                    )
-                    .1,
-                );
-                for branch in &cond.branches {
-                    for rel in &branch.relationships {
-                        let rel = match rel {
-                            crate::ast::BranchItem::Relationship(rel) => rel,
-                            crate::ast::BranchItem::RelationshipUse(call) => {
-                                diagnostics.push(ParseError::new(
-                                    "relationship uses require module lowering",
-                                    call.span.start,
-                                ));
-                                continue;
-                            }
-                        };
-                        for binding in &rel.bindings {
-                            check_binding(
-                                binding,
-                                registry,
-                                shapes,
-                                &resolve,
-                                &type_resolver,
-                                lookup,
-                                &mut diagnostics,
-                            );
-                        }
-                    }
-                }
-                if let Some(default) = &cond.default {
-                    for rel in &default.relationships {
-                        let rel = match rel {
-                            crate::ast::BranchItem::Relationship(rel) => rel,
-                            crate::ast::BranchItem::RelationshipUse(call) => {
-                                diagnostics.push(ParseError::new(
-                                    "relationship uses require module lowering",
-                                    call.span.start,
-                                ));
-                                continue;
-                            }
-                        };
-                        for binding in &rel.bindings {
-                            check_binding(
-                                binding,
-                                registry,
-                                shapes,
-                                &resolve,
-                                &type_resolver,
-                                lookup,
-                                &mut diagnostics,
-                            );
-                        }
-                    }
-                }
-            }
-            SheetItem::Out(out_decl) => check_out(
-                out_decl,
-                registry,
-                &declared,
-                &resolve,
-                &type_resolver,
-                lookup,
-                &mut diagnostics,
-            ),
-            SheetItem::Error { .. } => {} // already reported as a syntax error; nothing to type-check
-        }
-    }
-    diagnostics
-}
-
-/// Converts a recursive [`TypeShape`] to the CEL expression checker's complete static type.
-///
-/// - Complexity: O(n + l) for n recursive nodes and l total registered leaf-name bytes.
-fn shape_to_ty(shape: &TypeShape, registry: &TypeRegistry) -> Ty {
-    match shape {
-        TypeShape::Named(type_id) => registry
-            .resolved_leaf_type(*type_id)
-            .map(|leaf| Ty::from_leaf(&leaf))
-            .unwrap_or(Ty::Any),
-        TypeShape::Tuple(elements) => Ty::Tuple(
-            elements
-                .iter()
-                .map(|element| shape_to_ty(element, registry))
-                .collect(),
-        ),
-        TypeShape::Array(element) => Ty::Array(Box::new(shape_to_ty(element, registry))),
-        TypeShape::Callable(parameters, result) => Ty::Callable(
-            parameters
-                .iter()
-                .map(|p| shape_to_ty(p, registry))
-                .collect(),
-            Box::new(shape_to_ty(result, registry)),
-        ),
-    }
-}
-
-/// Returns whether `lit` matches `declared` exactly, preserving adam-lang's no-coercion literal
-/// initializer rules.
-fn literal_matches_declared_ty(lit: &Literal, declared: &Ty) -> bool {
-    Ty::from_literal(lit).unifies_with(declared)
-}
-
-/// Keeps scalar approximations and exact annotation shapes for the same sheet declarations.
-///
-/// `values` includes all cells, sources, and outputs; `shapes` includes only resolved annotations.
-struct DeclaredTypes {
-    /// Inferred or annotated value types, using `Any` where unresolved.
-    values: std::collections::HashMap<String, Ty>,
-    /// Resolved recursive annotation shapes, including tuple structure.
-    shapes: std::collections::HashMap<String, TypeShape>,
-}
-
-/// Maps every declared cell name — from a `cell`, a `source`, or an `out` — to both its recursive
-/// `Ty` (for use as the identifier resolver method/condition bodies
-/// are checked against) and its full recursive `TypeShape` (for `expr_matches_shape`'s tuple-aware
-/// checks). A `source` is resolved exactly like a `cell` (same shape) so its name is referenceable
-/// by other cells'/sources'/outs' expressions exactly like a `cell`'s.
-/// A `cell`/`source`/`out` with no annotation, or one naming a type `registry` doesn't resolve, is
-/// absent from the `TypeShape` map and maps to `Ty::Any` in the `Ty` map. An `out` with an
-/// annotation resolves the same way as a `cell`; one without is
-/// inferred from its initializer body's checked type, using only `cell`-declared types as context (not
-/// other `out`s' inferred types — see this function's own note above), and is never present in
-/// the `TypeShape` map (only annotated cells/outs are).
-///
-/// - Complexity: O(n) sheet traversal plus annotation resolution and output-body checking;
-///   O(c + s + h + d) space for copied cell-name bytes, resolved shape nodes, expression
-///   recursion height, and transient diagnostics.
-fn declared_cell_types(
-    sheet: &Sheet,
-    registry: &TypeRegistry,
-    lookup: &cel_parser::OpLookup,
-) -> DeclaredTypes {
-    /// Resolves `type_expr` against `registry`, if present and recognized; `None` covers both an
-    /// absent annotation and one naming a type `registry` doesn't recognize — the two cases
-    /// `declared_cell_types`'s callers already treat identically (fall back to `Ty::Any`, or, for
-    /// an `out`, infer from its writer body).
-    fn resolve_annotation_shape(
-        type_expr: Option<&crate::ast::TypeExpr>,
-        registry: &TypeRegistry,
-    ) -> Option<TypeShape> {
-        type_expr.and_then(|type_expr| registry.resolve(type_expr).ok())
-    }
-
-    let mut map = std::collections::HashMap::new();
-    let mut shapes = std::collections::HashMap::new();
-    for item in &sheet.items {
-        match item {
-            SheetItem::Cell(cell) => {
-                let shape = resolve_annotation_shape(cell.type_name.as_ref(), registry);
-                let ty = shape
-                    .as_ref()
-                    .map(|shape| shape_to_ty(shape, registry))
-                    .unwrap_or(Ty::Any);
-                if let Some(shape) = shape {
-                    shapes.insert(cell.name.clone(), shape);
-                }
-                map.insert(cell.name.clone(), ty);
-            }
-            SheetItem::Source(source) => {
-                let shape = resolve_annotation_shape(source.type_name.as_ref(), registry);
-                let ty = shape
-                    .as_ref()
-                    .map(|shape| shape_to_ty(shape, registry))
-                    .unwrap_or(Ty::Any);
-                if let Some(shape) = shape {
-                    shapes.insert(source.name.clone(), shape);
-                }
-                map.insert(source.name.clone(), ty);
-            }
-            _ => {}
-        }
-    }
-    let resolve_cells = |name: &str| -> Ty { map.get(name).cloned().unwrap_or(Ty::Any) };
-    let type_resolver = registry.cel_type_resolver();
-    let mut out_types = std::collections::HashMap::new();
-    for item in &sheet.items {
-        if let SheetItem::Out(out_decl) = item {
-            let shape = resolve_annotation_shape(out_decl.type_name.as_ref(), registry);
-            let ty = shape
-                .as_ref()
-                .map(|shape| shape_to_ty(shape, registry))
-                .unwrap_or_else(|| {
-                    check_expr_with_type_resolver(
-                        &out_decl.initializer,
-                        &resolve_cells,
-                        &type_resolver,
-                        lookup,
-                    )
-                    .0
-                });
-            if let Some(shape) = shape {
-                shapes.insert(out_decl.name.clone(), shape);
-            }
-            out_types.insert(out_decl.name.clone(), ty);
-        }
-    }
-    map.extend(out_types);
-    DeclaredTypes {
-        values: map,
-        shapes,
-    }
-}
-
-/// Checks whether `expr` structurally matches `shape`, recursively: a `TypeShape::Named` leaf
-/// must be a non-tuple `Expr` whose checked `Ty` unifies with that leaf (mirroring
-/// adam-lang's exact-type initializer matching, generalized past bare literals now that
-/// initializers are full `expression`s); a `TypeShape::Tuple` must be an `Expr::Tuple` of matching arity,
-/// checked element-wise, or an `Expr::If` whose `then_branch` (and `else_branch`, if present —
-/// itself possibly another `Expr::If`, covering `else if` chains) each recursively match the same
-/// `shape`, since every branch that can be taken must produce a value of that shape. An `if` with
-/// no `else` is checked only against `then_branch`, matching `check_expr`'s existing leniency
-/// toward a missing else. `TypeShape::Named(TypeId)` with no registered entry (an unrecognized
-/// custom type) always matches — not statically checked, mirroring `Ty::Any`'s existing
-/// leniency.
-///
-/// - Complexity: O(n) in the number of (nested) tuple elements and `if`/`else if` branches.
-fn expr_matches_shape(
-    expr: &Expr,
-    shape: &TypeShape,
-    registry: &TypeRegistry,
-    resolve: &impl Fn(&str) -> Ty,
-    resolve_type: &impl cel_parser::TypeResolver,
-    lookup: &cel_parser::OpLookup,
-    diagnostics: &mut Vec<ParseError>,
-) {
-    match (expr, shape) {
-        (Expr::Tuple { elements, .. }, TypeShape::Tuple(expected)) => {
-            if elements.len() != expected.len() {
-                diagnostics
-                    .extend(check_expr_with_type_resolver(expr, resolve, resolve_type, lookup).1);
-                diagnostics.push(ParseError::new_range(
-                    format!(
-                        "expected a {}-element tuple `{}`, got {}",
-                        expected.len(),
-                        registry.display_name(shape),
-                        elements.len()
-                    ),
-                    expr.span().start,
-                    expr.span().end,
-                ));
-                return;
-            }
-            for (element, element_shape) in elements.iter().zip(expected) {
-                expr_matches_shape(
-                    element,
-                    element_shape,
-                    registry,
-                    resolve,
-                    resolve_type,
-                    lookup,
-                    diagnostics,
-                );
-            }
-        }
-        (
-            Expr::If {
-                cond,
-                then_branch,
-                else_branch,
-                ..
-            },
-            TypeShape::Tuple(_),
-        ) => {
-            check_condition(cond, resolve, resolve_type, lookup, diagnostics);
-            expr_matches_shape(
-                then_branch,
-                shape,
-                registry,
-                resolve,
-                resolve_type,
-                lookup,
-                diagnostics,
+pub fn check_sheet(sheet: &Sheet, registry: &TypeRegistry, lookup: &OpLookup) -> Vec<ParseError> {
+    match crate::checking_environment(registry, lookup) {
+        Ok(environment) => {
+            let report = crate::check_sheet_with_environment(
+                sheet,
+                &environment,
+                MetadataAvailability::Complete,
             );
-            if let Some(else_branch) = else_branch {
-                expr_matches_shape(
-                    else_branch,
-                    shape,
-                    registry,
-                    resolve,
-                    resolve_type,
-                    lookup,
-                    diagnostics,
+            report
+                .diagnostics
+                .into_iter()
+                .chain(report.incomplete)
+                .collect()
+        }
+        Err(error) => {
+            let mut errors = vec![ParseError::new(error.to_string(), sheet.name_span.start)];
+            if let Ok(environment) = crate::checking_environment(registry, &OpLookup::new()) {
+                let report = crate::check_sheet_with_environment(
+                    sheet,
+                    &environment,
+                    MetadataAvailability::Unavailable,
                 );
+                errors.extend(report.diagnostics);
+                errors.extend(report.incomplete);
             }
-        }
-        (_, TypeShape::Tuple(_)) => {
-            let (actual, nested) =
-                check_expr_with_type_resolver(expr, resolve, resolve_type, lookup);
-            if !nested.is_empty() {
-                diagnostics.extend(nested);
-                return;
-            }
-            if actual != Ty::Any && shape_to_ty(shape, registry).unifies_with(&actual) {
-                return;
-            }
-            diagnostics.push(ParseError::new_range(
-                format!("expected tuple `{}`", registry.display_name(shape)),
-                expr.span().start,
-                expr.span().end,
-            ));
-        }
-        (Expr::Tuple { .. }, TypeShape::Named(_)) => {
-            diagnostics
-                .extend(check_expr_with_type_resolver(expr, resolve, resolve_type, lookup).1);
-            diagnostics.push(ParseError::new_range(
-                format!("expected `{}`, got a tuple", registry.display_name(shape)),
-                expr.span().start,
-                expr.span().end,
-            ));
-        }
-        (_, TypeShape::Named(_) | TypeShape::Array(_) | TypeShape::Callable(_, _)) => {
-            let declared = shape_to_ty(shape, registry);
-            let (actual, body_diags) =
-                check_expr_with_type_resolver(expr, resolve, resolve_type, lookup);
-            let valid = body_diags.is_empty();
-            diagnostics.extend(body_diags);
-            if valid && !declared.unifies_with(&actual) {
-                diagnostics.push(ParseError::new_range(
-                    format!(
-                        "expression produces `{}`, but `{}` was expected",
-                        actual.name(),
-                        declared.name()
-                    ),
-                    expr.span().start,
-                    expr.span().end,
-                ));
-            }
+            errors
         }
     }
 }
 
-/// Checks one `cell`'s or `source`'s initializer against its `: type_expr` annotation. A no-op if
-/// the initializer is absent. Every initializer is recursively checked, including when its
-/// annotation is absent or unresolved. Known annotations check the initializer's inferred
-/// type exactly; tuple annotations check recursively element-wise. An invalid body produces
-/// its own diagnostics without an additional annotation mismatch.
-///
-/// Takes `type_name`/`initializer` directly (rather than a whole `&CellDecl`) so both
-/// `SheetItem::Cell` and `SheetItem::Source` — which share this same shape but aren't the same
-/// Rust type — can share one check.
-///
-/// - Complexity: the cost of recursively checking the initializer and resolving its annotation.
-fn check_cell_initializer(
-    type_name: Option<&TypeExpr>,
-    initializer: Option<&Expr>,
-    registry: &TypeRegistry,
-    resolve_type: &impl cel_parser::TypeResolver,
-    lookup: &cel_parser::OpLookup,
-    diagnostics: &mut Vec<ParseError>,
-) {
-    let Some(expr) = initializer else {
-        return;
-    };
-    let resolve = |_: &str| Ty::Any;
-    let Some(shape) = type_name.and_then(|type_expr| registry.resolve(type_expr).ok()) else {
-        diagnostics.extend(check_expr_with_type_resolver(expr, &resolve, resolve_type, lookup).1);
-        return;
-    };
-    if let TypeShape::Tuple(_) = shape {
-        expr_matches_shape(
-            expr,
-            &shape,
-            registry,
-            &resolve,
-            resolve_type,
-            lookup,
-            diagnostics,
-        );
-        return;
-    }
-    if let Expr::Literal {
-        value: literal,
-        span: lit_span,
-    } = expr
-    {
-        let declared = shape_to_ty(&shape, registry);
-        if !literal_matches_declared_ty(literal, &declared) {
-            diagnostics.push(ParseError::new_range(
-                format!("literal cannot be used as type `{}`", declared.name()),
-                lit_span.start,
-                lit_span.end,
-            ));
-        }
-        return;
-    }
-    expr_matches_shape(
-        expr,
-        &shape,
-        registry,
-        &resolve,
-        resolve_type,
-        lookup,
-        diagnostics,
-    );
-}
-
-/// Returns whether `expr` contains a reference to the identifier `name` anywhere in its tree.
-/// Used by `check_filter` to check whether a filter's body references `_` — deliberately a plain
-/// structural walk, not built on `check_expr`'s identifier resolution, so checking for `_`'s
-/// presence never runs type-checking a second time over any part of `expr`.
-///
-/// - Complexity: O(nk) time for n sub-expressions and maximum compared identifier length k;
-///   O(h) stack space for expression height h.
-fn expr_references_ident(expr: &Expr, name: &str) -> bool {
+#[cfg(test)]
+/// Reports lexical references in legacy syntax fixtures, independently of resolution.
+fn expr_references_ident(expr: &cel_parser::Expr, name: &str) -> bool {
+    use cel_parser::Expr;
     match expr {
         Expr::Literal { .. } => false,
         Expr::Ident { name: ident, .. } => ident == name,
@@ -608,391 +90,6 @@ fn expr_references_ident(expr: &Expr, name: &str) -> bool {
         Expr::Cast { expr, .. } => expr_references_ident(expr, name),
         Expr::Closure { params, body, .. } => {
             !params.iter().any(|param| param.name == name) && expr_references_ident(body, name)
-        }
-    }
-}
-
-/// Checks one filtered cell's `filter` clause, if present: the body's inferred type must
-/// unify with this cell's own declared/inferred
-/// shape (`_`'s type, via `body_resolve`'s special case below), and the body must reference `_`
-/// — the value being filtered — at least once. A registered inclusive range result instead
-/// clamps the candidate: its endpoint type must match the cell and it need not reference `_`,
-/// matching executable filter dispatch regardless of the expression's syntax.
-/// Every other identifier is resolved exactly as any
-/// other deduced expression in this file (a `relationship` binding, an `out` initializer): via
-/// `resolve`, which leaves an unrecognized name as `Ty::Any` rather than raising a diagnostic —
-/// the runtime `Sheet`-building parser (`adam_lang::parser::AdamParser::parse_cell_filter`) is
-/// what raises "undeclared cell" for a name that isn't actually a declared cell, mirroring how it
-/// (not this file) is the one that raises that error for bindings' deduced expressions too.
-///
-/// Takes `name`/`filter` directly (rather than a whole `&CellDecl`) so a `cell`'s
-/// [`SheetItem::Cell`] arm, a `source`'s [`SheetItem::Source`] arm, and an `out`'s [`check_out`]
-/// can all share this one check — `filter` is `Option<&CellFilter>` (not an owned/whole-decl
-/// reference) since `OutDecl`, `CellDecl`, and `SourceDecl` each declare their own `filter:
-/// Option<CellFilter>` field independently.
-///
-/// - Complexity: body type checking plus O(n) reference traversal over the filter expression.
-fn check_filter(
-    name: &str,
-    filter: Option<&CellFilter>,
-    registry: &TypeRegistry,
-    resolve: &impl Fn(&str) -> Ty,
-    resolve_type: &impl cel_parser::TypeResolver,
-    lookup: &cel_parser::OpLookup,
-    diagnostics: &mut Vec<ParseError>,
-) {
-    let Some(filter) = filter else {
-        return;
-    };
-
-    let own_ty = resolve(name);
-    let body_resolve = |ident: &str| -> Ty {
-        if ident == "_" {
-            own_ty.clone()
-        } else {
-            resolve(ident)
-        }
-    };
-
-    let (body_ty, body_diags) =
-        check_expr_with_type_resolver(&filter.body, &body_resolve, resolve_type, lookup);
-    diagnostics.extend(body_diags);
-    let range = body_ty.type_id().and_then(|id| registry.range_entry(id));
-    let mismatch = if let Some(range) = range {
-        own_ty != Ty::Any && own_ty.type_id() != Some(range.element_type_id)
-    } else {
-        !own_ty.unifies_with(&body_ty)
-    };
-    if mismatch {
-        let requirement = if range.is_some() {
-            "range bounds must be"
-        } else {
-            "must produce"
-        };
-        diagnostics.push(ParseError::new_range(
-            format!("cell `{name}`: filter {requirement} `{}`", own_ty.name()),
-            filter.body.span().start,
-            filter.body.span().end,
-        ));
-    }
-
-    if range.is_none() && !expr_references_ident(&filter.body, "_") {
-        diagnostics.push(ParseError::new_range(
-            "filter must reference `_` (the value being filtered)".to_string(),
-            filter.span.start,
-            filter.span.end,
-        ));
-    }
-}
-
-/// Checks `body`'s multi-output shape against `outputs`, recursively: an `Expr::Tuple` of matching
-/// arity is checked element-wise, each element against its corresponding output cell's declared
-/// type; an `Expr::If` recurses into `then_branch` (and `else_branch`, if present — itself possibly
-/// another `Expr::If`, covering `else if` chains) against the same `outputs`, since every branch
-/// that can be taken must produce a value of that shape (mirroring [`expr_matches_shape`]'s
-/// `Expr::If` handling); a known scalar or wrong-size literal tuple is a diagnostic.
-/// An `if` with no `else` is checked
-/// only against `then_branch`, matching `check_expr`'s existing leniency toward a missing else.
-/// Unresolved nonliteral bodies retain child diagnostics but defer tuple arity to runtime.
-///
-/// - Complexity: O(n) in the number of declared outputs, times the number of (nested) `if`/`else
-///   if` branches.
-fn check_tuple_output_body(
-    body: &Expr,
-    outputs: &[(String, ExprSpan)],
-    resolve: &impl Fn(&str) -> Ty,
-    resolve_type: &impl cel_parser::TypeResolver,
-    lookup: &cel_parser::OpLookup,
-    diagnostics: &mut Vec<ParseError>,
-) {
-    match body {
-        Expr::Tuple { elements, .. } if elements.len() == outputs.len() => {
-            for (element, (name, _)) in elements.iter().zip(outputs) {
-                let (element_ty, element_diags) =
-                    check_expr_with_type_resolver(element, resolve, resolve_type, lookup);
-                diagnostics.extend(element_diags);
-                let declared = resolve(name);
-                if !declared.unifies_with(&element_ty) {
-                    diagnostics.push(ParseError::new_range(
-                        format!(
-                            "binding output `{name}` produces `{}`, but is declared `{}`",
-                            element_ty.name(),
-                            declared.name()
-                        ),
-                        element.span().start,
-                        element.span().end,
-                    ));
-                }
-            }
-        }
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            check_condition(cond, resolve, resolve_type, lookup, diagnostics);
-            check_tuple_output_body(
-                then_branch,
-                outputs,
-                resolve,
-                resolve_type,
-                lookup,
-                diagnostics,
-            );
-            if let Some(else_branch) = else_branch {
-                check_tuple_output_body(
-                    else_branch,
-                    outputs,
-                    resolve,
-                    resolve_type,
-                    lookup,
-                    diagnostics,
-                );
-            }
-        }
-        other => {
-            let (body_ty, body_diags) =
-                check_expr_with_type_resolver(other, resolve, resolve_type, lookup);
-            let valid = body_diags.is_empty();
-            diagnostics.extend(body_diags);
-            if !valid {
-                return;
-            }
-            if let Ty::Tuple(elements) = &body_ty
-                && elements.len() == outputs.len()
-            {
-                for (element_ty, (name, _)) in elements.iter().zip(outputs) {
-                    let declared = resolve(name);
-                    if !declared.unifies_with(element_ty) {
-                        diagnostics.push(ParseError::new_range(
-                            format!(
-                                "binding output `{name}` produces `{}`, but is declared `{}`",
-                                element_ty.name(),
-                                declared.name()
-                            ),
-                            other.span().start,
-                            other.span().end,
-                        ));
-                    }
-                }
-                return;
-            }
-            if body_ty == Ty::Any && !matches!(other, Expr::Tuple { .. }) {
-                return;
-            }
-            let n = outputs.len();
-            diagnostics.push(ParseError::new_range(
-                format!("binding declares {n} outputs but its body is not a {n}-tuple"),
-                other.span().start,
-                other.span().end,
-            ));
-        }
-    }
-}
-
-/// Checks a CEL condition once and reports a non-Boolean result at its own span.
-///
-/// - Complexity: O(n) traversal time and O(h + d) space for expression height and diagnostics.
-fn check_condition(
-    cond: &Expr,
-    resolve: &impl Fn(&str) -> Ty,
-    resolve_type: &impl cel_parser::TypeResolver,
-    lookup: &cel_parser::OpLookup,
-    diagnostics: &mut Vec<ParseError>,
-) {
-    let (ty, nested) = check_expr_with_type_resolver(cond, resolve, resolve_type, lookup);
-    let valid = nested.is_empty();
-    diagnostics.extend(nested);
-    if valid && !ty.unifies_with(&Ty::Bool) {
-        diagnostics.push(ParseError::new_range(
-            "if condition must produce `bool`",
-            cond.span().start,
-            cond.span().end,
-        ));
-    }
-}
-
-/// Checks one `binding`'s body against its declared outputs, dispatching on
-/// [`BindingDecl::destructure`]: a destructuring binding (`(a, b) := ...` or the single-element
-/// `(a,) := ...`) is checked recursively via [`check_tuple_output_body`] against each output
-/// cell; a direct-bind single output's inferred type must instead unify with that output cell's
-/// declared type (or, when that output's declared type is itself a tuple — per `shapes` — the
-/// body is checked recursively via [`expr_matches_shape`] instead). Operator-level diagnostics
-/// from inside the body (via [`check_expr`]) are always included exactly once, regardless of
-/// which branch below runs.
-///
-/// - Complexity: body type checking plus recursive output-shape validation.
-fn check_binding(
-    binding: &BindingDecl,
-    registry: &TypeRegistry,
-    shapes: &std::collections::HashMap<String, TypeShape>,
-    resolve: &impl Fn(&str) -> Ty,
-    resolve_type: &impl cel_parser::TypeResolver,
-    lookup: &cel_parser::OpLookup,
-    diagnostics: &mut Vec<ParseError>,
-) {
-    if binding.destructure {
-        check_tuple_output_body(
-            &binding.body,
-            &binding.outputs,
-            resolve,
-            resolve_type,
-            lookup,
-            diagnostics,
-        );
-        return;
-    }
-
-    let Some((name, _)) = binding.outputs.first() else {
-        let (_, body_diags) =
-            check_expr_with_type_resolver(&binding.body, resolve, resolve_type, lookup);
-        diagnostics.extend(body_diags);
-        return;
-    };
-    if let Some(shape @ TypeShape::Tuple(_)) = shapes.get(name) {
-        expr_matches_shape(
-            &binding.body,
-            shape,
-            registry,
-            resolve,
-            resolve_type,
-            lookup,
-            diagnostics,
-        );
-        return;
-    }
-    let (body_ty, body_diags) =
-        check_expr_with_type_resolver(&binding.body, resolve, resolve_type, lookup);
-    diagnostics.extend(body_diags);
-    let declared = resolve(name);
-    if let Expr::Tuple { elements, .. } = &binding.body
-        && declared != Ty::Any
-    {
-        let n = elements.len();
-        diagnostics.push(ParseError::new_range(
-            format!("binding declares 1 output but its body is a {n}-tuple"),
-            binding.body.span().start,
-            binding.body.span().end,
-        ));
-        return;
-    }
-    if !declared.unifies_with(&body_ty) {
-        diagnostics.push(ParseError::new_range(
-            format!(
-                "binding body produces `{}`, but `{name}` is declared `{}`",
-                body_ty.name(),
-                declared.name()
-            ),
-            binding.body.span().start,
-            binding.body.span().end,
-        ));
-    }
-}
-
-/// Checks one `out`'s initializer body against its optional `: type_expr` annotation — mirroring
-/// `check_binding`'s single-output branch, since an out's initializer is structurally a binding
-/// with one implicit output (the out cell itself), including the same tuple-shaped dispatch to
-/// [`expr_matches_shape`] via `shapes` — its optional `filter` clause, via the same [`check_filter`]
-/// shared with a `cell`'s [`SheetItem::Cell`] arm and a `source`'s [`SheetItem::Source`] arm — and,
-/// if a `require { ... }` block is present, each of its requirements' bodies against `Ty::Bool`.
-/// Operator-level diagnostics from inside any body (via `check_expr`) are always included,
-/// regardless of whether a mismatch diagnostic is also added.
-///
-/// - Complexity: body, filter, and requirement checking plus annotation-shape validation.
-fn check_out(
-    out_decl: &OutDecl,
-    registry: &TypeRegistry,
-    declared: &DeclaredTypes,
-    resolve: &impl Fn(&str) -> Ty,
-    resolve_type: &impl cel_parser::TypeResolver,
-    lookup: &cel_parser::OpLookup,
-    diagnostics: &mut Vec<ParseError>,
-) {
-    if let Some(shape @ TypeShape::Tuple(_)) = declared.shapes.get(&out_decl.name) {
-        expr_matches_shape(
-            &out_decl.initializer,
-            shape,
-            registry,
-            resolve,
-            resolve_type,
-            lookup,
-            diagnostics,
-        );
-    } else {
-        let (body_ty, body_diags) =
-            check_expr_with_type_resolver(&out_decl.initializer, resolve, resolve_type, lookup);
-        diagnostics.extend(body_diags);
-        if out_decl.type_name.is_some() {
-            let declared = resolve(&out_decl.name);
-            if !declared.unifies_with(&body_ty) {
-                diagnostics.push(ParseError::new_range(
-                    format!(
-                        "out `{}` body produces `{}`, but is declared `{}`",
-                        out_decl.name,
-                        body_ty.name(),
-                        declared.name()
-                    ),
-                    out_decl.initializer.span().start,
-                    out_decl.initializer.span().end,
-                ));
-            }
-        }
-    }
-    check_filter(
-        &out_decl.name,
-        out_decl.filter.as_ref(),
-        registry,
-        resolve,
-        resolve_type,
-        lookup,
-        diagnostics,
-    );
-    check_requirements(
-        out_decl.require.as_ref(),
-        resolve,
-        resolve_type,
-        lookup,
-        diagnostics,
-    );
-}
-
-/// Checks every requirement in `require`'s body against `resolve`, appending a diagnostic for
-/// each one that doesn't type-check as `bool`. A no-op if `require` is absent (a plain `cell`,
-/// `source`, or `out` with no `require { ... }` block). Shared by [`check_out`] and by the
-/// `SheetItem::Cell`/`SheetItem::Source` arms of [`check_sheet`]'s match, since `require` has the
-/// same shape and rules regardless of which cell kind it's attached to.
-///
-/// - Complexity: the sum of type-checking costs for every requirement body.
-fn check_requirements(
-    require: Option<&RequireBlock>,
-    resolve: &impl Fn(&str) -> Ty,
-    resolve_type: &impl cel_parser::TypeResolver,
-    lookup: &cel_parser::OpLookup,
-    diagnostics: &mut Vec<ParseError>,
-) {
-    let Some(require) = require else {
-        return;
-    };
-    for requirement in &require.requirements {
-        let (req_ty, req_diags) =
-            check_expr_with_type_resolver(&requirement.body, resolve, resolve_type, lookup);
-        diagnostics.extend(req_diags);
-        if !req_ty.unifies_with(&Ty::Bool) {
-            diagnostics.push(ParseError::new_range(
-                match &requirement.name {
-                    Some(name) => format!(
-                        "requirement `{name}` produces `{}`, but requirements must be `bool`",
-                        req_ty.name()
-                    ),
-                    None => format!(
-                        "requirement produces `{}`, but requirements must be `bool`",
-                        req_ty.name()
-                    ),
-                },
-                requirement.body.span().start,
-                requirement.body.span().end,
-            ));
         }
     }
 }
@@ -1110,7 +207,7 @@ mod tests {
         let messages: Vec<&str> = diags.iter().map(cel_parser::ParseError::message).collect();
         assert_eq!(
             messages,
-            ["expression produces `i32`, but `f64` was expected"]
+            ["cell `x`: initializer: type mismatch: expected `f64`, got `i32`"]
         );
     }
 
@@ -1170,12 +267,16 @@ mod tests {
         assert_eq!(diags.len(), 1);
     }
 
-    /// Leaves unknown cell annotations to the registry-aware validation phase.
+    /// Rejects unknown annotations when the effective environment is complete.
     #[test]
-    fn cell_annotated_with_an_unregistered_type_name_is_never_flagged() {
+    fn cell_annotated_with_an_unregistered_type_name_is_rejected() {
         let sheet = parse("sheet s { cell x: WidgetHandle = 1; }");
         let diags = check_sheet(&sheet, &TypeRegistry::new(), &cel_parser::OpLookup::new());
-        assert!(diags.is_empty());
+        assert!(
+            diags
+                .iter()
+                .any(|error| error.message().contains("unknown type"))
+        );
     }
 
     /// Accepts a scalar binding matching its declared output type.
@@ -1521,12 +622,8 @@ mod tests {
             let sheet = parse(source);
             let diagnostics =
                 check_sheet(&sheet, &TypeRegistry::new(), &cel_parser::OpLookup::new());
-            assert_eq!(diagnostics.len(), 2);
-            assert!(
-                diagnostics
-                    .iter()
-                    .any(|d| d.message().contains("must reference `_`"))
-            );
+            assert_eq!(diagnostics.len(), 1);
+            assert!(diagnostics[0].message().contains("unknown record type"));
         }
     }
 
@@ -1593,7 +690,9 @@ mod tests {
         for body in ["_.accessor", "value.accessor(_)", "_.accessor()"] {
             let sheet = parse(&format!("sheet s {{ cell value: i32 = 1 filter {body}; }}"));
             assert!(
-                check_sheet(&sheet, &TypeRegistry::new(), &cel_parser::OpLookup::new()).is_empty(),
+                check_sheet(&sheet, &TypeRegistry::new(), &cel_parser::OpLookup::new())
+                    .iter()
+                    .all(|error| !error.message().contains("must reference `_`")),
                 "{body}"
             );
         }
@@ -1639,9 +738,9 @@ mod tests {
         assert!(diags.is_empty());
     }
 
-    /// Checks the tuple-valued then arm when a conditional expression has no else.
+    /// Rejects a tuple-valued then arm against the implicit unit-valued else arm.
     #[test]
-    fn binding_single_tuple_typed_output_if_without_else_matching_then_branch_has_no_diagnostic() {
+    fn binding_single_tuple_typed_output_without_else_rejects_implicit_unit() {
         let sheet = parse(
             "sheet s { cell cond: bool; cell a: i32; cell b: i32; cell pair: (i32, i32); \
              relationship { pair := \
@@ -1649,7 +748,11 @@ mod tests {
              } }",
         );
         let diags = check_sheet(&sheet, &TypeRegistry::new(), &cel_parser::OpLookup::new());
-        assert!(diags.is_empty());
+        assert!(
+            diags
+                .iter()
+                .any(|error| error.message().contains("if branch type mismatch"))
+        );
     }
 
     /// Accepts matching tuple shapes throughout an else-if chain.

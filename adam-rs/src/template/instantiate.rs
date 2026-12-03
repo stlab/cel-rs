@@ -404,10 +404,9 @@ impl SheetTemplate {
             frame.next += 1;
             match relationship {
                 RelationshipRecipe::Methods(methods) => {
-                    if !methods
-                        .iter()
-                        .any(|m| m.outputs.iter().all(|s| !frame.sources[s.index]))
-                    {
+                    if !methods.iter().any(|m| {
+                        super::method_survives_sources(&m.outputs, |s| frame.sources[s.index])
+                    }) {
                         let template = frame.recipe.id();
                         let site = super::ConstructionSite::Relationship(RelationshipSlot {
                             owner: frame.recipe.owner.clone(),
@@ -597,10 +596,10 @@ impl SheetTemplate {
                             }
                             let mut authored_index = 0;
                             methods.retain(|method| {
-                                let survives = method
-                                    .outputs
-                                    .iter()
-                                    .all(|id| destination.cell_kind(*id) != Some(CellKind::Source));
+                                let survives =
+                                    super::method_survives_sources(&method.outputs, |id| {
+                                        destination.cell_kind(*id) == Some(CellKind::Source)
+                                    });
                                 if survives {
                                     instance.authored_methods.push(authored_index);
                                 }

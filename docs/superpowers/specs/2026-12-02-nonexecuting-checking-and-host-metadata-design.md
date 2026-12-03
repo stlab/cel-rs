@@ -204,6 +204,21 @@ values, including equality of independently computed match keys, remain runtime
 checks. State this boundary in the public checking contracts. Do not claim that
 every possible `Sheet` construction failure is statically decidable.
 
+### Native template metadata
+
+The maintainer approved this extension on 2026-12-02. Native registrations
+retain data-only structural facts alongside executable recipes, including
+filter/requirement distinctions and conditional branch/default relationship
+groups. Static checking reads those facts without invoking a factory.
+
+Native signature types require an explicit binding to the checking catalog.
+Host bindings remain outside serialized metadata. Checking native templates
+against an independently imported catalog requires an explicit binding;
+without one, checking reports the missing binding as incomplete rather than
+guessing nominal identity from names or numeric IDs. An unsupported binding
+must not suppress independent parsed-source diagnostics or certify the native
+body as checked.
+
 ## Artifact and compatibility
 
 Provide a library API that exports an environment from a `TypeRegistry` and

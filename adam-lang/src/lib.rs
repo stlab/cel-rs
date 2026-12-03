@@ -284,6 +284,7 @@
 pub mod ast;
 mod ast_parser;
 mod cell_value;
+pub mod checking;
 pub mod composition;
 mod error_labels;
 mod fmt;
@@ -300,13 +301,17 @@ mod typecheck;
 pub use ast_parser::AdamAstParser;
 pub use cel_parser::ParseError;
 pub use cell_value::{debug_compound_cell, prepare_compound_cell_formatter};
+pub use checking::{
+    check_sheet_with_environment, checking_environment, checking_environment_with_binding,
+};
 pub use composition::{
     AuthoredItem, AuthoredRole, CellOrigin, CellSlot, CompositionBuilder, InstanceOrigin,
     MethodRecipe, OccurrenceOrigin, TypedTemplate,
 };
 pub use fmt::{FormatSourceError, format_module, format_sheet, format_source};
 pub use module::{
-    CompiledModules, ModuleCompiler, ModulePath, ModuleSet, PreparedRoot, RootCell, check_module,
+    CompiledModules, ModuleCheckingReport, ModuleCompiler, ModulePath, ModuleSet, PreparedRoot,
+    RootCell, check_module, check_module_with_environment,
 };
 pub use parser::{AdamParser, ParsedSheet};
 pub use sheet_diagnostics::SheetDiagnostics;

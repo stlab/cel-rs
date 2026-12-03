@@ -13,10 +13,11 @@
 //! ```
 
 mod analysis;
+pub(crate) mod checking;
 pub(crate) mod compile;
 mod resolve;
 
-pub use analysis::check_module;
+pub use checking::{ModuleCheckingReport, check_module, check_module_with_environment};
 pub use compile::{CompiledModules, ModuleCompiler, PreparedRoot, RootCell};
 
 use std::{collections::HashMap, fmt, str::FromStr};
@@ -112,6 +113,7 @@ pub struct ModuleSet {
     entries: Vec<ModuleEntry>,
     indices: HashMap<ModulePath, usize>,
     sources: SourceMap,
+    native_binding: Option<cel_parser::checking::HostTypeBinding>,
 }
 
 /// Owns a module's declared exports and explicit imports in authored order.
@@ -148,6 +150,21 @@ impl Definition {
 }
 
 impl ModuleSet {
+    /// Selects the explicit catalog binding used for native-template type signatures.
+    ///
+    /// A binding from another catalog produces incomplete checking, never guessed identity.
+    /// - Complexity: O(n) destruction of any replaced binding's n nominal entries.
+    ///
+    /// # Examples
+    /// ```
+    /// let mut modules = adam_lang::ModuleSet::new();
+    /// let environment = cel_parser::checking::CheckingBuilder::new().finish().unwrap();
+    /// modules.set_native_binding(cel_parser::checking::HostTypeBinding::new(&environment));
+    /// ```
+    pub fn set_native_binding(&mut self, binding: cel_parser::checking::HostTypeBinding) {
+        self.native_binding = Some(binding);
+    }
+
     /// Creates an empty supplied module collection.
     ///
     /// # Examples
