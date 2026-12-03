@@ -1,0 +1,437 @@
+//! Verifies identity-pinned, callback-free application checking artifacts.
+
+#[path = "../examples/support/application_environment.rs"]
+mod application_environment;
+
+use adam_lang::{
+    AdamAstParser, AdamParser, TypeRegistry, check_sheet_with_environment,
+    checking::metadata::{EnvironmentIdentity, export_checking_metadata, import_checking_metadata},
+};
+use application_environment::{CONTRACT_CASES, application_environment};
+use cel_parser::{OpLookup, checking::MetadataAvailability};
+
+/// Corrupts one wire fact for boundary-validation testing.
+type ArtifactMutation = fn(&mut serde_json::Value);
+
+/// Returns the fixture's application-owned contract identity.
+fn identity() -> EnvironmentIdentity {
+    EnvironmentIdentity {
+        application: "example.application".into(),
+        revision: "1".into(),
+    }
+}
+
+/// Round-trips complete contracts without executing any registered callback.
+#[test]
+fn runtime_export_and_import_preserve_host_contracts() {
+    let host = application_environment();
+    let before = host.callback_count();
+    let text = export_checking_metadata(&host.types, &host.lookup, &identity()).unwrap();
+    assert_eq!(
+        text,
+        export_checking_metadata(&host.types, &host.lookup, &identity()).unwrap()
+    );
+    assert!(text.contains("\"kind\""));
+    let another = application_environment();
+    assert_eq!(
+        text,
+        export_checking_metadata(&another.types, &another.lookup, &identity()).unwrap()
+    );
+    let environment = import_checking_metadata(&text, &identity()).unwrap();
+    assert_eq!(
+        environment.resolve_type("Widget"),
+        environment.resolve_type("WidgetAlias")
+    );
+    assert_ne!(
+        environment.resolve_type("Widget"),
+        environment.resolve_type("Other")
+    );
+    let Some(cel_parser::Ty::Registered(widget)) = environment.resolve_type("Widget") else {
+        panic!("import must preserve a genuinely nominal widget");
+    };
+    assert_eq!(widget.type_id(), None);
+    assert!(!environment.description().functions.is_empty());
+    for &(source, accepted) in CONTRACT_CASES {
+        let sheet = AdamAstParser::new().parse_str(source).unwrap();
+        let report =
+            check_sheet_with_environment(&sheet, &environment, MetadataAvailability::Complete);
+        assert!(
+            report.incomplete.is_empty(),
+            "{source}: {:?}",
+            report.incomplete
+        );
+        assert_eq!(
+            report.diagnostics.is_empty(),
+            accepted,
+            "{source}: {:?}",
+            report.diagnostics
+        );
+    }
+    assert_eq!(host.callback_count(), before);
+    // Executing compilation is a separate host action, after the nonexecution assertion.
+    for &(source, accepted) in CONTRACT_CASES {
+        let host = application_environment();
+        let result = AdamParser::new(host.types, host.lookup).parse_str(source);
+        assert_eq!(result.is_ok(), accepted, "{source}: {:?}", result.err());
+    }
+    let mut executed_host = application_environment();
+    let before = executed_host.callback_count();
+    let source = include_str!("../examples/application_metadata.adm2");
+    let result = AdamParser::new(
+        std::mem::take(&mut executed_host.types),
+        std::mem::take(&mut executed_host.lookup),
+    )
+    .parse_str(source);
+    assert!(result.is_ok(), "{:?}", result.err());
+    assert!(
+        executed_host.callback_count() > before,
+        "the same callbacks are live during runtime construction"
+    );
+}
+
+/// Rejects invalid bytes, incompatible headers, incomplete facts, and opaque scopes.
+#[test]
+fn metadata_validation_rejects_unusable_artifacts() {
+    let host = application_environment();
+    let text = export_checking_metadata(&host.types, &host.lookup, &identity()).unwrap();
+    for (old, new, category) in [
+        (
+            "\"schemaVersion\": 1",
+            "\"schemaVersion\": 2",
+            "schemaVersion",
+        ),
+        (
+            "cel-adam-checking/1",
+            "cel-adam-checking/2",
+            "checkerContract",
+        ),
+        ("example.application", "", "application"),
+        ("example.application", "another.application", "application"),
+        ("\"revision\": \"1\"", "\"revision\": \"0\"", "revision"),
+        ("\"revision\": \"1\"", "\"revision\": \"\"", "revision"),
+    ] {
+        assert!(text.contains(old), "{old}: {text}");
+        let error = import_checking_metadata(&text.replacen(old, new, 1), &identity())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains(category), "{error}");
+        assert!(
+            error.contains("regenerate")
+                || error.contains("compatible")
+                || error.contains("correct"),
+            "{error}"
+        );
+    }
+    for malformed in ["{", &format!("{}0{}", "[".repeat(200), "]".repeat(200))] {
+        let error = import_checking_metadata(malformed, &identity())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("JSON") && error.contains("regenerate"),
+            "{error}"
+        );
+    }
+    let mut opaque = OpLookup::new();
+    opaque.push_scope(|_, _, _, _| panic!("metadata must never probe callbacks"));
+    let error = export_checking_metadata(&TypeRegistry::new(), &opaque, &identity())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("registration") && error.contains("complete"),
+        "{error}"
+    );
+    let mut opaque = OpLookup::new();
+    opaque.push_library_scope(|_, _, _, _| panic!("metadata must never probe library callbacks"));
+    let error = export_checking_metadata(&TypeRegistry::new(), &opaque, &identity())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("registration") && error.contains("complete"),
+        "{error}"
+    );
+    let mut legacy = OpLookup::new();
+    legacy.register_tuple_op(cel_parser::op_table::TupleOpSignature {
+        name: "legacy".into(),
+        shape: vec![std::any::TypeId::of::<i32>()],
+        tuple_operand_index: 0,
+        operand_type_ids: vec![],
+        op_fn: |_, _| panic!("metadata must never probe tuple callbacks"),
+    });
+    let error = export_checking_metadata(&TypeRegistry::new(), &legacy, &identity())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("tuple") && error.contains("complete"),
+        "{error}"
+    );
+}
+
+/// Does not merge the application's catalog with optional bundled libraries.
+#[test]
+fn application_environment_does_not_gain_bundled_libraries() {
+    let environment = import_checking_metadata(
+        &export_checking_metadata(&TypeRegistry::new(), &OpLookup::new(), &identity()).unwrap(),
+        &identity(),
+    )
+    .unwrap();
+    let mut types = TypeRegistry::new();
+    let mut lookup = OpLookup::new();
+    cel_std::install(&mut lookup);
+    cel_euclid::install(&mut lookup);
+    cel_euclid::register_adam_types(&mut types);
+    let installed = import_checking_metadata(
+        &export_checking_metadata(&types, &lookup, &identity()).unwrap(),
+        &identity(),
+    )
+    .unwrap();
+    for source in [
+        "sheet app { out x := sin(1.0); }",
+        "sheet app { out x := Point2D { x: 1.0, y: 2.0 }; }",
+    ] {
+        let sheet = AdamAstParser::new().parse_str(source).unwrap();
+        let report =
+            check_sheet_with_environment(&sheet, &environment, MetadataAvailability::Complete);
+        assert!(!report.diagnostics.is_empty());
+        assert!(report.incomplete.is_empty());
+        let report =
+            check_sheet_with_environment(&sheet, &installed, MetadataAvailability::Complete);
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        assert!(report.incomplete.is_empty());
+    }
+}
+
+/// Rejects malformed shared facts instead of publishing a partially usable catalog.
+#[test]
+fn metadata_description_validation_is_strict_and_actionable() {
+    use serde_json::{Value, json};
+    let host = application_environment();
+    let text = export_checking_metadata(&host.types, &host.lookup, &identity()).unwrap();
+    let baseline: Value = serde_json::from_str(&text).unwrap();
+    let cases: &[(&str, ArtifactMutation)] = &[
+        ("nominal identity", |v| {
+            let duplicate = v["environment"]["types"][0].clone();
+            v["environment"]["types"]
+                .as_array_mut()
+                .unwrap()
+                .push(duplicate);
+        }),
+        ("alias", |v| {
+            let leaf = v["environment"]["types"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|ty| {
+                    ty["aliases"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|a| a == "Handle(i32)")
+                })
+                .unwrap();
+            leaf["aliases"] = json!(["Handle(i32,)"]);
+        }),
+        ("shape leaf", |v| {
+            v["environment"]["operations"][0]["result"] = json!({"kind":"leaf","id":4294967295u32})
+        }),
+        ("signature", |v| {
+            let mut duplicate = v["environment"]["operations"][0].clone();
+            duplicate["result"] = json!({"kind":"tuple", "elements":[]});
+            v["environment"]["operations"]
+                .as_array_mut()
+                .unwrap()
+                .push(duplicate);
+        }),
+        ("primitive capabilities", |v| {
+            let i32 = v["environment"]["types"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|ty| ty["primitive"] == "i32")
+                .unwrap();
+            i32["capabilities"]["comparable"] = json!(false);
+        }),
+        ("range capability", |v| {
+            let range = v["environment"]["types"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|ty| {
+                    ty["aliases"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|a| a == "RangeInclusive(i32)")
+                })
+                .unwrap();
+            range["range_element"] = Value::Null;
+        }),
+        ("function identity", |v| {
+            v["environment"]["functions"][0]["marker"] = json!(4294967295u32)
+        }),
+        ("record identity", |v| {
+            v["environment"]["records"][0]["ty"] = json!(4294967295u32)
+        }),
+        ("range element", |v| {
+            v["environment"]["types"][0]["range_element"] = json!(4294967295u32)
+        }),
+        ("builtin", |v| {
+            v["environment"]["builtin_contract"] = json!(2)
+        }),
+        ("unknown field", |v| {
+            v["environment"]["executable"] = json!(true)
+        }),
+        ("unknown field", |v| {
+            v["environment"]["types"][0]["TypeId"] = json!("not allowed")
+        }),
+        ("unknown field", |v| {
+            v["environment"]["types"][0]["capabilities"]["emit"] = json!(true)
+        }),
+        ("unknown variant", |v| {
+            v["environment"]["operations"][0]["result"] = json!({"kind":"any"})
+        }),
+        ("unknown field", |v| {
+            v["environment"]["operations"][0]["result"]["pointer"] = json!(0)
+        }),
+        ("missing field", |v| {
+            v["environment"]["types"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("primitive");
+        }),
+        ("missing field", |v| {
+            v["environment"]["types"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("range_element");
+        }),
+        ("missing field", |v| {
+            v["environment"]["types"][0]["capabilities"]
+                .as_object_mut()
+                .unwrap()
+                .remove("default_available");
+        }),
+    ];
+    for &(category, mutate) in cases {
+        let mut value = baseline.clone();
+        mutate(&mut value);
+        let result = import_checking_metadata(&value.to_string(), &identity());
+        assert!(result.is_err(), "accepted invalid {category}");
+        let error = result.err().unwrap().to_string();
+        assert!(error.contains(category), "{category}: {error}");
+        assert!(error.contains("regenerate"), "{error}");
+    }
+}
+
+/// Accepts nominal recursion but rejects overdeep trees before recursive decoding.
+#[test]
+fn nominal_recursion_is_valid_and_structural_nesting_is_bounded() {
+    use serde_json::{Value, json};
+    let host = application_environment();
+    let text = export_checking_metadata(&host.types, &host.lookup, &identity()).unwrap();
+    let mut value: Value = serde_json::from_str(&text).unwrap();
+    let id = value["environment"]["records"][0]["ty"].clone();
+    value["environment"]["records"][0]["fields"] = json!([["next", {"kind":"leaf", "id":id}]]);
+    assert!(import_checking_metadata(&value.to_string(), &identity()).is_ok());
+    let mut shape = json!({"kind":"leaf", "id":id});
+    for _ in 0..57 {
+        shape = json!({"kind":"array", "element":shape});
+    }
+    value["environment"]["records"][0]["fields"][0][1] = shape.clone();
+    assert!(import_checking_metadata(&value.to_string(), &identity()).is_ok());
+    shape = json!({"kind":"array", "element":shape});
+    value["environment"]["records"][0]["fields"][0][1] = shape;
+    let error = import_checking_metadata(&value.to_string(), &identity())
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("JSON depth") && error.contains("regenerate"),
+        "{error}"
+    );
+}
+
+/// Rejects missing or blank identity pins, duplicate fields, trailing input, and huge artifacts.
+#[test]
+fn metadata_envelope_and_resource_limits_are_enforced() {
+    let host = application_environment();
+    let text = export_checking_metadata(&host.types, &host.lookup, &identity()).unwrap();
+    for expected in [
+        EnvironmentIdentity {
+            application: " ".into(),
+            revision: "1".into(),
+        },
+        EnvironmentIdentity {
+            application: "example.application".into(),
+            revision: "".into(),
+        },
+    ] {
+        assert!(import_checking_metadata(&text, &expected).is_err());
+        assert!(export_checking_metadata(&host.types, &host.lookup, &expected).is_err());
+    }
+    for invalid in [
+        text.replacen(
+            "\"schemaVersion\": 1",
+            "\"schemaVersion\": 1, \"schemaVersion\": 1",
+            1,
+        ),
+        format!("{text} null"),
+        text.replacen("\"application\":", "\"unexpected\":", 1),
+        " ".repeat(8 * 1024 * 1024 + 1),
+    ] {
+        let error = import_checking_metadata(&invalid, &identity())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("JSON") && error.contains("regenerate"),
+            "{error}"
+        );
+    }
+    let escaped = EnvironmentIdentity {
+        application: format!("quoted\\\"{}{}", "[".repeat(100), "}".repeat(100)),
+        revision: "revision\\\"}".into(),
+    };
+    let text = export_checking_metadata(&host.types, &host.lookup, &escaped).unwrap();
+    assert!(import_checking_metadata(&text, &escaped).is_ok());
+    let oversized_identity = EnvironmentIdentity {
+        application: "a".repeat(8 * 1024 * 1024),
+        revision: "1".into(),
+    };
+    let error = export_checking_metadata(&host.types, &host.lookup, &oversized_identity)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("JSON size") && error.contains("regenerate"),
+        "{error}"
+    );
+}
+
+/// Preserves selected primitive default policy rather than restoring builtin defaults.
+#[test]
+fn primitive_alias_default_policy_survives_import() {
+    let mut types = TypeRegistry::new();
+    types.register_no_default::<i32>("Integer");
+    let lookup = OpLookup::new();
+    let environment = import_checking_metadata(
+        &export_checking_metadata(&types, &lookup, &identity()).unwrap(),
+        &identity(),
+    )
+    .unwrap();
+    for name in ["i32", "Integer"] {
+        let source = format!("sheet app {{ cell x: {name}; }}");
+        let sheet = AdamAstParser::new().parse_str(&source).unwrap();
+        let report =
+            check_sheet_with_environment(&sheet, &environment, MetadataAvailability::Complete);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|e| e.message().contains("has no default")),
+            "{:?}",
+            report.diagnostics
+        );
+        assert!(report.incomplete.is_empty());
+    }
+}

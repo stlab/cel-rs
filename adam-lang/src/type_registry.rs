@@ -353,12 +353,15 @@ impl TypeRegistry {
     ///
     /// # Errors
     /// Rejects inconsistent catalog names or identities.
-    /// - Complexity: O(n² + b) registration work for n names totaling b bytes.
+    /// - Complexity: O(n² + n log n · m + b) time and O(n) auxiliary space
+    ///   for n names of at most m bytes, totaling b bytes.
     pub(crate) fn register_checking_types(
         &self,
         builder: &mut cel_parser::checking::CheckingBuilder,
     ) -> Result<(), cel_parser::checking::MetadataError> {
-        for (name, entry) in &self.by_name {
+        let mut registrations: Vec<_> = self.by_name.iter().collect();
+        registrations.sort_unstable_by_key(|(name, _)| *name);
+        for (name, entry) in registrations {
             let leaf = ResolvedLeafType::new(name.clone(), (entry.value_type_fn)());
             builder.register_type(name, &leaf, false)?;
         }

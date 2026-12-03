@@ -10,6 +10,8 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+pub mod metadata;
+
 use crate::{TypeRegistry, ast};
 use cel_parser::{
     OpLookup,
