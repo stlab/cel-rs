@@ -177,7 +177,7 @@ mod tests {
     /// Reorders a valid permutation and preserves empty and singleton inputs.
     #[test]
     fn source_field_mapping() {
-        assert_eq!(ordered([], []), []);
+        assert_eq!(ordered([], []), [] as [f64; 0]);
         assert_eq!(ordered([7.0], [0]), [7.0]);
         assert_eq!(ordered([3.0, 1.0, 2.0], [2, 0, 1]), [1.0, 2.0, 3.0]);
     }

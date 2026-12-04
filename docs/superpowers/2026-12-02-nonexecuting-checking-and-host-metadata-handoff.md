@@ -54,28 +54,30 @@ bindings remain explicit and host-owned. The host must regenerate metadata and
 update its contract revision when registrations change; an offline editor
 cannot detect an unexported change under an unchanged revision.
 
-## Validation and blocker
+## Validation results
 
 Implementation commit:
 `3fe5ce5acc63c35d1cc99deec39c6e781bab5acb`.
-The full gate ran against that exact, clean committed HEAD. This handoff's
-validation update changes documentation only; the implementation remains
-identical to the tested commit.
+The initial full gate ran against that exact, clean committed HEAD. The final
+compatibility cleanup adds only an expected-empty-array type annotation in
+`cel-euclid`'s existing test; editor/server implementation files remain identical
+to that tested commit. Final verification retains the initial successful gate
+evidence and reruns the previously blocked checks with the annotation.
 
 Focused RED/GREEN evidence and complete command logs live in the local plan
 workspace, `.superpowers/sdd/2026-12-02-nonexecuting-checking-and-host-metadata/`.
-The detailed `task-5-report.md` and `task-5-gate-results.json` retain commands,
-exits, counts, and warning review.
+The detailed `task-5-report.md`, `task-5-gate-results.json`, and
+`task-5-resumed-results.json` retain commands, exits, counts, and warning review.
 
-The required gate produced these results:
+The combined required gate evidence records these final results:
 
 | Command | Exit | Result |
 | --- | --- | --- |
 | `cargo fmt --all --check` | 0 | Formatted. |
 | `cargo build --workspace` | 0 | Built. |
-| `cargo test --workspace` | 101 | Unchanged-base compilation blocker described next; no workspace test count certified. |
+| `cargo test --workspace` | 0 | Final rerun: 3,615 passed, zero failed, one intentionally ignored subprocess helper. |
 | `cargo test --doc --workspace` | 0 | 624 passed; no failures or ignored tests. |
-| `cargo clippy --workspace --exclude begin --all-targets -- -D warnings` | 101 | Same unchanged-base blocker. |
+| `cargo clippy --workspace --exclude begin --all-targets -- -D warnings` | 0 | Final rerun passed. |
 | `cargo clippy -p begin --no-default-features --all-targets -- -D warnings` | 0 | Passed. |
 | `cargo clippy -p begin --all-targets -- -D warnings` | 0 | Passed. |
 | `cargo clippy -p ez-adam --no-default-features --all-targets -- -D warnings` | 0 | Passed. |
@@ -85,32 +87,47 @@ The required gate produced these results:
 | Extension `npm run compile` | 0 | Compiled. |
 | Extension `npm test` | 0 | 49 passed; no failures or skipped tests. |
 
-`cel-euclid/src/records.rs:180` contains
-`assert_eq!(ordered([], []), [])`. Rust 1.100.1 cannot infer the empty expected
-array element type when Serde JSON supplies an additional `f64: PartialEq<Value>`
-implementation, producing E0282/E0283. Both the file and its entire dependency
-subtree/manifests are unchanged from saved base
-`6bed8024f978770edde0aa508c2e2ee1757fa84f`. The standalone command
-`cargo test -p cel-euclid --features adam --lib` reproduces the failure without
-depending on Task 5's server or extension code. No out-of-scope correction was made.
+The initial workspace test and clippy runs failed with E0282/E0283 in
+`cel-euclid/src/records.rs:180`. The existing assertion's empty expected array
+was ambiguous after Serde JSON supplied an additional
+`f64: PartialEq<Value>` implementation. The first handoff classified the failure
+as unrelated because the file and dependency manifests were unchanged from the
+Task 5 base. That causality claim was incorrect for the whole branch.
 
-Additional, explicitly non-certifying coverage excludes that blocker:
+History against fork base `349193704dcb0b4bd56a8b16a46ac44b0fc28499`
+shows that Task 4 commit `6bed8024f978770edde0aa508c2e2ee1757fa84f`
+adds the production `adam-lang -> serde_json` dependency. The optional Adam
+integration exposes that dependency through `cel-euclid -> adam-lang`.
+`task-5-dependency-history.log` retains the exact manifest diff, introducing
+commit, and dependency tree. An unchanged test source did not establish that the
+failure was unrelated.
+
+The authorized compatibility cleanup annotates only the expected empty array
+as `[f64; 0]`; it preserves the empty-case assertion and all other tests.
+The retained RED reproduction, `cargo test -p cel-euclid --features adam --lib`,
+exits 101 before the fix. Its final GREEN rerun passes all eight tests, and the
+full workspace test and all-target clippy reruns both exit 0.
+
+Earlier, explicitly non-certifying diagnostic coverage excluded the failure:
 `cargo test --workspace --exclude cel-euclid` passes 3,527 tests with one
 intentionally ignored subprocess helper, and workspace clippy excluding both
-`begin` and `cel-euclid` passes. These commands do not replace the required gate.
+`begin` and `cel-euclid` passes. These commands did not replace the required gate;
+the final reruns use no exclusions beyond the required clippy command's existing
+`--exclude begin`.
 The focused `adam-lsp` suite passes 63 unit/integration/doc tests, including all
 nine application-metadata tests.
 
 Successful gate commands emit no compiler/rustdoc warnings apart from Cargo's
-permitted macOS `block v0.1.6` future-incompatibility notice. The two failed
-commands also emit Cargo's secondary “build failed” warning. Dependency restore
-reported existing npm deprecation/audit notices; dependency manifests and lockfiles
-were not changed to address them.
+permitted macOS `block v0.1.6` future-incompatibility notice. The retained initial
+failures also emit Cargo's secondary “build failed” warning. Dependency restore
+reported existing npm deprecation/install notices and 11 audit vulnerabilities
+(four moderate, seven high). Dependency manifests and lockfiles were not changed
+to address them; successful validation is not dependency-security certification.
 
-The task remains **blocked**, not complete. The controller must authorize or
-supply the baseline test-only type annotation, then rerun the blocked workspace
-test and clippy commands and resolve any further gate failures. Doing entry
-`3fb73851def644b6b0fb18eba192b4c1` remains open; the parent entry remains open.
+Task 5 implementation and the required validation are complete using the retained
+and final rerun evidence. Doing entry `3fb73851def644b6b0fb18eba192b4c1`
+is reconciled after committing the final cleanup and checking the clean tree.
+The parent task remains open.
 
 The coordinating controller owns independent scoped review and the final broad
 branch review. Both remain pending; this implementation does not substitute a
