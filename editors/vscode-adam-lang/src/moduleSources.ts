@@ -81,12 +81,12 @@ export class ModuleSourceLoader {
    * Resolves all owners even when another owner fails, retaining aliases before reads.
    * Uses one options/owner snapshot throughout suspension; detached owners cannot update
    * replacement configurations' aliases or failure state.
+   * An explicit options argument pins the same IO/configuration snapshot as an owning adapter.
    * Rejects invalid configuration, physical escapes and IO failures without partial success.
    * Time/space: O(p + t) plus IO for path bytes p and source bytes t.
    * Example: const records = await sources.load().
    */
-  async load(): Promise<readonly ModuleSource[]> {
-    const options = this.currentOptions();
+  async load(options: ModuleSourceOptions = this.currentOptions()): Promise<readonly ModuleSource[]> {
     this.synchronize(options);
     const owners = this.owners;
     if (owners.size === 0) { return []; }
@@ -224,29 +224,30 @@ export function isConfiguredModuleFile(uri: string, options: ModuleSourceOptions
 export interface ModuleSourceHandlers {
   /** Schedules a refresh for a current source dependency or unresolved-path recovery. */
   readonly sourceChanged: (uri: string) => void;
-  /** Schedules a refresh only when the modules configuration changed. */
-  readonly configurationChanged: (affectsModules: boolean) => void;
+  /** Schedules a refresh when either source or environment configuration changed. */
+  readonly configurationChanged: (affectsModules: boolean, affectsEnvironment?: boolean) => void;
 }
 
 /**
  * Creates editor-event handlers that select refreshes from the current configuration.
  * The source owner supplies only identity checks; the scheduler remains caller-owned.
  * Construction takes O(1) time and space. Each event adds O(1) handler overhead
- * to the supplied operations' time and space: source events call isSource, and
- * selected source/configuration events call requestRefresh. URI conversion before
- * dispatch belongs to the caller; conversion within isSource belongs to its cost.
+ * to the supplied operations' time and space: source events query the source and,
+ * when needed, environment owner; selected events call requestRefresh. URI conversion
+ * before dispatch belongs to the caller; conversion within an owner belongs to its cost.
  * Example: createModuleSourceHandlers(sources, requestRefresh).configurationChanged(true).
  */
 export function createModuleSourceHandlers(
   sources: Pick<ModuleSourceLoader, 'isSource'>,
   requestRefresh: () => void,
+  environment?: { readonly isDependencyUri: (uri: string) => boolean },
 ): ModuleSourceHandlers {
   return {
     sourceChanged: (uri) => {
-      if (sources.isSource(uri)) { requestRefresh(); }
+      if (sources.isSource(uri) || environment?.isDependencyUri(uri)) { requestRefresh(); }
     },
-    configurationChanged: (affectsModules) => {
-      if (affectsModules) { requestRefresh(); }
+    configurationChanged: (affectsModules, affectsEnvironment = false) => {
+      if (affectsModules || affectsEnvironment) { requestRefresh(); }
     },
   };
 }
@@ -294,42 +295,56 @@ export function errorMessage(error: unknown): string {
 
 /**
  * Owns a refresh queue; disposal suppresses queued loads and in-flight completion effects.
- * Example: const refresh = createModuleSourceRefresh(load, publish, report); refresh.dispose().
+ * Example: const refresh = createSnapshotRefresh(load, publish, report, failure); refresh.dispose().
  */
-export interface ModuleSourceRefresh {
-  /** Loads/publishes one snapshot in invocation order, unless disposed. */
+export interface SnapshotRefresh {
+  /** Queues one snapshot; disposal or supersession suppresses unfinished load effects. */
   (): Promise<void>;
   /** Stops future loads and suppresses unfinished load publications/errors. */
   dispose(): void;
 }
 
 /**
- * Creates a serialized refresh operation; each call loads and publishes in invocation order.
- * Load failures publish moduleSourcesError and call reportError before the next refresh.
- * Publication failures reject that invocation but do not prevent later refreshes.
- * Time/space: the load/publication costs and O(q) queued promises for q pending refreshes.
- * Example: const refresh = createModuleSourceRefresh(load, publish, report); await refresh().
+ * Serializes snapshot loads/publications under one disposable owner.
+ * Disposal and newer queued requests suppress in-flight obsolete completion effects.
+ * Load failures use the caller's typed failure snapshot; publication failures reject.
+ * The optional pure selector supplies typed snapshot failures; reporting reentry
+ * cannot publish a disposed or superseded snapshot.
+ * Time/space: load/publication/error-selection costs and O(q) promises for q requests.
+ * Example: createSnapshotRefresh(load, publish, report, failureSnapshot).
  */
-export function createModuleSourceRefresh(
-  load: () => Promise<readonly ModuleSource[]>,
-  publish: (snapshot: ModuleSourceSnapshot) => Promise<void>,
+export function createSnapshotRefresh<T>(
+  load: () => Promise<T>,
+  publish: (snapshot: T) => Promise<void>,
   reportError: (message: string) => void,
-): ModuleSourceRefresh {
+  failureSnapshot: (message: string) => T,
+  snapshotErrors?: (snapshot: T) => readonly string[],
+): SnapshotRefresh {
   let pending = Promise.resolve();
   let disposed = false;
-  const refresh: ModuleSourceRefresh = () => {
+  let generation = 0;
+  const refresh: SnapshotRefresh = () => {
+    const requested = ++generation;
     const next = pending.then(async () => {
-      if (disposed) { return; }
-      let snapshot: ModuleSourceSnapshot;
+      if (disposed || requested !== generation) { return; }
+      let snapshot: T;
+      let loadFailure: string | undefined;
       try {
-        snapshot = { moduleSources: await load() };
+        snapshot = await load();
       } catch (error: unknown) {
-        if (disposed) { return; }
-        const message = errorMessage(error);
-        reportError(message);
-        snapshot = { moduleSourcesError: message };
+        if (disposed || requested !== generation) { return; }
+        loadFailure = errorMessage(error);
+        snapshot = failureSnapshot(loadFailure);
       }
-      if (!disposed) { await publish(snapshot); }
+      if (disposed || requested !== generation) { return; }
+      const errors = loadFailure === undefined ? snapshotErrors?.(snapshot) : [loadFailure];
+      if (errors !== undefined) {
+        for (const message of errors) {
+          if (disposed || requested !== generation) { return; }
+          reportError(message);
+        }
+      }
+      if (!disposed && requested === generation) { await publish(snapshot); }
     });
     pending = next.catch(() => undefined);
     return next;

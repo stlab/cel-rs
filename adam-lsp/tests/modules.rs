@@ -389,7 +389,7 @@ fn transport_malformed_definition_preserves_independent_errors_and_recovers() {
     notify(
         &client,
         "workspace/didChangeConfiguration",
-        json!({"settings":{"moduleSources":records}}),
+        json!({"settings":{"moduleSources":records,"checkingEnvironment":null}}),
     );
     let baseline = publications(&client);
     let independent_messages: Vec<_> = baseline["file:///unrelated.adm2"]
@@ -517,7 +517,14 @@ fn transport_incomplete_refresh_retains_owners_until_explicit_removal() {
             failed["file:///app.adm2"]
                 .diagnostics
                 .iter()
-                .all(|d| d.source.as_deref() == Some("adam-lang configuration")),
+                .any(|d| d.source.as_deref() == Some("adam-lang configuration")),
+            "{settings}: {failed:?}"
+        );
+        assert!(
+            failed["file:///app.adm2"]
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("type mismatch")),
             "{settings}: {failed:?}"
         );
         assert!(
@@ -527,7 +534,7 @@ fn transport_incomplete_refresh_retains_owners_until_explicit_removal() {
         notify(
             &client,
             "workspace/didChangeConfiguration",
-            json!({"settings":{"moduleSources":records}}),
+            json!({"settings":{"moduleSources":records,"checkingEnvironment":null}}),
         );
         let recovered = publications(&client);
         assert!(recovered["file:///app.adm2"].diagnostics.iter().any(|d| {
@@ -541,7 +548,7 @@ fn transport_incomplete_refresh_retains_owners_until_explicit_removal() {
     notify(
         &client,
         "workspace/didChangeConfiguration",
-        json!({"settings":{"moduleSources":[]}}),
+        json!({"settings":{"moduleSources":[],"checkingEnvironment":null}}),
     );
     let removed = publications(&client);
     assert!(removed["file:///lib.adm2"].diagnostics.is_empty());
@@ -554,7 +561,7 @@ fn transport_incomplete_refresh_retains_owners_until_explicit_removal() {
     notify(
         &client,
         "workspace/didChangeConfiguration",
-        json!({"settings":{"moduleSources":records}}),
+        json!({"settings":{"moduleSources":records,"checkingEnvironment":null}}),
     );
     let restored = publications(&client);
     assert!(
@@ -616,7 +623,7 @@ fn transport_close_failures_recovery_and_removal_are_consistent() {
     notify(
         &client,
         "workspace/didChangeConfiguration",
-        json!({"settings":{"moduleSourcesError":"read denied"}}),
+        json!({"settings":{"moduleSourcesError":"read denied","checkingEnvironment":null}}),
     );
     let failed = publications(&client);
     expect_owners(&failed, &["file:///app.adm2", "file:///lib.adm2"]);
@@ -628,7 +635,7 @@ fn transport_close_failures_recovery_and_removal_are_consistent() {
     notify(
         &client,
         "workspace/didChangeConfiguration",
-        json!({"settings":{"moduleSources":records}}),
+        json!({"settings":{"moduleSources":records,"checkingEnvironment":null}}),
     );
     let recovered = publications(&client);
     expect_owners(&recovered, &["file:///app.adm2", "file:///lib.adm2"]);
@@ -636,7 +643,7 @@ fn transport_close_failures_recovery_and_removal_are_consistent() {
     notify(
         &client,
         "workspace/didChangeConfiguration",
-        json!({"settings":{"moduleSources":[]}}),
+        json!({"settings":{"moduleSources":[],"checkingEnvironment":null}}),
     );
     let cleared = publications(&client);
     expect_owners(&cleared, &["file:///app.adm2", "file:///lib.adm2"]);
@@ -654,7 +661,7 @@ fn transport_close_failures_recovery_and_removal_are_consistent() {
     notify(
         &client,
         "workspace/didChangeConfiguration",
-        json!({"settings":{"moduleSources":42}}),
+        json!({"settings":{"moduleSources":42,"checkingEnvironment":null}}),
     );
     assert!(
         publications(&client)["file:///standalone.adm2"].diagnostics[0]
@@ -664,7 +671,7 @@ fn transport_close_failures_recovery_and_removal_are_consistent() {
     notify(
         &client,
         "workspace/didChangeConfiguration",
-        json!({"settings":{"moduleSources":[]}}),
+        json!({"settings":{"moduleSources":[],"checkingEnvironment":null}}),
     );
     assert!(
         publications(&client)["file:///standalone.adm2"]
@@ -734,7 +741,7 @@ fn transport_republishes_dependents_on_definition_change_and_configuration_refre
     notify(
         &client,
         "workspace/didChangeConfiguration",
-        json!({"settings":{"moduleSources":records}}),
+        json!({"settings":{"moduleSources":records,"checkingEnvironment":null}}),
     );
     let publications = [published(&client), published(&client)];
     assert!(

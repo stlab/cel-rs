@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { pathToFileURL } from 'node:url';
@@ -14,6 +14,9 @@ interface ExtensionOptions {
   readonly configuredPath?: string;
   readonly workspaceRoot?: string;
   readonly modules?: unknown;
+  readonly environment?: unknown;
+  readonly folderEnvironment?: unknown;
+  readonly workspaceFolderCount?: number;
   readonly readSource?: (file: string) => Promise<Uint8Array>;
   readonly start?: () => Promise<void>;
   readonly stop?: () => Promise<void>;
@@ -37,6 +40,7 @@ function createExtension(options: ExtensionOptions = {}) {
   const errors: string[] = [];
   const subscriptions: { dispose(): void }[] = [];
   const notifications: { method: string; settings: unknown }[] = [];
+  const events: Record<string, ((value: any) => void) | undefined> = {};
   const state: {
     starts: number;
     stops: number;
@@ -50,12 +54,14 @@ function createExtension(options: ExtensionOptions = {}) {
   const host = {
     workspace: {
       workspaceFolders: options.workspaceRoot === undefined ? undefined :
-        [{ uri: { fsPath: options.workspaceRoot } }],
+        Array.from({ length: options.workspaceFolderCount ?? 1 }, () => ({ uri: { fsPath: options.workspaceRoot } })),
       /** Returns only explicitly configured settings, preserving the caller's fallback. */
-      getConfiguration: () => ({
+      getConfiguration: (_section: string, scope?: unknown) => ({
         get: (name: string, fallback?: unknown) =>
           name === 'serverPath' ? options.configuredPath ?? process.execPath :
-            name === 'modules' ? options.modules ?? fallback : fallback,
+            name === 'modules' ? options.modules ?? fallback :
+            name === 'environment' ? (scope && options.folderEnvironment !== undefined ?
+              options.folderEnvironment : options.environment) ?? fallback : fallback,
       }),
       fs: {
         /** Loads the selected source through the case's controlled editor IO boundary. */
@@ -66,14 +72,14 @@ function createExtension(options: ExtensionOptions = {}) {
         state.watchers++;
         return {
           dispose() {},
-          onDidCreate: register,
-          onDidChange: register,
-          onDidDelete: register,
+          onDidCreate: (callback: (value: any) => void) => { events.create = callback; return register(); },
+          onDidChange: (callback: (value: any) => void) => { events.change = callback; return register(); },
+          onDidDelete: (callback: (value: any) => void) => { events.delete = callback; return register(); },
         };
       },
-      onDidChangeConfiguration: register,
+      onDidChangeConfiguration: (callback: (value: any) => void) => { events.configuration = callback; return register(); },
       onDidChangeWorkspaceFolders: register,
-      onDidSaveTextDocument: register,
+      onDidSaveTextDocument: (callback: (value: any) => void) => { events.save = callback; return register(); },
     },
     window: {
       /** Retains visible startup/transport diagnostics for the owning case. */
@@ -128,6 +134,7 @@ function createExtension(options: ExtensionOptions = {}) {
     require: (name: string) => {
       if (name === 'vscode') return host;
       if (name === 'vscode-languageclient/node') return { LanguageClient: createClient };
+      if (['node:child_process', 'child_process'].includes(name)) assert.fail('metadata must never execute a command');
       return productionRequire(name);
     },
     process: { platform: process.platform, env: { PATH: '' } },
@@ -143,6 +150,7 @@ function createExtension(options: ExtensionOptions = {}) {
     errors,
     notifications,
     state,
+    events,
   };
 }
 
@@ -164,10 +172,10 @@ test('activation publishes its current snapshot and deactivation releases the cl
   try {
     await extension.activate(extension.context);
     assert.equal(extension.state.command, process.execPath);
-    assert.deepEqual(extension.state.initial, { moduleSources: [] });
+    assert.deepEqual(extension.state.initial, { moduleSources: [], checkingEnvironment: null });
     assert.deepEqual(extension.notifications, [{
       method: 'workspace/didChangeConfiguration',
-      settings: { moduleSources: [] },
+      settings: { moduleSources: [], checkingEnvironment: null },
     }]);
     assert.equal(extension.state.starts, 1);
     assert.equal(extension.state.watchers, 1);
@@ -176,6 +184,149 @@ test('activation publishes its current snapshot and deactivation releases the cl
     assert.equal(extension.state.stops, 1);
   } finally {
     await closeExtension(extension);
+  }
+});
+
+/** Waits for an observable asynchronous publication without relying on fixed IO timing. */
+async function waitFor(predicate: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.fail('expected lifecycle publication');
+}
+
+/** Checks effective folder precedence, saved text, strict UTF-8 and recovery through real event wiring. */
+test('environment events share complete source snapshots with effective folder configuration', async () => {
+  const root = resolve(`.environment-extension-${randomUUID()}`);
+  await mkdir(root);
+  const file = join(root, 'environment.json');
+  await writeFile(file, 'initial saved metadata');
+  const configuration: {
+    workspaceRoot: string; modules: Record<string, string>;
+    environment: unknown; folderEnvironment: unknown;
+  } = {
+    workspaceRoot: root, modules: { app: 'app.adm2' },
+    environment: { path: 'wrong.json', application: 'wrong', revision: '0' },
+    folderEnvironment: { path: 'environment.json', application: 'host', revision: '1' },
+  };
+  await writeFile(join(root, 'app.adm2'), 'sheet app {}');
+  const extension = createExtension(configuration);
+  const uri = { toString: () => pathToFileURL(file).href };
+  try {
+    await extension.activate(extension.context);
+    const snapshot = extension.state.initial as any;
+    assert.deepEqual(snapshot.checkingEnvironment, {
+      uri: pathToFileURL(file).href, text: 'initial saved metadata',
+      expected: { application: 'host', revision: '1' },
+    });
+    assert.equal(snapshot.moduleSources[0].text, 'sheet app {}');
+    let count = extension.notifications.length;
+    await writeFile(file, 'saved replacement');
+    extension.events.save!({ uri });
+    await waitFor(() => extension.notifications.length > count);
+    assert.equal((extension.notifications.at(-1)!.settings as any).checkingEnvironment.text, 'saved replacement');
+    count = extension.notifications.length;
+    await writeFile(file, new Uint8Array([0xff]));
+    extension.events.change!(uri);
+    await waitFor(() => extension.notifications.length > count);
+    assert.ok('checkingEnvironmentError' in (extension.notifications.at(-1)!.settings as object));
+    assert.equal((extension.notifications.at(-1)!.settings as any).moduleSources.length, 1);
+    count = extension.notifications.length;
+    await rm(file);
+    extension.events.delete!(uri);
+    await waitFor(() => extension.notifications.length > count);
+    assert.ok('checkingEnvironmentError' in (extension.notifications.at(-1)!.settings as object));
+    count = extension.notifications.length;
+    await writeFile(file, 'recreated');
+    extension.events.create!(uri);
+    await waitFor(() => extension.notifications.length > count);
+    assert.equal((extension.notifications.at(-1)!.settings as any).checkingEnvironment.text, 'recreated');
+    count = extension.notifications.length;
+    configuration.folderEnvironment = null;
+    extension.events.configuration!({ affectsConfiguration: (key: string) => key === 'adam-lang.environment' });
+    await waitFor(() => extension.notifications.length > count);
+    assert.equal((extension.notifications.at(-1)!.settings as any).checkingEnvironment, null);
+    count = extension.notifications.length;
+    extension.events.change!(uri);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(extension.notifications.length, count, 'removed metadata no longer owns dependency events');
+    count = extension.notifications.length;
+    await writeFile(join(root, 'app.adm2'), 'sheet changed {}');
+    extension.events.save!({ uri: { toString: () => pathToFileURL(join(root, 'app.adm2')).href } });
+    await waitFor(() => extension.notifications.length > count);
+    assert.equal((extension.notifications.at(-1)!.settings as any).moduleSources[0].text, 'sheet changed {}');
+    count = extension.notifications.length;
+    extension.events.configuration!({ affectsConfiguration: (key: string) => key === 'adam-lang.environment' });
+    await waitFor(() => extension.notifications.length > count);
+    assert.equal((extension.notifications.at(-1)!.settings as any).checkingEnvironment, null);
+  } finally {
+    await closeExtension(extension);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+/** Rejects sharing an application's environment across unrelated workspace roots. */
+test('multi-root metadata rejection sends a visible failure rather than bundled success', async () => {
+  const extension = createExtension({
+    workspaceRoot: '/workspace', workspaceFolderCount: 2,
+    environment: { path: 'environment.json', application: 'host', revision: '1' },
+  });
+  try {
+    await extension.activate(extension.context);
+    assert.match((extension.state.initial as any).checkingEnvironmentError, /multi-root/);
+    assert.ok(extension.errors.some((error) => error.includes('multi-root')));
+  } finally { await closeExtension(extension); }
+});
+
+/** Checks that shutdown during metadata IO cannot construct a client or install watchers. */
+test('deactivation during initial metadata loading suppresses all later startup effects', async () => {
+  const root = resolve(`.environment-cancel-${randomUUID()}`);
+  await mkdir(root);
+  const file = join(root, 'environment.json');
+  await writeFile(file, 'saved');
+  const gate = createGate();
+  const began = createGate();
+  const extension = createExtension({
+    workspaceRoot: root,
+    environment: { path: 'environment.json', application: 'host', revision: '1' },
+    readSource: async () => { began.open(); await gate.promise; return new TextEncoder().encode('saved'); },
+  });
+  try {
+    const activation = extension.activate(extension.context);
+    await began.promise;
+    await extension.deactivate();
+    gate.open();
+    await activation;
+    assert.equal(extension.state.starts, 0);
+    assert.equal(extension.state.watchers, 0);
+    assert.deepEqual(extension.notifications, []);
+    assert.deepEqual(extension.errors, []);
+  } finally {
+    gate.open();
+    await closeExtension(extension);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+/** Checks that post-startup loading closes the saved-metadata race before event registration. */
+test('startup rechecks metadata changed while the language client was starting', async () => {
+  const root = resolve(`.environment-startup-${randomUUID()}`);
+  await mkdir(root);
+  const file = join(root, 'environment.json');
+  await writeFile(file, 'before startup');
+  const extension = createExtension({
+    workspaceRoot: root,
+    environment: { path: 'environment.json', application: 'host', revision: '1' },
+    start: async () => { await writeFile(file, 'during startup'); },
+  });
+  try {
+    await extension.activate(extension.context);
+    assert.equal((extension.state.initial as any).checkingEnvironment.text, 'before startup');
+    assert.equal((extension.notifications.at(-1)!.settings as any).checkingEnvironment.text, 'during startup');
+  } finally {
+    await closeExtension(extension);
+    await rm(root, { recursive: true, force: true });
   }
 });
 

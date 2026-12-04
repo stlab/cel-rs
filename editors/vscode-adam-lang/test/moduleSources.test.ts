@@ -1,13 +1,24 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { loadModuleSources, ModuleSourceLoader, createModuleSourceRefresh, createModuleSourceHandlers, errorMessage, isConfiguredModuleFile } from '../src/moduleSources';
+import { loadModuleSources, ModuleSourceLoader, createSnapshotRefresh, createModuleSourceHandlers, errorMessage, isConfiguredModuleFile } from '../src/moduleSources';
 import { mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import * as path from 'node:path';
-import type { ModuleSourceOptions } from '../src/moduleSources';
+import type { ModuleSource, ModuleSourceOptions, ModuleSourceSnapshot } from '../src/moduleSources';
 import { INITIAL, parseRawGrammar, Registry } from 'vscode-textmate';
 import { loadWASM, OnigScanner, OnigString } from 'vscode-oniguruma';
+
+/** Adapts source-only fixtures to the production queue's typed snapshot/failure contract. */
+function createSourceRefresh(
+  load: () => Promise<readonly ModuleSource[]>,
+  publish: (snapshot: ModuleSourceSnapshot) => Promise<void>,
+  reportError: (message: string) => void,
+) {
+  return createSnapshotRefresh<ModuleSourceSnapshot>(
+    async () => ({ moduleSources: await load() }), publish, reportError,
+    (message) => ({ moduleSourcesError: message }));
+}
 
 /** Reproduces the extension's shared loader and event wiring without VS Code. */
 function moduleAdapter(currentOptions: () => ModuleSourceOptions, requestRefresh: () => void) {
@@ -68,7 +79,7 @@ test('physical workspace containment rejects file and directory escapes and reco
     });
 
     const load = () => loadModuleSources(configuration());
-    const refresh = createModuleSourceRefresh(load, async (value) => { snapshots.push(value); }, (value) => { errors.push(value); });
+    const refresh = createSourceRefresh(load, async (value) => { snapshots.push(value); }, (value) => { errors.push(value); });
     for (const escape of ['escape.adm2', 'escape-dir/private.adm2']) {
       file = escape;
       await assert.rejects(load(), /inside the workspace/);
@@ -266,7 +277,7 @@ test('read failures and deleted targets retain event ownership until recovery an
   }), () => { refreshes += 1; });
   const snapshots: unknown[] = [];
   const errors: string[] = [];
-  const refresh = createModuleSourceRefresh(adapter.load, async (value) => { snapshots.push(value); }, (value) => { errors.push(value); });
+  const refresh = createSourceRefresh(adapter.load, async (value) => { snapshots.push(value); }, (value) => { errors.push(value); });
   await refresh();
   assert.match(errors[0], /permission denied/);
   adapter.sourceChanged('file:///physical/original.txt');
@@ -370,7 +381,7 @@ test('editor event handlers accept an owner providing only source identity', () 
 
 test('refresh transport failures reject but do not poison future refreshes', async () => {
   let count = 0;
-  const refresh = createModuleSourceRefresh(
+  const refresh = createSourceRefresh(
     async () => [],
     async () => { count += 1; if (count === 1) { throw new Error('transport'); } },
     () => { assert.fail('transport failures are not source loading failures'); },
@@ -388,7 +399,7 @@ test('disposing refresh ownership suppresses pending publications and future loa
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const loading = new Promise<void>((resolve) => { started = resolve; });
     let loads = 0;
-    const refresh = createModuleSourceRefresh(
+    const refresh = createSourceRefresh(
       async () => {
         loads += 1;
         started?.();
@@ -419,7 +430,7 @@ test('refreshes serialize snapshots and publish read errors explicitly before re
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const publishing = new Promise<void>((resolve) => { started = resolve; });
   let count = 0;
-  const refresh = createModuleSourceRefresh(
+  const refresh = createSourceRefresh(
     async () => {
       count += 1;
       if (count === 2) { throw new Error('deleted definition'); }
@@ -434,7 +445,7 @@ test('refreshes serialize snapshots and publish read errors explicitly before re
     },
     (message) => { errors.push(message); },
   );
-  const pending = [refresh(), refresh(), refresh()];
+  const pending = [refresh()];
   await publishing;
   try {
     assert.equal(count, 1, 'a pending publication owns the queue');
@@ -443,6 +454,8 @@ test('refreshes serialize snapshots and publish read errors explicitly before re
     release?.();
     await Promise.all(pending);
   }
+  await refresh();
+  await refresh();
   assert.deepEqual(snapshots, [
     { moduleSources: [first] },
     { moduleSourcesError: 'deleted definition' },

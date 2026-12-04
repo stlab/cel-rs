@@ -3,6 +3,9 @@
 Editor support for `.adm2` (adam-lang) files: syntax highlighting and live diagnostics via the
 `adam-lsp` language server.
 
+For application authors, [export and pin a host checking environment](../../adam-lsp/README.md#export-your-hosts-checking-environment).
+The editor consumes saved metadata; it never runs your application's setup or exporter.
+
 ## Requirements
 
 Build `adam-lsp` first, from the repository root:
@@ -60,6 +63,45 @@ The Problems panel includes definition/use-site related locations across files.
 Formatting supports imports, aliases, parameter types and named bindings, and
 refuses any recovered syntax error.
 
+## Application checking metadata
+
+`adam-lang.environment` defaults to `null`: builtin, standard, and Euclid
+checking remain available, and unavailable application declarations produce
+explicit incomplete warnings. To check a host application, export its whole
+environment explicitly, then configure the saved artifact:
+
+```json
+{
+  "adam-lang.environment": {
+    "path": ".adam/environment.json",
+    "application": "example.application",
+    "revision": "1"
+  }
+}
+```
+
+VS Code's effective configuration precedence applies, including folder settings.
+The path must be workspace-relative and remain inside the workspace after
+symlink resolution. Invalid UTF-8, unavailable files, identity/revision
+mismatches, and invalid artifacts produce actionable errors rather than stale
+or bundled success. Syntax and independently decidable errors remain visible.
+Application imports replace bundled optional libraries; unknown declarations
+under a valid authoritative import are ordinary errors.
+
+The same serialized refresh owns sources and metadata. Saved changes,
+creation/deletion/recreation, canonical-target changes, and relevant
+configuration changes refresh both choices. Failed reads retain recovery
+dependencies. Disposal or a newer refresh suppresses obsolete load completion.
+Set the setting to `null` to return to bundled checking.
+
+Use one project folder per application session. Configured metadata in a
+multi-root workspace produces an explicit error rather than choosing an
+application for unrelated roots. See [per-folder session work](https://github.com/stlab/cel-rs/issues/308).
+Native bindings aren't serialized; runtime-only checks remain the application's
+responsibility. The host must regenerate metadata and change its revision when
+registrations change: the offline editor cannot detect an unexported change.
+See the [complete host workflow and boundaries](../../adam-lsp/README.md).
+
 ### Wire contract for other clients
 
 Send `initializationOptions.moduleSources` as exact `{path, uri, text}` records:
@@ -70,7 +112,8 @@ Send `initializationOptions.moduleSources` as exact `{path, uri, text}` records:
     "path": "constraints",
     "uri": "file:///repo/sheets/constraints.adm2",
     "text": "sheet ordered(a: f64, b: f64) {}"
-  }]
+  }],
+  "checkingEnvironment": null
 }
 ```
 
@@ -78,20 +121,24 @@ Send `initializationOptions.moduleSources` as exact `{path, uri, text}` records:
 URI and `text` is the complete owned revision. Paths and URIs must each be unique.
 Include roots in this collection too; the server does not infer a module identity
 for an unregistered document. It checks all definitions, not an instantiated root.
-Unregistered documents use the source-only checker with the same standard and
-Euclid libraries. Merely adding imports to an unregistered document does not
+Unregistered documents use the same session environment as registered modules.
+Merely adding imports to an unregistered document does not
 silently opt it into guessed module ownership.
 
 Send the same complete object in `workspace/didChangeConfiguration.settings` for
 source or configuration refresh. Empty `moduleSources: []` explicitly removes
 the mapping and clears removed-source diagnostics. Report a tooling read failure
-as `{"moduleSourcesError":"message"}`, not an empty source or successful empty
+as `{"moduleSourcesError":"message","checkingEnvironment":null}`, not an empty source or successful empty
 snapshot. The server retains the last valid ownership mapping, blocks checking
 with configuration diagnostics until recovery, and never silently falls back to
 source-only checking for registered modules. All open edits overlay by exact URI
 through refreshes; `didClose` restores the latest supplied revision.
 Only initialization permits an omitted module snapshot for source-only hosts.
-Every refresh must contain `moduleSources` or `moduleSourcesError`. Missing,
+Every refresh must contain `moduleSources` or `moduleSourcesError`, plus
+`checkingEnvironment` or `checkingEnvironmentError`. `checkingEnvironment` is
+`null` for bundled checking or `{uri, text, expected: {application, revision}}`
+for saved application metadata. Success/error channels are mutually exclusive.
+Missing,
 null, unrelated or misspelled refresh settings report a configuration error
 while retaining registered ownership; they never mean implicit removal.
 
@@ -101,6 +148,7 @@ separately. Malformed sources retain their syntax diagnostics while the checker
 still checks successfully registered peers. Sources in failed groups also show
 an explicit incomplete-check status because early checker errors can block later
 analysis; independent groups keep their own semantic diagnostics.
+See the [server wire reference](../../adam-lsp/README.md#supply-snapshots-from-another-lsp-client).
 Core libraries perform no filesystem discovery,
 glob imports, automatic language migration or root execution.
 
@@ -201,5 +249,5 @@ and `install-extension` passes `--force`).
 ```bash
 npm install
 npm run compile   # or: npm run watch
-npm test          # unit tests for server-path resolution
+npm test          # loader, lifecycle, module, grammar, and server-path tests
 ```

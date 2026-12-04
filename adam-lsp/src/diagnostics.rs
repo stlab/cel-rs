@@ -7,11 +7,11 @@
 //! assert!(!diagnostics.is_empty());
 //! ```
 
+use crate::environment::CheckingEnvironmentState;
 use adam_lang::{
-    AdamAstParser, ModuleDiagnostic, ModulePath, ModuleSet, TypeRegistry, ast,
-    check_module_with_environment, check_sheet_with_environment, checking_environment,
+    AdamAstParser, ModuleDiagnostic, ModulePath, ModuleSet, ast, check_module_with_environment,
+    check_sheet_with_environment,
 };
-use cel_parser::checking::MetadataAvailability;
 use cel_parser::{CELError, SourceSpan};
 use lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range};
 
@@ -42,6 +42,16 @@ use lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range};
 /// assert_eq!(diagnostics_for_source("sheet s { cell x: i32 = 1.0; }").len(), 1);
 /// ```
 pub fn diagnostics_for_source(source: &str) -> Vec<Diagnostic> {
+    source_with_environment(source, &CheckingEnvironmentState::default())
+}
+
+/// Checks one source with the session's callback-free environment.
+///
+/// - Complexity: shared parser/checker and diagnostic projection costs.
+pub(crate) fn source_with_environment(
+    source: &str,
+    state: &CheckingEnvironmentState,
+) -> Vec<Diagnostic> {
     let mut parser = AdamAstParser::new();
     let module = match parser.parse_module_str(source) {
         Ok(module) => module,
@@ -50,19 +60,7 @@ pub fn diagnostics_for_source(source: &str) -> Vec<Diagnostic> {
     if let [ast::ModuleItem::Sheet(sheet)] = module.items.as_slice()
         && !requires_module_checking(sheet)
     {
-        let (types, lookup) = configured_environment();
-        let environment = match checking_environment(&types, &lookup) {
-            Ok(environment) => environment,
-            Err(error) => {
-                return vec![Diagnostic {
-                    message: error.to_string(),
-                    severity: Some(DiagnosticSeverity::ERROR),
-                    ..Default::default()
-                }];
-            }
-        };
-        let report =
-            check_sheet_with_environment(sheet, &environment, MetadataAvailability::Unavailable);
+        let report = check_sheet_with_environment(sheet, &state.environment, state.availability);
         return sheet
             .errors
             .iter()
@@ -90,7 +88,7 @@ pub fn diagnostics_for_source(source: &str) -> Vec<Diagnostic> {
     if let Err(error) = modules.insert_source(path.clone(), "<document>", source) {
         return vec![to_module_diagnostic(error)];
     }
-    diagnostics_for_module(&path, &modules)
+    module_with_environment(&path, &modules, state)
         .into_iter()
         .map(to_module_diagnostic)
         .collect()
@@ -137,30 +135,27 @@ fn requires_module_checking(sheet: &ast::Sheet) -> bool {
 /// ).is_empty());
 /// ```
 pub fn diagnostics_for_module(module: &ModulePath, modules: &ModuleSet) -> Vec<ModuleDiagnostic> {
-    let (types, lookup) = configured_environment();
-    match checking_environment(&types, &lookup) {
-        Ok(environment) => {
-            let report = check_module_with_environment(
-                module,
-                modules,
-                &environment,
-                MetadataAvailability::Unavailable,
-            );
-            report
-                .diagnostics
-                .into_iter()
-                .chain(report.incomplete.into_iter().map(|mut diagnostic| {
-                    diagnostic.message = incomplete_message(&diagnostic.message);
-                    diagnostic
-                }))
-                .collect()
-        }
-        Err(error) => vec![ModuleDiagnostic {
-            message: error.to_string(),
-            labels: Vec::new(),
-            cause: None,
-        }],
-    }
+    module_with_environment(module, modules, &CheckingEnvironmentState::default())
+}
+
+/// Checks a registered module group with the same environment as unregistered documents.
+///
+/// - Complexity: shared module checker and diagnostic projection costs.
+pub(crate) fn module_with_environment(
+    module: &ModulePath,
+    modules: &ModuleSet,
+    state: &CheckingEnvironmentState,
+) -> Vec<ModuleDiagnostic> {
+    let report =
+        check_module_with_environment(module, modules, &state.environment, state.availability);
+    report
+        .diagnostics
+        .into_iter()
+        .chain(report.incomplete.into_iter().map(|mut diagnostic| {
+            diagnostic.message = incomplete_message(&diagnostic.message);
+            diagnostic
+        }))
+        .collect()
 }
 
 /// Marks unavailable facts without repeating an existing incomplete-checking prefix.
@@ -184,24 +179,13 @@ fn incomplete_diagnostic(error: CELError, source: &str) -> Diagnostic {
     diagnostic
 }
 
-/// Creates the common source-only and module-aware nonexecuting type environment.
-///
-/// - Complexity: O(s²) for s installed operation signatures.
-fn configured_environment() -> (TypeRegistry, cel_parser::OpLookup) {
-    let mut types = TypeRegistry::new();
-    cel_euclid::register_adam_types(&mut types);
-    let mut lookup = cel_parser::OpLookup::new();
-    cel_std::install(&mut lookup);
-    cel_euclid::install(&mut lookup);
-    (types, lookup)
-}
-
 /// Converts a [`CELError`] against its original text into an LSP diagnostic.
 ///
 /// - Complexity: O(n + m) time for source-prefix bytes n and message bytes m;
 ///   O(m) additional space.
 fn to_diagnostic(error: CELError, source: &str) -> Diagnostic {
     Diagnostic {
+        source: Some("adam-lang".into()),
         range: source_range(source, error.span()),
         severity: Some(DiagnosticSeverity::ERROR),
         message: error.message().to_string(),
@@ -229,7 +213,12 @@ fn to_module_diagnostic(error: ModuleDiagnostic) -> Diagnostic {
     }
     Diagnostic {
         range,
-        severity: Some(DiagnosticSeverity::ERROR),
+        severity: Some(if message.starts_with("incomplete checking:") {
+            DiagnosticSeverity::WARNING
+        } else {
+            DiagnosticSeverity::ERROR
+        }),
+        source: Some("adam-lang".into()),
         message,
         ..Default::default()
     }
