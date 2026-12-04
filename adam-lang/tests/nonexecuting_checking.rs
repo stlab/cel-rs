@@ -8,6 +8,265 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+/// Builds a compact depth-30 doubling DAG with a nonempty leaf.
+///
+/// - Complexity: O(L) time and storage for the returned source length L.
+fn doubling_structure(formal_only: bool) -> String {
+    let (parameters, bindings, leaf) = if formal_only {
+        ("a: i32, b: i32", "a: a, b: b", "relationship { b := a; }")
+    } else {
+        ("", "", "cell private: i32; relationship { private := 1; }")
+    };
+    let mut source = format!("sheet level0({parameters}) {{ {leaf} }}\n");
+    for level in 1..=30 {
+        let child = level - 1;
+        source.push_str(&format!(
+            "sheet level{level}({parameters}) {{ relationship level{child}({bindings}); relationship level{child}({bindings}); }}\n"
+        ));
+    }
+    source
+}
+
+/// Checks shared nonempty DAGs completely and still rejects independent guard cycles.
+///
+/// Restoring occurrence expansion makes these compact inputs fail to complete.
+#[test]
+fn shared_nonempty_doubling_dags_complete() {
+    use adam_lang::{check_module_with_environment, checking_environment};
+    use cel_parser::checking::MetadataAvailability;
+    let environment = checking_environment(&TypeRegistry::new(), &OpLookup::new()).unwrap();
+    for formal_only in [false, true] {
+        let mut source = doubling_structure(formal_only);
+        for invalid in [false, true] {
+            if invalid {
+                source.push_str("sheet invalid { cell a: i32 filter _ + a; }");
+            }
+            let mut modules = ModuleSet::new();
+            let path = "app".parse().unwrap();
+            modules.insert_source(path, "dag.adm2", &source).unwrap();
+            let report = check_module_with_environment(
+                &"app".parse().unwrap(),
+                &modules,
+                &environment,
+                MetadataAvailability::Complete,
+            );
+            assert!(report.incomplete.is_empty(), "{:?}", report.incomplete);
+            assert_eq!(
+                report
+                    .diagnostics
+                    .iter()
+                    .any(|error| error.message.contains("cycle")),
+                invalid,
+                "{:?}",
+                report.diagnostics
+            );
+            if !invalid {
+                assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+            }
+        }
+    }
+}
+
+/// Preserves specialization, cross-use guard paths, and synthetic conditional write entries.
+#[test]
+fn reusable_summaries_preserve_composed_guard_semantics() {
+    for (source, cycle, empty) in [
+        // Distinct private occurrences do not connect the two uses.
+        (
+            "sheet part(a: i32, b: i32) { cell p: i32 filter _ + a; relationship { b := p; } }
+          sheet app { cell x: i32; cell y: i32; cell z: i32;
+          relationship part(a:x,b:y); relationship part(a:y,b:z); }",
+            false,
+            false,
+        ),
+        // Swapping the second use closes a cycle through both private instances.
+        (
+            "sheet part(a: i32, b: i32) { cell p: i32 filter _ + a; relationship { b := p; } }
+          sheet app { cell x: i32; cell y: i32;
+          relationship part(a:x,b:y); relationship part(a:y,b:x); }",
+            true,
+            false,
+        ),
+        // Ordinary-only cycles remain legal across summary boundaries.
+        (
+            "sheet copy(a: i32, b: i32) { relationship { b := a; } }
+          sheet app { cell x: i32; cell y: i32;
+          relationship copy(a:x,b:y); relationship copy(a:y,b:x); }",
+            false,
+            false,
+        ),
+        // Whole-method source pruning differs for two uses of the same definition.
+        (
+            "sheet part(a: i32, b: i32) { relationship { b := a; } }
+          sheet app { source fixed: i32; cell x: i32; cell y: i32;
+          relationship part(a:fixed,b:x); relationship part(a:y,b:fixed); }",
+            false,
+            true,
+        ),
+        // Input/output overlap removes the input's entire outgoing method fanout.
+        (
+            "sheet part(a: i32, b: i32, c: i32) { relationship { (a,b) := (a+c,c); } }
+          sheet app { cell x: i32; cell y: i32; cell z: i32 filter _ + y;
+          relationship part(a:z,b:y,c:x); }",
+            false,
+            false,
+        ),
+        // Both reachability kinds must survive projection, even for the same endpoints.
+        (
+            "sheet part(a: i32, b: i32) {
+            cell p: i32 filter _ + a; relationship { b := p; }
+            relationship { b := a; } }
+          sheet app { cell x: i32; cell y: i32;
+          relationship part(a:x,b:y); relationship { x := y; } }",
+            true,
+            false,
+        ),
+        // A conditional must guard a nested child's surviving writes.
+        (
+            "sheet leaf(a: i32, b: i32) { relationship { b := a; } }
+          sheet middle(a: i32, b: i32) { relationship leaf(a:a,b:b); }
+          sheet app { cell x: i32; cell y: i32;
+          conditional y { 0 => { relationship middle(a:x,b:y); } } }",
+            true,
+            false,
+        ),
+        // Private declarations make this use ineligible, but must not suppress
+        // the independently decidable structural cycle.
+        (
+            "sheet leaf(a: i32) { cell p: i32 filter _ + a; relationship { a := p; } }
+          sheet middle(a: i32) { relationship leaf(a:a); }
+          sheet app { cell x: i32;
+          conditional x { 0 => { relationship middle(a:x); } } }",
+            true,
+            false,
+        ),
+    ] {
+        let mut modules = ModuleSet::new();
+        modules
+            .insert_source("app".parse().unwrap(), "summary.adm2", source)
+            .unwrap();
+        let errors = check_module(
+            &"app".parse().unwrap(),
+            &modules,
+            &TypeRegistry::new(),
+            &OpLookup::new(),
+        );
+        assert_eq!(
+            errors.iter().any(|e| e.message.contains("cycle")),
+            cycle,
+            "{errors:?}"
+        );
+        assert_eq!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("empty relationship")),
+            empty,
+            "{errors:?}"
+        );
+        if !cycle && !empty {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+}
+
+/// Retains one authored failure and a stack-safe representative deep invocation chain.
+#[test]
+fn deep_summary_witnesses_are_iterative_and_deduplicated() {
+    let mut source = String::from("sheet level0() { cell p: i32 filter _ + p; }\n");
+    for depth in 1..=4096 {
+        source.push_str(&format!(
+            "sheet level{depth}() {{ relationship level{}(); }}\n",
+            depth - 1
+        ));
+    }
+    let mut modules = ModuleSet::new();
+    modules
+        .insert_source("app".parse().unwrap(), "deep.adm2", &source)
+        .unwrap();
+    let errors = check_module(
+        &"app".parse().unwrap(),
+        &modules,
+        &TypeRegistry::new(),
+        &OpLookup::new(),
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].message.contains("cycle"));
+    let uses = errors[0]
+        .labels
+        .iter()
+        .filter(|label| label.label == "component use")
+        .count();
+    assert_eq!(uses, 4096);
+    for (index, label) in errors[0].labels.iter().enumerate() {
+        assert!(!errors[0].labels[..index].contains(label));
+    }
+}
+
+/// Preserves nested private writes without inventing a cycle through their use's write entry.
+#[test]
+fn conditional_private_writes_do_not_invent_boundary_cycles() {
+    use adam_lang::{CompositionBuilder, type_registry::TypeShape};
+    use cel_runtime::DynSegment;
+    let shape = TypeShape::Named(std::any::TypeId::of::<i32>());
+    let mut builder = CompositionBuilder::new(TypeRegistry::new());
+    builder.parameter("a", shape.clone()).unwrap();
+    let constant = || {
+        let mut segment = DynSegment::new::<()>();
+        segment.op0(|| 0i32);
+        Ok(segment)
+    };
+    let p = builder.cell("private", shape.clone(), constant).unwrap();
+    let method = builder
+        .method(&[], std::slice::from_ref(&p), constant)
+        .unwrap();
+    builder.relationship(vec![method]).unwrap();
+    let mut template = builder.finish().unwrap();
+    for _ in 0..2 {
+        let mut builder = CompositionBuilder::new(TypeRegistry::new());
+        let a = builder.parameter("a", shape.clone()).unwrap();
+        builder.include(&template, &[("a", a)]).unwrap();
+        template = builder.finish().unwrap();
+    }
+    for conditional in [false, true] {
+        let mut modules = ModuleSet::new();
+        modules
+            .insert_template("native".parse().unwrap(), "part", template.clone())
+            .unwrap();
+        let body = if conditional {
+            "conditional x { 0 => { relationship part(a:x); } }"
+        } else {
+            "relationship part(a:x);"
+        };
+        modules
+            .insert_source(
+                "app".parse().unwrap(),
+                "private-write.adm2",
+                &format!("use native::part; sheet app {{ cell x: i32; {body} }}"),
+            )
+            .unwrap();
+        let errors = check_module(
+            &"app".parse().unwrap(),
+            &modules,
+            &TypeRegistry::new(),
+            &OpLookup::new(),
+        );
+        assert!(
+            !errors.iter().any(|error| error.message.contains("cycle")),
+            "{errors:?}"
+        );
+        assert_eq!(
+            errors
+                .iter()
+                .any(|error| error.message.contains("relationship-only")),
+            conditional,
+            "{errors:?}"
+        );
+        if !conditional {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+}
+
 /// Rejects guard cycles with authored cell and relationship provenance, without evaluation.
 #[test]
 fn guard_cycles_are_reported_without_execution() {
@@ -686,9 +945,19 @@ fn native_structural_guards_and_factories_are_checked_without_execution() {
                 )
                 .unwrap();
         }
+        let mut template = builder.finish().unwrap();
+        for _ in 0..2 {
+            let mut wrapper = CompositionBuilder::new(TypeRegistry::new());
+            let a = wrapper
+                .parameter("a", TypeShape::Named(std::any::TypeId::of::<i32>()))
+                .unwrap();
+            wrapper.include(&template, &[("a", a.clone())]).unwrap();
+            wrapper.include(&template, &[("a", a)]).unwrap();
+            template = wrapper.finish().unwrap();
+        }
         let mut modules = ModuleSet::new();
         modules
-            .insert_template("native".parse().unwrap(), "copy", builder.finish().unwrap())
+            .insert_template("native".parse().unwrap(), "copy", template)
             .unwrap();
         modules
             .insert_source(

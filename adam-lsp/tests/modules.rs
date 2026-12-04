@@ -6,6 +6,88 @@ use lsp_server::{Connection, Message, Notification, Request};
 use serde_json::json;
 use std::time::Duration;
 
+/// Bounds repeated invalid-DAG diagnostics and selects deterministic real source/use labels.
+#[test]
+fn shared_invalid_components_retain_representative_editor_labels() {
+    let mut modules = ModuleSet::new();
+    modules
+        .insert_source(
+            "constraints".parse().unwrap(),
+            "file:///constraints.adm2",
+            "sheet bad() { cell p: i32 filter _ + p; }",
+        )
+        .unwrap();
+    let mut source =
+        String::from("use constraints::bad;\nsheet level0() { relationship bad(); }\n");
+    for depth in 1..=30 {
+        source.push_str(&format!(
+            "sheet level{depth}() {{ relationship level{}(); relationship level{}(); }}\n",
+            depth - 1,
+            depth - 1,
+        ));
+    }
+    modules
+        .insert_source("app".parse().unwrap(), "file:///app.adm2", &source)
+        .unwrap();
+    let first = diagnostics_for_module(&"app".parse().unwrap(), &modules);
+    let second = diagnostics_for_module(&"app".parse().unwrap(), &modules);
+    assert_eq!(first, second);
+    assert_eq!(first.len(), 1, "{first:?}");
+    let cycle = &first[0];
+    assert!(cycle.message.contains("cycle"));
+    assert!(
+        cycle.labels[0]
+            .location
+            .as_ref()
+            .is_some_and(|location| location.source.file_name() == "file:///constraints.adm2")
+    );
+    assert!(
+        cycle
+            .labels
+            .iter()
+            .any(|label| label.label.contains("guard"))
+    );
+    assert_eq!(
+        cycle
+            .labels
+            .iter()
+            .filter(|label| label.label == "component use")
+            .count(),
+        31
+    );
+    for (index, label) in cycle.labels.iter().enumerate() {
+        assert!(!cycle.labels[..index].contains(label));
+    }
+}
+
+/// Reports an inherited boundary guard cycle once rather than once per wrapper/use.
+#[test]
+fn shared_boundary_cycles_are_not_rediagnosed_in_every_parent() {
+    let mut source = String::from(
+        "sheet level0(a: i32, b: i32) { conditional a { 0 => { relationship { a := b; b := a; } } } }\n",
+    );
+    for depth in 1..=30 {
+        source.push_str(&format!(
+            "sheet level{depth}(a: i32, b: i32) {{ relationship level{}(a:a,b:b); relationship level{}(a:a,b:b); }}\n",
+            depth - 1, depth - 1,
+        ));
+    }
+    source.push_str("sheet wrong { out result: i32 := true; }");
+    let mut modules = ModuleSet::new();
+    modules
+        .insert_source("app".parse().unwrap(), "file:///app.adm2", &source)
+        .unwrap();
+    let errors = diagnostics_for_module(&"app".parse().unwrap(), &modules);
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|error| error.message.contains("cycle"))
+            .count(),
+        1
+    );
+    assert!(errors.iter().any(|error| error.message.contains("type")));
+}
+
 /// Reports imported guard cycles with both definition and invocation ownership.
 #[test]
 fn configured_imported_guard_cycles_are_reported_without_execution() {

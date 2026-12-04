@@ -6,7 +6,6 @@
 use super::*;
 use crate::TypeRegistry;
 use crate::checking::checking_environment_with_binding;
-use adam_rs::dependency::{DependencyGraph, DependencyHop};
 use cel_parser::{
     Expr, ExprSpan, OpLookup, ParseError, Ty,
     checking::{
@@ -17,8 +16,9 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     collections::{HashMap, HashSet},
-    rc::Rc,
 };
+
+mod structure;
 
 /// Retains definite failures separately from checks requiring unavailable metadata.
 ///
@@ -95,11 +95,19 @@ pub fn check_module(
 /// Match-key value comparisons and whole-graph solvability remain runtime checks.
 /// Labels retain genuine source and invocation ownership independently of `modules`.
 ///
-/// - Complexity: Expression checking plus O((S + V + E)D) symbolic expansion and
-///   dependency analysis per checked specialization, where S counts expanded
-///   declarations/uses, V cells, E expanded method/guard endpoint pairs, and D
-///   maximum inclusion depth (at least one). Provenance retains inclusion paths.
-///   Repeated component uses and distinct source masks may expand exponentially.
+/// Equivalent component uses share structural facts. Diagnostics retain deduplicated
+/// authored labels and a deterministic representative invocation chain, not one
+/// copy per expanded occurrence or an expanded graph's shortest explanation.
+///
+/// - Complexity: Expression checking plus expected O(B(V + E) + B² + N + A)
+///   time per distinct reachable definition/formal-source specialization, where B
+///   counts formals plus one write entry, V and E count compact local vertices and
+///   edges (including direct child summaries), N body nodes and authored method/guard
+///   endpoints, and A direct argument endpoints. Retains O(BV + B² + E + N + A)
+///   storage per specialization plus diagnostic output. Materializing each diagnostic
+///   visits its shared witnesses once. Distinct source masks can be exponentially
+///   numerous; repeated equivalent uses do not expand occurrences. Construction
+///   and witness traversal are iterative.
 ///
 /// # Examples
 /// ```
@@ -336,24 +344,18 @@ fn check_bound_module(
     report
 }
 
-/// Checks each definition after summarizing empty children in dependency order.
+/// Checks every definition through one cache of source-specialized structural summaries.
 ///
-/// - Complexity: All symbolic specialization and dependency checks.
+/// - Complexity: As [`check_module_with_environment`].
 fn validate_plans(plans: &mut [Plan<'_>], report: &mut ModuleCheckingReport) {
     let order = plan_order(plans);
-    for &id in &order {
-        let targets = targets(&plans[id].body);
-        plans[id].empty =
-            plans[id].cells.is_empty() && targets.iter().all(|target| plans[*target].empty);
-    }
-    for &id in order.iter().rev() {
-        validate_graph(id, plans, report);
-    }
+    structure::validate(plans, order.into_iter().rev(), report);
 }
 
 /// Checks a standalone AST with the same symbolic body and graph checker.
 ///
-/// - Complexity: Expression checking plus expanded method/guard graph analysis.
+/// - Complexity: Expression checking plus compact dependency projection as in
+///   [`check_module_with_environment`].
 pub(crate) fn check_single(
     sheet: &ast::Sheet,
     environment: &CheckingEnvironment,
@@ -484,7 +486,6 @@ struct Plan<'a> {
     label: SourceLabel,
     ineligible: Option<SourceLabel>,
     blocked: bool,
-    empty: bool,
 }
 
 impl Plan<'_> {
@@ -498,7 +499,6 @@ impl Plan<'_> {
             label,
             ineligible: None,
             blocked: false,
-            empty: false,
         }
     }
 }
@@ -1408,222 +1408,9 @@ fn plan_order(plans: &[Plan<'_>]) -> Vec<usize> {
     resolve::postorder(&edges).expect("resolved source and native recipe DAGs are acyclic")
 }
 
-/// Retains one expanded cell's fixedness and all authored alias/use sites.
-struct ExpandedCell {
-    source: bool,
-    labels: Vec<SourceLabel>,
-}
-
-/// Owns expanded graph facts independently of expression or execution resources.
-#[derive(Default)]
-struct Expansion {
-    cells: Vec<ExpandedCell>,
-    methods: Vec<Method>,
-    guards: Vec<(usize, usize, SourceLabel)>,
-    blocked: bool,
-}
-
-impl Expansion {
-    /// Allocates fresh private identities while substituting actual identities for formals.
-    ///
-    /// - Complexity: O(c + p) cells and copied provenance labels.
-    fn cells(&mut self, plan: &Plan<'_>, bindings: &[usize], uses: &[SourceLabel]) -> Vec<usize> {
-        plan.cells
-            .iter()
-            .enumerate()
-            .map(|(id, cell)| {
-                if let Some(&actual) = bindings.get(id) {
-                    self.cells[actual].labels.push(cell.label.clone());
-                    self.cells[actual].labels.extend_from_slice(uses);
-                    actual
-                } else {
-                    let id = self.cells.len();
-                    let mut labels = vec![cell.label.clone()];
-                    labels.extend_from_slice(uses);
-                    self.cells.push(ExpandedCell {
-                        source: cell.kind == Kind::Source,
-                        labels,
-                    });
-                    id
-                }
-            })
-            .collect()
-    }
-
-    /// Expands authored edges with whole-method source pruning and invocation provenance.
-    ///
-    /// - Complexity: O(S + E + P) expanded structure, endpoints and copied provenance.
-    fn body(
-        &mut self,
-        body: &[Body],
-        aliases: &[usize],
-        plans: &[Plan<'_>],
-        uses: &[SourceLabel],
-        report: &mut ModuleCheckingReport,
-    ) {
-        let aliases: Rc<[usize]> = aliases.into();
-        let uses: Rc<[SourceLabel]> = uses.into();
-        let mut pending: Vec<_> = body
-            .iter()
-            .rev()
-            .map(|item| ExpansionAction::Item(item, aliases.clone(), uses.clone()))
-            .collect();
-        while let Some(action) = pending.pop() {
-            let (item, aliases, uses) = match action {
-                ExpansionAction::Item(item, aliases, uses) => (item, aliases, uses),
-                ExpansionAction::Guard {
-                    inputs,
-                    first_method,
-                    label,
-                } => {
-                    for input in inputs {
-                        self.guards.extend(
-                            self.methods[first_method..]
-                                .iter()
-                                .flat_map(|method| &method.outputs)
-                                .map(|output| (input, *output, label.clone())),
-                        );
-                    }
-                    continue;
-                }
-            };
-            match item {
-                Body::Relationship { methods, label } => {
-                    let mut survived = false;
-                    for method in methods {
-                        let writes: Vec<_> = method.outputs.iter().map(|id| aliases[*id]).collect();
-                        if !adam_rs::template::method_survives_sources(&writes, |id| {
-                            self.cells[*id].source
-                        }) {
-                            continue;
-                        }
-                        survived = true;
-                        self.methods.push(Method {
-                            inputs: method.inputs.iter().map(|id| aliases[*id]).collect(),
-                            outputs: writes,
-                            label: method.label.clone(),
-                        });
-                    }
-                    if !survived && !methods.is_empty() {
-                        let mut labels = vec![label.clone()];
-                        labels.extend_from_slice(&uses);
-                        report.diagnostics.push(ModuleDiagnostic {
-                            message: "source specialization leaves an empty relationship".into(),
-                            labels,
-                            cause: None,
-                        });
-                    }
-                }
-                Body::Filter {
-                    cell,
-                    inputs,
-                    label,
-                } => self.guards.extend(
-                    inputs
-                        .iter()
-                        .map(|input| (aliases[*input], aliases[*cell], label.clone())),
-                ),
-                Body::Conditional {
-                    inputs,
-                    body,
-                    label,
-                } => {
-                    pending.push(ExpansionAction::Guard {
-                        inputs: inputs.iter().map(|id| aliases[*id]).collect(),
-                        first_method: self.methods.len(),
-                        label: label.clone(),
-                    });
-                    pending.extend(
-                        body.iter()
-                            .rev()
-                            .map(|item| ExpansionAction::Item(item, aliases.clone(), uses.clone())),
-                    );
-                }
-                Body::Use {
-                    target,
-                    bindings,
-                    label,
-                } => {
-                    let child = &plans[*target];
-                    self.blocked |= child.blocked;
-                    if child.empty {
-                        continue;
-                    }
-                    let actuals: Vec<_> = bindings.iter().map(|id| aliases[*id]).collect();
-                    let mut path = uses.to_vec();
-                    path.push(label.clone());
-                    let child_aliases: Rc<[usize]> = self.cells(child, &actuals, &path).into();
-                    let path: Rc<[SourceLabel]> = path.into();
-                    pending.extend(child.body.iter().rev().map(|item| {
-                        ExpansionAction::Item(item, child_aliases.clone(), path.clone())
-                    }));
-                }
-            }
-        }
-    }
-}
-
-/// Retains iterative expansion continuations and conditional output frontiers.
-enum ExpansionAction<'a> {
-    Item(&'a Body, Rc<[usize]>, Rc<[SourceLabel]>),
-    Guard {
-        inputs: Vec<usize>,
-        first_method: usize,
-        label: SourceLabel,
-    },
-}
-
-/// Applies the shared value-free dependency validator to an independently expanded definition.
+/// Validates a local/unresolved definition through the same structural summary cache.
 ///
-/// - Complexity: Expanded symbolic structure plus expected O(V + E) graph analysis.
+/// - Complexity: As [`check_module_with_environment`].
 fn validate_graph(id: usize, plans: &[Plan<'_>], report: &mut ModuleCheckingReport) {
-    let plan = &plans[id];
-    if plan.empty {
-        return;
-    }
-    let mut expanded = Expansion {
-        blocked: plan.blocked,
-        ..Expansion::default()
-    };
-    let aliases = expanded.cells(plan, &[], &[]);
-    expanded.body(&plan.body, &aliases, plans, &[], report);
-    if expanded.blocked {
-        report.incomplete.push(ModuleDiagnostic {
-            message:
-                "incomplete checking: failed prerequisites prevent complete dependency validation"
-                    .into(),
-            labels: vec![plan.label.clone()],
-            cause: None,
-        });
-    }
-    let mut graph = DependencyGraph::new(0..expanded.cells.len());
-    for (id, method) in expanded.methods.iter().enumerate() {
-        graph.add_method(id, &method.inputs, &method.outputs);
-    }
-    for (input, output, _) in &expanded.guards {
-        graph.add_guard(*input, *output);
-    }
-    if let Err(path) = graph.analyze() {
-        let mut labels = expanded.cells[path.cells[0]].labels.clone();
-        if let Some((_, _, guard)) = expanded
-            .guards
-            .iter()
-            .find(|(input, output, _)| Some(input) == path.cells.last() && *output == path.cells[0])
-        {
-            labels.push(guard.clone());
-        }
-        for hop in path.hops {
-            if let DependencyHop::Method(id) = hop {
-                labels.push(expanded.methods[id].label.clone());
-            }
-        }
-        for cell in &path.cells[1..] {
-            labels.extend_from_slice(&expanded.cells[*cell].labels);
-        }
-        report.diagnostics.push(ModuleDiagnostic {
-            message: "guard dependency cycle: governed cell reaches its guard input".into(),
-            labels,
-            cause: None,
-        });
-    }
+    structure::validate(plans, [id], report);
 }

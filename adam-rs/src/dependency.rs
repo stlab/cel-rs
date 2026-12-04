@@ -51,6 +51,50 @@ pub struct DependencyPath<C, R> {
     pub hops: Vec<DependencyHop<R>>,
 }
 
+/// A shared forest of nonempty boundary paths returned by [`DependencyGraph::project`].
+///
+/// Every edge indexes its terminal step; following predecessors reaches a root.
+/// Predecessors always have smaller indices, so traversal and destruction need
+/// no recursive calls. Paths distinguish ordinary-only and guard-bearing reachability.
+///
+/// # Examples
+/// See [`DependencyGraph::project`].
+#[derive(Debug)]
+pub struct DependencyProjection<C, R> {
+    /// Boundary reachability in supplied boundary order, ordinary before guarded.
+    pub edges: Vec<ProjectedDependency<C>>,
+    /// Shared path prefixes owned by this projection.
+    pub steps: Vec<DependencyStep<C, R>>,
+}
+
+/// One nonempty boundary dependency and its representative path.
+///
+/// # Examples
+/// See [`DependencyGraph::project`].
+#[derive(Debug)]
+pub struct ProjectedDependency<C> {
+    /// The starting boundary cell.
+    pub from: C,
+    /// The ending boundary cell.
+    pub to: C,
+    /// Whether this representative path contains a guard.
+    pub guarded: bool,
+    /// The terminal index in the owning projection's steps.
+    pub path: usize,
+}
+
+/// One cell and its optional incoming edge in a projection's shared path forest.
+///
+/// # Examples
+/// See [`DependencyGraph::project`].
+#[derive(Debug)]
+pub struct DependencyStep<C, R> {
+    /// The cell reached by this step.
+    pub cell: C,
+    /// The preceding step index and incoming hop, or `None` at a path root.
+    pub previous: Option<(usize, DependencyHop<R>)>,
+}
+
 /// An owned snapshot of each cell's longest dependency path measured in guard edges.
 ///
 /// Method-only strongly connected components share a depth. Cells unreachable
@@ -192,16 +236,113 @@ impl<C: Copy + Eq + Hash, R: Copy + Eq + Hash> DependencyGraph<C, R> {
     /// # Examples
     /// See the [module example](self).
     pub fn add_guard(&mut self, input: C, governed: C) {
+        self.add_dependency(input, governed, DependencyHop::Guard);
+    }
+
+    /// Adds an already resolved dependency, including an ordinary self-edge.
+    ///
+    /// Unlike [`Self::add_method`], this operation does not apply read/write
+    /// overlap exclusion: callers have already resolved method semantics.
+    ///
+    /// - Precondition: Both keys belong to this graph.
+    /// - Complexity: Expected amortized O(1), excluding key operation costs.
+    ///
+    /// # Examples
+    /// See [`Self::project`].
+    pub fn add_dependency(&mut self, input: C, governed: C, hop: DependencyHop<R>) {
         debug_assert!(self.adjacency.contains_key(&input));
         debug_assert!(self.adjacency.contains_key(&governed));
         self.adjacency
             .get_mut(&input)
             .expect("registered input")
-            .push(DependencyEdge {
-                to: governed,
-                hop: DependencyHop::Guard,
+            .push(DependencyEdge { to: governed, hop });
+        if matches!(hop, DependencyHop::Guard) {
+            self.guard_edges.push((input, governed));
+        }
+    }
+
+    /// Projects both kinds of nonempty reachability onto the supplied boundary cells.
+    ///
+    /// Retains one deterministic representative per pair and kind, using outgoing
+    /// edge order to break traversal ties. Ordinary self-reachability requires
+    /// a nonempty cycle; an isolated boundary contributes no path.
+    ///
+    /// - Precondition: Every boundary belongs to this graph.
+    /// - Complexity: Expected O(B(V + E) + B²) time and O(BV + B²) result and
+    ///   auxiliary space for B supplied boundaries, V cells and E stored edges,
+    ///   excluding key operation costs. Shared prefixes are not expanded.
+    ///
+    /// # Examples
+    /// ```
+    /// use adam_rs::dependency::{DependencyGraph, DependencyHop};
+    /// let mut graph = DependencyGraph::new([0, 1, 2]);
+    /// graph.add_dependency(0, 1, DependencyHop::Method("copy"));
+    /// graph.add_guard(1, 2);
+    /// let projection = graph.project(&[0, 2]);
+    /// assert_eq!(projection.edges.len(), 1);
+    /// assert!(projection.edges[0].guarded);
+    /// assert_eq!(projection.steps[projection.edges[0].path].cell, 2);
+    /// ```
+    pub fn project(&self, boundaries: &[C]) -> DependencyProjection<C, R> {
+        debug_assert!(
+            boundaries
+                .iter()
+                .all(|cell| self.adjacency.contains_key(cell))
+        );
+        let mut projection = DependencyProjection {
+            edges: Vec::new(),
+            steps: Vec::new(),
+        };
+        for &start in boundaries {
+            let root = projection.steps.len();
+            projection.steps.push(DependencyStep {
+                cell: start,
+                previous: None,
             });
-        self.guard_edges.push((input, governed));
+            let mut reached = HashMap::from([((start, false), root)]);
+            let mut queue = VecDeque::from([(root, false)]);
+            let mut ordinary_cycle = None;
+            while let Some((previous, guarded)) = queue.pop_front() {
+                let cell = projection.steps[previous].cell;
+                for edge in self.successors(cell) {
+                    let guarded = guarded || matches!(edge.hop, DependencyHop::Guard);
+                    let state = (edge.to, guarded);
+                    let cycle = state == (start, false) && ordinary_cycle.is_none();
+                    if reached.contains_key(&state) && !cycle {
+                        continue;
+                    }
+                    let next = projection.steps.len();
+                    projection.steps.push(DependencyStep {
+                        cell: edge.to,
+                        previous: Some((previous, edge.hop)),
+                    });
+                    if cycle {
+                        ordinary_cycle = Some(next);
+                    } else {
+                        reached.insert(state, next);
+                        queue.push_back((next, guarded));
+                    }
+                }
+            }
+            for &to in boundaries {
+                for guarded in [false, true] {
+                    let path = if to == start && !guarded {
+                        ordinary_cycle
+                    } else {
+                        reached.get(&(to, guarded)).copied()
+                    };
+                    if let Some(path) = path {
+                        projection.edges.push(ProjectedDependency {
+                            from: start,
+                            to,
+                            guarded,
+                            path,
+                        });
+                    }
+                }
+            }
+        }
+        projection
     }
 
     /// Validates guard independence and returns each cell's guard depth.
@@ -434,6 +575,57 @@ impl<C: Copy + Eq + Hash, R: Copy + Eq + Hash> DependencyGraph<C, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Preserves both path kinds, nonempty cycles, and deterministic shared witnesses.
+    #[test]
+    fn projection_retains_ordinary_and_guarded_reachability() {
+        let mut graph = DependencyGraph::new([0, 1, 2, 3]);
+        graph.add_dependency(0, 1, DependencyHop::Method('a'));
+        graph.add_dependency(1, 2, DependencyHop::Method('b'));
+        graph.add_guard(0, 2);
+        graph.add_dependency(2, 0, DependencyHop::Method('c'));
+        graph.add_dependency(3, 3, DependencyHop::Method('d'));
+        let projection = graph.project(&[0, 2, 3]);
+        let facts: Vec<_> = projection
+            .edges
+            .iter()
+            .map(|edge| (edge.from, edge.to, edge.guarded))
+            .collect();
+        assert_eq!(
+            facts,
+            [
+                (0, 0, false),
+                (0, 0, true),
+                (0, 2, false),
+                (0, 2, true),
+                (2, 0, false),
+                (2, 0, true),
+                (2, 2, false),
+                (2, 2, true),
+                (3, 3, false),
+            ]
+        );
+        let ordinary = projection
+            .edges
+            .iter()
+            .find(|edge| (edge.from, edge.to, edge.guarded) == (0, 2, false))
+            .unwrap();
+        let mut cursor = ordinary.path;
+        let mut cells = Vec::new();
+        while let Some(step) = projection.steps.get(cursor) {
+            cells.push(step.cell);
+            let Some((previous, hop)) = step.previous else {
+                break;
+            };
+            assert!(previous < cursor);
+            assert!(matches!(hop, DependencyHop::Method(_)));
+            cursor = previous;
+        }
+        assert_eq!(cells, [2, 1, 0]);
+        let empty = DependencyGraph::<_, ()>::new([0]).project(&[0]);
+        assert!(empty.edges.is_empty());
+        assert!(graph.project(&[]).steps.is_empty());
+    }
 
     /// Preserves method cycles, overlap exclusion, and deterministic guard-cycle paths.
     #[test]
