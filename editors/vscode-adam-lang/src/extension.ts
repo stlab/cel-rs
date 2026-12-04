@@ -67,8 +67,10 @@ export async function activate(context: Pick<vscode.ExtensionContext, 'subscript
   const sources = new ModuleSourceLoader(sourceOptions);
   const environment = new EnvironmentLoader(() => ({
     ...sourceOptions(),
-    environment: vscode.workspace.getConfiguration('adam-lang', vscode.workspace.workspaceFolders?.[0]?.uri).get<unknown>('environment', null),
-    workspaceFolderCount: vscode.workspace.workspaceFolders?.length ?? 0,
+    environments: vscode.workspace.workspaceFolders?.length ?
+      vscode.workspace.workspaceFolders.map((folder) =>
+        vscode.workspace.getConfiguration('adam-lang', folder.uri).get<unknown>('environment', null)) :
+      [vscode.workspace.getConfiguration('adam-lang').get<unknown>('environment', null)],
   }));
   /** Loads both current choices and retains their canonical dependencies across failures. */
   const load = () => loadSessionSnapshot(sources, environment);

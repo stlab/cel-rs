@@ -60,9 +60,10 @@ Implementation commit:
 `3fe5ce5acc63c35d1cc99deec39c6e781bab5acb`.
 The initial full gate ran against that exact, clean committed HEAD. The final
 compatibility cleanup adds only an expected-empty-array type annotation in
-`cel-euclid`'s existing test; editor/server implementation files remain identical
-to that tested commit. Final verification retains the initial successful gate
-evidence and reruns the previously blocked checks with the annotation.
+`cel-euclid`'s existing test. That checkpoint preserves editor/server inputs and
+reruns the previously blocked checks with the annotation. The subsequent
+editor-only I1 repair and its validation are recorded next; Rust inputs remain
+unchanged.
 
 Focused RED/GREEN evidence and complete command logs live in the local plan
 workspace, `.superpowers/sdd/2026-12-02-nonexecuting-checking-and-host-metadata/`.
@@ -85,7 +86,7 @@ The combined required gate evidence records these final results:
 | `RUSTDOCFLAGS="-D warnings" cargo doc --lib --no-deps --workspace` | 0 | No rustdoc warnings. |
 | `cargo build -p adam-lsp` | 0 | Built. |
 | Extension `npm run compile` | 0 | Compiled. |
-| Extension `npm test` | 0 | 49 passed; no failures or skipped tests. |
+| Extension `npm test` | 0 | I1 repair rerun: 53 passed; no failures or skipped tests. |
 
 The initial workspace test and clippy runs failed with E0282/E0283 in
 `cel-euclid/src/records.rs:180`. The existing assertion's empty expected array
@@ -132,3 +133,27 @@ The parent task remains open.
 The coordinating controller owns independent scoped review and the final broad
 branch review. Both remain pending; this implementation does not substitute a
 second reviewer, Talos run, or integration decision.
+
+## Task 5 scoped repair round 1
+
+Important finding I1 identified that a bundled first folder concealed an
+application configured only in another folder. The adapter now reads every
+folder's effective environment choice, preserving explicit folder null overrides.
+The shared configuration decision rejects a multi-root session if any effective
+choice selects application metadata, before selecting or reading an artifact.
+All-null bundled sessions remain supported; per-folder application sessions
+remain deferred to [issue #308](https://github.com/stlab/cel-rs/issues/308).
+
+Regressions exercise genuinely distinct folder settings in both orders at
+startup and refresh, including first-folder null, transitions to/from all-null,
+and lower-scope application settings overridden by every folder. The actual
+adapter regression fails before the repair: 51 passed, one failed. After the
+repair, extension `npm run compile` and `npm test` exit 0; all 53 tests pass with
+no failures, skipped tests, or warnings. `cargo fmt --all --check` and
+`git diff --check` also exit 0.
+
+The local `task-5-fix-1-red.log`, `task-5-fix-1-green.log`, and
+`task-5-fix-1-results.json` retain complete outputs and command exits. This
+TypeScript-only repair changes no Rust/full-gate inputs, so prior Rust validation
+remains evidence rather than being rerun. The controller owns exact-diff scoped
+re-review and final branch review.

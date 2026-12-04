@@ -17,6 +17,8 @@ interface ExtensionOptions {
   readonly environment?: unknown;
   readonly folderEnvironment?: unknown;
   readonly workspaceFolderCount?: number;
+  readonly workspaceRoots?: readonly string[];
+  readonly folderEnvironments?: Record<string, unknown>;
   readonly readSource?: (file: string) => Promise<Uint8Array>;
   readonly start?: () => Promise<void>;
   readonly stop?: () => Promise<void>;
@@ -51,17 +53,24 @@ function createExtension(options: ExtensionOptions = {}) {
 
   /** Creates a disposable representing one caller-owned editor registration. */
   const register = () => ({ dispose() {} });
+  /** Resolves distinct effective folder choices, including explicit null overrides. */
+  const effectiveEnvironment = (scope?: { fsPath: string }) => {
+    if (scope && options.folderEnvironments && Object.hasOwn(options.folderEnvironments, scope.fsPath)) {
+      return options.folderEnvironments[scope.fsPath];
+    }
+    return scope && options.folderEnvironment !== undefined ? options.folderEnvironment : options.environment;
+  };
   const host = {
     workspace: {
-      workspaceFolders: options.workspaceRoot === undefined ? undefined :
-        Array.from({ length: options.workspaceFolderCount ?? 1 }, () => ({ uri: { fsPath: options.workspaceRoot } })),
+      workspaceFolders: options.workspaceRoots?.map((fsPath) => ({ uri: { fsPath } })) ??
+        (options.workspaceRoot === undefined ? undefined :
+          Array.from({ length: options.workspaceFolderCount ?? 1 }, () => ({ uri: { fsPath: options.workspaceRoot } }))),
       /** Returns only explicitly configured settings, preserving the caller's fallback. */
-      getConfiguration: (_section: string, scope?: unknown) => ({
+      getConfiguration: (_section: string, scope?: { fsPath: string }) => ({
         get: (name: string, fallback?: unknown) =>
           name === 'serverPath' ? options.configuredPath ?? process.execPath :
             name === 'modules' ? options.modules ?? fallback :
-            name === 'environment' ? (scope && options.folderEnvironment !== undefined ?
-              options.folderEnvironment : options.environment) ?? fallback : fallback,
+            name === 'environment' ? effectiveEnvironment(scope) ?? fallback : fallback,
       }),
       fs: {
         /** Loads the selected source through the case's controlled editor IO boundary. */
@@ -276,6 +285,52 @@ test('multi-root metadata rejection sends a visible failure rather than bundled 
     await extension.activate(extension.context);
     assert.match((extension.state.initial as any).checkingEnvironmentError, /multi-root/);
     assert.ok(extension.errors.some((error) => error.includes('multi-root')));
+  } finally { await closeExtension(extension); }
+});
+
+for (const workspaceRoots of [['/bundled', '/application'], ['/application', '/bundled']]) {
+  /** Rejects any effective application choice at startup and refresh regardless of folder order. */
+  test(`distinct multi-root choices reject application metadata with ${workspaceRoots[0]} first`, async () => {
+    const application = { path: 'environment.json', application: 'host', revision: '1' };
+    const folderEnvironments: Record<string, unknown> = { '/bundled': null, '/application': application };
+    const extension = createExtension({
+      workspaceRoots, environment: application, folderEnvironments,
+      readSource: async () => { assert.fail('multi-root application rejection must not read an artifact'); },
+    });
+    try {
+      await extension.activate(extension.context);
+      assert.match((extension.state.initial as any).checkingEnvironmentError, /multi-root/);
+      assert.equal('checkingEnvironment' in (extension.state.initial as object), false);
+      assert.ok(extension.errors.some((error) => error.includes('multi-root')));
+      let count = extension.notifications.length;
+      folderEnvironments['/application'] = null;
+      extension.events.configuration!({ affectsConfiguration: (key: string) => key === 'adam-lang.environment' });
+      await waitFor(() => extension.notifications.length > count);
+      assert.equal((extension.notifications.at(-1)!.settings as any).checkingEnvironment, null);
+      count = extension.notifications.length;
+      folderEnvironments['/application'] = application;
+      extension.events.configuration!({ affectsConfiguration: (key: string) => key === 'adam-lang.environment' });
+      await waitFor(() => extension.notifications.length > count);
+      const refreshed = extension.notifications.at(-1)!.settings as any;
+      assert.match(refreshed.checkingEnvironmentError, /multi-root/);
+      assert.equal('checkingEnvironment' in refreshed, false);
+      assert.deepEqual(refreshed.moduleSources, []);
+    } finally { await closeExtension(extension); }
+  });
+}
+
+/** Preserves bundled startup when every folder explicitly overrides an application setting with null. */
+test('all-null distinct roots retain bundled startup despite lower-scope application configuration', async () => {
+  const extension = createExtension({
+    workspaceRoots: ['/first', '/second'],
+    environment: { path: 'environment.json', application: 'host', revision: '1' },
+    folderEnvironments: { '/first': null, '/second': null },
+    readSource: async () => { assert.fail('bundled configuration must not read an artifact'); },
+  });
+  try {
+    await extension.activate(extension.context);
+    assert.equal((extension.state.initial as any).checkingEnvironment, null);
+    assert.deepEqual(extension.errors, []);
   } finally { await closeExtension(extension); }
 });
 

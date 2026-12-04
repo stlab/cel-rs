@@ -7,7 +7,7 @@ import { createSnapshotRefresh } from '../src/moduleSources';
 /** Supplies explicit effective configuration and contained IO without a process adapter. */
 function options(environment: unknown = { path: '.adam/environment.json', application: 'host', revision: '1' }): EnvironmentOptions {
   return {
-    environment, workspaceRoot: '/workspace', workspaceFolderCount: 1,
+    environments: [environment], workspaceRoot: '/workspace',
     toUri: (file) => pathToFileURL(file).href,
     realPath: async (file) => file,
     readText: async () => '{"saved":true}',
@@ -58,9 +58,25 @@ test('configuration and containment errors never read an unapproved artifact', a
 });
 
 test('multi-root application sessions fail explicitly but bundled sessions remain supported', async () => {
-  const loader = new EnvironmentLoader(() => ({ ...options(), workspaceFolderCount: 2 }));
+  const loader = new EnvironmentLoader(() => ({ ...options(), environments: [options().environments[0], null] }));
   await assert.rejects(loader.load(), /multi-root/);
-  assert.equal(await new EnvironmentLoader(() => ({ ...options(null), workspaceFolderCount: 2 })).load(), null);
+  assert.equal(await new EnvironmentLoader(() => ({ ...options(null), environments: [null, null] })).load(), null);
+});
+
+/** Rejects an application selected by any effective folder without reading or selecting its artifact. */
+test('all effective folder choices participate in the single-application boundary', async () => {
+  const application = options().environments[0];
+  for (const environments of [[null, application], [application, null], [undefined, application]]) {
+    const loader = new EnvironmentLoader(() => ({
+      ...options(), environments,
+      readText: async () => { assert.fail('unsupported application configuration must not read'); },
+    }));
+    await assert.rejects(loader.load(), /multi-root/);
+  }
+  for (const environments of [[], [null, undefined], [undefined, null]]) {
+    const loader = new EnvironmentLoader(() => ({ ...options(), environments }));
+    assert.equal(await loader.load(), null);
+  }
 });
 
 test('failed resolution and read retain recovery dependencies and retargeting prunes old aliases', async () => {

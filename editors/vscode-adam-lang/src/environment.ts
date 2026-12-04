@@ -1,15 +1,13 @@
 import { errorMessage, ModuleSourceLoader, ModuleSourceOptions, ModuleSourceSnapshot } from './moduleSources';
 
 /**
- * Supplies VS Code's effective environment choice and the module loader's contained IO.
+ * Supplies every effective folder environment choice and the module loader's contained IO.
  * The provider owns configuration precedence; the loader never discovers configuration.
- * Example: { environment: null, workspaceFolderCount: 1, workspaceRoot, toUri, realPath, readText }.
+ * Example: { environments: [null], workspaceRoot, toUri, realPath, readText }.
  */
 export interface EnvironmentOptions extends Omit<ModuleSourceOptions, 'modules'> {
-  /** Contains the effective environment object or null for bundled checking. */
-  readonly environment: unknown;
-  /** Counts the open workspace folders for the single-application session boundary. */
-  readonly workspaceFolderCount: number;
+  /** Contains each folder's effective choice, or the global choice when no folder is open. */
+  readonly environments: readonly unknown[];
   /** Reads the approved target and rejects invalid UTF-8 rather than replacing bytes. */
   readonly readText: (absolutePath: string) => Promise<string>;
 }
@@ -53,14 +51,15 @@ export type SessionSnapshot = ModuleSourceSnapshot & EnvironmentSnapshot;
 
 /**
  * Validates effective configuration without IO or application execution.
- * Rejects unsupported multi-root application sessions and malformed identities.
- * Time/space: O(n) configured string bytes.
- * Example: resolveEnvironmentConfiguration({ ...io, environment: null, workspaceFolderCount: 0 }).
+ * Rejects multiple folder choices if any selects an application, and malformed identities.
+ * All absent/null choices select bundled checking regardless of folder order.
+ * Time/space: O(f + n) for f folder choices and n configured object/string size.
+ * Example: resolveEnvironmentConfiguration({ ...io, environments: [null, null] }).
  */
 export function resolveEnvironmentConfiguration(options: EnvironmentOptions): EnvironmentConfiguration | null {
-  const value = options.environment;
-  if (value === null || value === undefined) return null;
-  if (options.workspaceFolderCount > 1) {
+  const value = options.environments.find((choice) => choice !== null && choice !== undefined);
+  if (value === undefined) return null;
+  if (options.environments.length > 1) {
     throw new Error('adam-lang.environment does not support multi-root application sessions; open one project folder');
   }
   if (!options.workspaceRoot) throw new Error('adam-lang.environment requires an open workspace folder');
@@ -95,7 +94,7 @@ export class EnvironmentLoader {
   /**
    * Reads saved, strictly decoded text after lexical and canonical containment checks.
    * Rejects configuration, containment and IO failures; no failed load becomes bundled success.
-   * Time/space: O(p + t) path/source bytes plus IO.
+   * Time/space: O(f + p + t) folder choices, path/source bytes plus IO.
    * Example: const snapshot = await environment.load().
    */
   async load(): Promise<CheckingEnvironmentSnapshot | null> {
@@ -125,7 +124,7 @@ export class EnvironmentLoader {
 
   /**
    * Converts one validated choice to the shared path loader without inventing file discovery.
-   * Time/space: O(n) configured string bytes.
+   * Time/space: O(f + n) folder choices and configured object/string size.
    */
   private sourceOptions(options: EnvironmentOptions): ModuleSourceOptions {
     const configuration = resolveEnvironmentConfiguration(options);
