@@ -185,7 +185,7 @@ The example's host policy distinguishes these outcomes:
 | `RecordingFailed` | Report the stopped recorder. Keep the newly accepted model, publication, and history. |
 | `Rejected(Input)` or `Rejected(Binding)` | Report the input/configuration problem without automatic reconstruction. |
 | `Rejected(Validation)` or `Rejected(Mutation)` | Report owned source diagnostics, then explicitly call `restore_accepted`. Report restoration errors too. |
-| `Fatal` | Report the owned runtime diagnostic, attempt accepted recovery persistence, then exit nonzero. Never restore, retry, or replace the retired model. |
+| `Fatal` | Report the owned runtime diagnostic and attempt accepted recovery persistence. On desktop, exit nonzero; in a browser, replace the controls with a fatal error and persistence status. Never restore, retry, or replace the retired model. |
 
 A rejected owner transaction preserves accepted views and history but makes live
 inspection unavailable until explicit restoration. After an input error, use
