@@ -13,6 +13,88 @@ use cel_parser::{OpLookup, checking::MetadataAvailability};
 /// Corrupts one wire fact for boundary-validation testing.
 type ArtifactMutation = fn(&mut serde_json::Value);
 
+/// Keeps known declaration and consumer errors after importing partial annotations.
+#[test]
+fn task7_partial_annotations_survive_metadata_import() {
+    let host = application_environment();
+    let text = export_checking_metadata(&host.types, &host.lookup, &identity()).unwrap();
+    let imported = import_checking_metadata(&text, &identity()).unwrap();
+    for availability in [
+        MetadataAvailability::Complete,
+        MetadataAvailability::Unavailable,
+    ] {
+        for (source, findings) in [
+            (
+                "sheet app { cell x: (Missing, bool) = (0, 1); out y := x.1 + 1; }",
+                &["initializer: type mismatch", "`+` is not defined"][..],
+            ),
+            (
+                "sheet app { cell x: [[(Missing, bool)]] = [[(0, 1)]]; }",
+                &["initializer: type mismatch"][..],
+            ),
+            (
+                "sheet app { cell f: Fn((Missing, bool), i32) = |a: i32, b: bool| 1; out x := f(0, 1); }",
+                &["callable argument type mismatch"][..],
+            ),
+        ] {
+            let sheet = AdamAstParser::new().parse_str(source).unwrap();
+            let report = check_sheet_with_environment(&sheet, &imported, availability);
+            for finding in findings {
+                assert!(
+                    report
+                        .diagnostics
+                        .iter()
+                        .any(|e| e.message().contains(finding)),
+                    "{source}: {:?}",
+                    report.diagnostics
+                );
+            }
+            assert_eq!(
+                report
+                    .diagnostics
+                    .iter()
+                    .chain(&report.incomplete)
+                    .filter(|e| e.message().contains("unknown type"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                report
+                    .incomplete
+                    .iter()
+                    .filter(|e| e.message().contains("unknown type"))
+                    .count(),
+                usize::from(availability == MetadataAvailability::Unavailable)
+            );
+            let mut modules = adam_lang::ModuleSet::new();
+            modules
+                .insert_source("app".parse().unwrap(), "partial.adm2", source)
+                .unwrap();
+            let module = adam_lang::check_module_with_environment(
+                &"app".parse().unwrap(),
+                &modules,
+                &imported,
+                availability,
+            );
+            assert_eq!(
+                module.diagnostics.len(),
+                report.diagnostics.len(),
+                "{source}: {:?}",
+                module.diagnostics
+            );
+            assert_eq!(
+                module
+                    .incomplete
+                    .iter()
+                    .filter(|e| e.message.contains("unknown type"))
+                    .count(),
+                usize::from(availability == MetadataAvailability::Unavailable)
+            );
+        }
+    }
+    assert_eq!(host.callback_count(), 0);
+}
+
 /// Returns the fixture's application-owned contract identity.
 fn identity() -> EnvironmentIdentity {
     EnvironmentIdentity {

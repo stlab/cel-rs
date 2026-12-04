@@ -8,6 +8,255 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+/// Supplies a host value with an ordinary registered call operator.
+#[derive(Clone, Default)]
+struct Functor;
+
+/// Registers real executable signatures without invoking callbacks during checking.
+///
+/// - Complexity: O(1), apart from registry initialization.
+fn task7_functor_lookup(calls: &Arc<AtomicUsize>) -> OpLookup {
+    let mut lookup = OpLookup::new();
+    let observed = calls.clone();
+    lookup
+        .register_operation(OperationSignature {
+            name: "functor",
+            operands: vec![],
+            result: ResolvedLeafType::leaf::<Functor>("Functor").unwrap().into(),
+            emit: Box::new(move |segment, _| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                segment.op0(|| Functor);
+                Ok(())
+            }),
+        })
+        .unwrap();
+    let observed = calls.clone();
+    lookup
+        .register_operation(OperationSignature {
+            name: "()",
+            operands: vec![
+                ResolvedLeafType::leaf::<Functor>("Functor").unwrap().into(),
+                ResolvedLeafType::leaf::<i32>("i32").unwrap().into(),
+            ],
+            result: ResolvedLeafType::leaf::<i32>("i32").unwrap().into(),
+            emit: Box::new(move |segment, _| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                segment.op2(|_: Functor, value: i32| value)
+            }),
+        })
+        .unwrap();
+    lookup
+}
+
+/// Registers collisions that distinguish marker dispatch from ordinary and closure calls.
+///
+/// - Complexity: O(1), apart from registry initialization.
+fn task7_precedence_lookup(calls: &Arc<AtomicUsize>) -> OpLookup {
+    /// Marks a named function with competing ordinary call signatures.
+    #[derive(Clone)]
+    struct Marker;
+    let mut lookup = OpLookup::new();
+    lookup.register_function("marked", Marker).unwrap();
+    let integer = ResolvedLeafType::leaf::<i32>("i32").unwrap();
+    let boolean = ResolvedLeafType::leaf::<bool>("bool").unwrap();
+    let observed = calls.clone();
+    lookup
+        .register_operation(OperationSignature {
+            name: "marked",
+            operands: vec![integer.clone().into()],
+            result: boolean.clone().into(),
+            emit: Box::new(move |segment, _| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                segment.op1(|_: i32| true)
+            }),
+        })
+        .unwrap();
+    for operand in [integer.clone(), boolean.clone()] {
+        let is_integer = operand == integer;
+        let observed = calls.clone();
+        lookup
+            .register_operation(OperationSignature {
+                name: "()",
+                operands: vec![
+                    ResolvedLeafType::leaf::<Marker>("Marker").unwrap().into(),
+                    operand.into(),
+                ],
+                result: integer.clone().into(),
+                emit: Box::new(move |segment, _| {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    if is_integer {
+                        segment.op2(|_: Marker, x: i32| x)
+                    } else {
+                        segment.op2(|_: Marker, _: bool| 1i32)
+                    }
+                }),
+            })
+            .unwrap();
+    }
+    let closure = cel_parser::CELParser::new(OpLookup::new())
+        .parse_type_expr_str("Fn((i32,), i32)")
+        .unwrap()
+        .resolve(cel_parser::builtin_type_resolver().as_ref())
+        .unwrap();
+    let observed = calls.clone();
+    lookup
+        .register_operation(OperationSignature {
+            name: "()",
+            operands: vec![closure, integer.into()],
+            result: boolean.into(),
+            emit: Box::new(move |segment, _| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                segment.op2_repr::<cel_runtime::FnOf<
+                    cel_runtime::Cons<cel_runtime::Leaf<i32>, cel_runtime::Nil>,
+                    cel_runtime::Leaf<i32>,
+                >, cel_runtime::Leaf<i32>, cel_runtime::Leaf<bool>, _>(
+                    |_, _| true
+                )
+            }),
+        })
+        .unwrap();
+    lookup
+}
+
+/// Preserves executable marker priority and ordinary-call priority over structural closure calls.
+#[test]
+fn task7_call_dispatch_precedence_matches_compiler() {
+    use adam_lang::checking::metadata::{
+        EnvironmentIdentity, export_checking_metadata, import_checking_metadata,
+    };
+    use cel_parser::checking::MetadataAvailability;
+    for (expression, accepted) in [
+        ("marked(7)", true),
+        ("marked(true)", false),
+        ("marked()", false),
+        ("marked(1, 2)", false),
+        ("(|x: i32| x)(7)", true),
+        ("(|x: i32| x)(true)", false),
+        ("(|x: bool| x)(true)", true),
+        ("(|x: bool| x)()", false),
+    ] {
+        let source = format!("sheet app {{ cell x: bool = {expression}; }}");
+        let runtime = AdamParser::new(
+            TypeRegistry::new(),
+            task7_precedence_lookup(&Arc::new(AtomicUsize::new(0))),
+        )
+        .parse_str(&source);
+        assert_eq!(runtime.is_ok(), accepted, "{source}: {:?}", runtime.err());
+        let sheet = AdamAstParser::new().parse_str(&source).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let types = TypeRegistry::new();
+        let lookup = task7_precedence_lookup(&calls);
+        let diagnostics = check_sheet(&sheet, &types, &lookup);
+        assert_eq!(
+            diagnostics.is_empty(),
+            accepted,
+            "{source}: {diagnostics:?}"
+        );
+        let identity = EnvironmentIdentity {
+            application: "task7-precedence".into(),
+            revision: "1".into(),
+        };
+        let text = export_checking_metadata(&types, &lookup, &identity).unwrap();
+        let imported = import_checking_metadata(&text, &identity).unwrap();
+        let report = adam_lang::check_sheet_with_environment(
+            &sheet,
+            &imported,
+            MetadataAvailability::Complete,
+        );
+        assert_eq!(
+            report.diagnostics.is_empty(),
+            accepted,
+            "{source}: {:?}",
+            report.diagnostics
+        );
+        assert!(report.incomplete.is_empty());
+        let mut modules = ModuleSet::new();
+        modules
+            .insert_source("app".parse().unwrap(), "precedence.adm2", &source)
+            .unwrap();
+        let report = adam_lang::check_module_with_environment(
+            &"app".parse().unwrap(),
+            &modules,
+            &imported,
+            MetadataAvailability::Complete,
+        );
+        assert_eq!(
+            report.diagnostics.is_empty(),
+            accepted,
+            "{source}: {:?}",
+            report.diagnostics
+        );
+        assert!(report.incomplete.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// Matches executable ordinary calls through sheet, module and imported checking.
+#[test]
+fn task7_registered_call_runtime_sheet_module_import_parity() {
+    use adam_lang::checking::metadata::{
+        EnvironmentIdentity, export_checking_metadata, import_checking_metadata,
+    };
+    use adam_lang::{check_module_with_environment, check_sheet_with_environment};
+    use cel_parser::checking::MetadataAvailability;
+    for (expression, accepted) in [
+        ("functor(7)", true),
+        ("functor(true)", false),
+        ("functor()", false),
+        ("functor(1, 2)", false),
+        ("(|x: i32| x)(7)", true),
+        ("(|x: i32| x)(true)", false),
+        ("(|x: i32| x)()", false),
+    ] {
+        let source = format!("sheet app {{ out x := {expression}; }}");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let lookup = task7_functor_lookup(&calls);
+        let types = TypeRegistry::new();
+        let sheet = AdamAstParser::new().parse_str(&source).unwrap();
+        let identity = EnvironmentIdentity {
+            application: "task7".into(),
+            revision: "1".into(),
+        };
+        let text = export_checking_metadata(&types, &lookup, &identity).unwrap();
+        let imported = import_checking_metadata(&text, &identity).unwrap();
+        let environment = adam_lang::checking_environment(&types, &lookup).unwrap();
+        let mut modules = ModuleSet::new();
+        modules
+            .insert_source("app".parse().unwrap(), "app.adm2", &source)
+            .unwrap();
+        let runtime = AdamParser::new(
+            TypeRegistry::new(),
+            task7_functor_lookup(&Arc::new(AtomicUsize::new(0))),
+        )
+        .parse_str(&source);
+        assert_eq!(runtime.is_ok(), accepted, "{source}: {:?}", runtime.err());
+        for env in [&environment, &imported] {
+            let report = check_sheet_with_environment(&sheet, env, MetadataAvailability::Complete);
+            assert_eq!(
+                report.diagnostics.is_empty(),
+                accepted,
+                "{source}: {:?}",
+                report.diagnostics
+            );
+            assert!(report.incomplete.is_empty());
+            let report = check_module_with_environment(
+                &"app".parse().unwrap(),
+                &modules,
+                env,
+                MetadataAvailability::Complete,
+            );
+            assert_eq!(
+                report.diagnostics.is_empty(),
+                accepted,
+                "{source}: {:?}",
+                report.diagnostics
+            );
+            assert!(report.incomplete.is_empty());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
 /// Builds a compact depth-30 doubling DAG with a nonempty leaf.
 ///
 /// - Complexity: O(L) time and storage for the returned source length L.

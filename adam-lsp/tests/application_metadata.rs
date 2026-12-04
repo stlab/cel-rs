@@ -126,6 +126,57 @@ impl Session {
     }
 }
 
+/// Publishes known annotation sibling errors independently of missing metadata.
+#[test]
+fn task7_partial_annotations_reach_lsp_diagnostics() {
+    for environment in [Value::Null, artifact()] {
+        let authoritative = !environment.is_null();
+        let session = Session::new(json!({"checkingEnvironment":environment}));
+        for (uri, source) in [
+            (
+                "file:///partial.adm2",
+                "sheet app { cell x: (Missing, bool) = (0, 1); out y := x.1 + 1; }",
+            ),
+            (
+                "file:///array.adm2",
+                "sheet app { cell x: [[(Missing, bool)]] = [[(0, 1)]]; }",
+            ),
+            (
+                "file:///callable.adm2",
+                "sheet app { cell f: Fn((Missing, bool), i32) = |a: i32, b: bool| 1; out x := f(0, 1); }",
+            ),
+        ] {
+            session.open(uri, source);
+        }
+        let output = session.publications();
+        for uri in [
+            "file:///partial.adm2",
+            "file:///array.adm2",
+            "file:///callable.adm2",
+        ] {
+            let diagnostics = &output[uri].diagnostics;
+            assert!(
+                diagnostics.iter().any(|d| d.message.contains("mismatch")
+                    && d.severity == Some(lsp_types::DiagnosticSeverity::ERROR)),
+                "{diagnostics:?}"
+            );
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|d| d.message.contains("unknown type")
+                        && d.severity
+                            == Some(if authoritative {
+                                lsp_types::DiagnosticSeverity::ERROR
+                            } else {
+                                lsp_types::DiagnosticSeverity::WARNING
+                            })),
+                "{diagnostics:?}"
+            );
+        }
+        session.finish();
+    }
+}
+
 /// Publishes independent result and recovered-body errors under both metadata policies.
 #[test]
 fn partial_typing_and_recovered_bodies_reach_transport_diagnostics() {

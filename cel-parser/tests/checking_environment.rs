@@ -22,6 +22,138 @@ struct Second;
 #[derive(Clone)]
 struct Function;
 
+/// Visits every generic argument and distinguishes invalid syntax from unavailable leaves.
+#[test]
+fn task7_independent_annotation_findings_do_not_short_circuit() {
+    let env = CheckingBuilder::new().finish().unwrap();
+    let annotation = cel_parser::CELParser::new(OpLookup::new())
+        .parse_type_expr_str("Opaque(Missing, Fn(i32, Absent), Other)")
+        .unwrap();
+    for availability in [
+        MetadataAvailability::Complete,
+        MetadataAvailability::Unavailable,
+    ] {
+        let report = env.check_annotation(&annotation, availability);
+        assert_eq!(report.value, Ty::Any);
+        assert_eq!(
+            report.diagnostics.len(),
+            if availability == MetadataAvailability::Complete {
+                4
+            } else {
+                1
+            },
+            "{:?}",
+            report.diagnostics,
+        );
+        assert_eq!(
+            report.incomplete.len(),
+            if availability == MetadataAvailability::Unavailable {
+                3
+            } else {
+                0
+            },
+        );
+    }
+}
+
+/// Retains annotation structure and all independently unresolved leaves.
+#[test]
+fn task7_partial_annotations_preserve_siblings_and_consumers() {
+    let env = CheckingBuilder::new().finish().unwrap();
+    for availability in [
+        MetadataAvailability::Complete,
+        MetadataAvailability::Unavailable,
+    ] {
+        let annotation = cel_parser::CELParser::new(OpLookup::new())
+            .parse_type_expr_str("([Missing], Fn((Other, bool), [Absent]))")
+            .unwrap();
+        assert!(
+            annotation
+                .resolve(cel_parser::builtin_type_resolver().as_ref())
+                .is_err()
+        );
+        let report = env.check_annotation(&annotation, availability);
+        assert_eq!(
+            report.value,
+            Ty::Tuple(vec![
+                Ty::Array(Box::new(Ty::Any)),
+                Ty::Callable(
+                    vec![Ty::Any, Ty::Bool],
+                    Box::new(Ty::Array(Box::new(Ty::Any)))
+                )
+            ])
+        );
+        assert_eq!(
+            report.diagnostics.len(),
+            if availability == MetadataAvailability::Complete {
+                3
+            } else {
+                0
+            }
+        );
+        assert_eq!(
+            report.incomplete.len(),
+            if availability == MetadataAvailability::Unavailable {
+                3
+            } else {
+                0
+            }
+        );
+        for (source, finding) in [
+            (
+                "(|x: (Missing, bool)| x.1 + 1i32)((0i32, true))",
+                "`+` is not defined",
+            ),
+            (
+                "(|x: [[(Missing, bool)]]| x)([[(0i32, 1i32)]])",
+                "callable argument type mismatch",
+            ),
+            (
+                "(|f: Fn((Missing, bool), i32)| f(0i32, 1i32))(|a: i32, b: bool| 1i32)",
+                "callable argument type mismatch",
+            ),
+            (
+                "[(0i32, 1i32)]: [(Missing, bool)]",
+                "array elements must match",
+            ),
+        ] {
+            let expr = Parser::<AstContext>::new(OpLookup::new())
+                .parse_str_ast(source)
+                .unwrap_or_else(|error| panic!("{source}: {error:?}"));
+            let report = check_expr_with_environment(&expr, &|_| None, &env, availability);
+            assert!(
+                report
+                    .diagnostics
+                    .iter()
+                    .any(|e| e.message().contains(finding)),
+                "{source}: {:?}",
+                report.diagnostics
+            );
+            assert_eq!(
+                report
+                    .diagnostics
+                    .iter()
+                    .chain(&report.incomplete)
+                    .filter(|e| e.message().contains("unknown type"))
+                    .count(),
+                1,
+                "{source}: {:?}",
+                report.diagnostics
+            );
+            let (_, legacy) = cel_parser::ty::check_expr_with_type_resolver(
+                &expr,
+                &|_| Ty::Any,
+                cel_parser::builtin_type_resolver().as_ref(),
+                &OpLookup::new(),
+            );
+            assert!(
+                legacy.iter().any(|e| e.message().contains(finding)),
+                "{source}: {legacy:?}"
+            );
+        }
+    }
+}
+
 /// Separates sound partial result shapes from validity and metadata completeness.
 #[test]
 fn partial_result_shapes_do_not_certify_expression_validity() {

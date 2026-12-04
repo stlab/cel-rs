@@ -139,7 +139,7 @@ impl Ty {
     /// Returns whether this type contains an unresolved leaf.
     ///
     /// - Complexity: O(n) in recursive type nodes.
-    fn contains_any(&self) -> bool {
+    pub(crate) fn contains_any(&self) -> bool {
         match self {
             Ty::Any => true,
             Ty::Array(element) => element.contains_any(),
@@ -556,12 +556,14 @@ pub fn check_expr_with_type_resolver(
         })
     };
     let annotation = |ty: &TypeExpr| {
-        ty.resolve(resolve_type).map(|resolved| {
-            crate::checking::bind(
-                resolved_type_to_element_ty(&resolved),
-                &bindings,
-                &environment,
-            )
+        crate::checking::resolve_partial_annotation(ty, &|ty| {
+            ty.resolve(resolve_type).map(|resolved| {
+                crate::checking::bind(
+                    resolved_type_to_element_ty(&resolved),
+                    &bindings,
+                    &environment,
+                )
+            })
         })
     };
     let (ty, diagnostics) = check_semantic_expr(expr, &resolve, &annotation, &environment);
@@ -580,11 +582,15 @@ pub fn check_expr_with_type_resolver(
 
 /// Checks one expression recursively against borrowed semantic contracts.
 ///
+/// Function markers dispatch only to their named operation. Other calls try
+/// registered `()` signatures with the callee first, then structural callable
+/// parameters. Annotation findings retain independently known shapes.
+///
 /// - Complexity: Matches [`check_expr_with_type_resolver`], excluding projection.
 pub(crate) fn check_semantic_expr(
     expr: &Expr,
     resolve_ident: &dyn Fn(&str) -> Option<Ty>,
-    resolve_type: &dyn Fn(&TypeExpr) -> crate::Result<Ty>,
+    resolve_type: &dyn Fn(&TypeExpr) -> (Ty, Vec<ParseError>),
     lookup: &CheckingEnvironment,
 ) -> (Ty, Vec<ParseError>) {
     match expr {
@@ -697,17 +703,28 @@ pub(crate) fn check_semantic_expr(
         Expr::Apply { callee, args, span } => {
             let (callee_ty, mut diagnostics) =
                 check_semantic_expr(callee, resolve_ident, resolve_type, lookup);
-            let mut types = Vec::with_capacity(args.len());
+            let mut types = Vec::with_capacity(args.len() + 1);
+            types.push(callee_ty);
             for arg in args {
                 let (ty, errors) = check_semantic_expr(arg, resolve_ident, resolve_type, lookup);
                 types.push(ty);
                 diagnostics.extend(errors);
             }
+            let callee_ty = &types[0];
+            if let Some(name) = lookup.registered_function_name(callee_ty) {
+                let ty =
+                    registered_operation_ty(name, &types[1..], *span, lookup, &mut diagnostics);
+                return (ty.unwrap_or(Ty::Any), diagnostics);
+            }
+            if let Some(ty) = matching_registered_type("()", &types, lookup) {
+                return (ty, diagnostics);
+            }
+            let callee_ty = std::mem::replace(&mut types[0], Ty::Any);
             if let Ty::Callable(parameters, result) = callee_ty {
-                if parameters.len() == types.len()
+                if parameters.len() == args.len()
                     && parameters
                         .iter()
-                        .zip(&types)
+                        .zip(&types[1..])
                         .all(|(a, b)| a.unifies_with(b))
                 {
                     return (*result, diagnostics);
@@ -717,21 +734,12 @@ pub(crate) fn check_semantic_expr(
                     span.start,
                     span.end,
                 ));
-            } else {
-                let function_name = lookup.registered_function_name(&callee_ty);
-                if let Some(name) = function_name
-                    && let Some(ty) =
-                        registered_operation_ty(name, &types, *span, lookup, &mut diagnostics)
-                {
-                    return (ty, diagnostics);
-                }
-                if function_name.is_none() && callee_ty != Ty::Any {
-                    diagnostics.push(ParseError::new_range(
-                        "value is not callable",
-                        span.start,
-                        span.end,
-                    ));
-                }
+            } else if callee_ty != Ty::Any {
+                diagnostics.push(ParseError::new_range(
+                    "value is not callable",
+                    span.start,
+                    span.end,
+                ));
             }
             (Ty::Any, diagnostics)
         }
@@ -847,12 +855,10 @@ pub(crate) fn check_semantic_expr(
             let mut annotation_errors = crate::ast::closure_parameter_diagnostics(params);
             let parameters: Vec<_> = params
                 .iter()
-                .map(|p| match resolve_type(&p.type_expr) {
-                    Ok(resolved) => resolved,
-                    Err(error) => {
-                        annotation_errors.push(error);
-                        Ty::Any
-                    }
+                .map(|p| {
+                    let (resolved, errors) = resolve_type(&p.type_expr);
+                    annotation_errors.extend(errors);
+                    resolved
                 })
                 .collect();
             let resolve_with_params = |name: &str| -> Option<Ty> {
@@ -893,7 +899,7 @@ fn check_array(
     type_annotation: Option<&TypeExpr>,
     annotation_span: Option<ExprSpan>,
     resolve_ident: &dyn Fn(&str) -> Option<Ty>,
-    resolve_type: &dyn Fn(&TypeExpr) -> crate::Result<Ty>,
+    resolve_type: &dyn Fn(&TypeExpr) -> (Ty, Vec<ParseError>),
     lookup: &CheckingEnvironment,
 ) -> (Ty, Vec<ParseError>) {
     let mut diagnostics = Vec::new();
@@ -953,25 +959,22 @@ fn check_array(
     (declared_ty, diagnostics)
 }
 
-/// Resolves one array annotation to both its recursive descriptor tree and its best-effort `Ty`.
+/// Resolves an array annotation, retaining partial element shapes and all findings.
 ///
-/// # Errors
-///
-/// Returns one diagnostic when the annotation names an unknown type, does not name a complete
-/// array type.
+/// Adds a definite diagnostic if the annotation is known not to name an array.
 ///
 /// - Complexity: O(n) in the annotation tree plus resolver and descriptor-copying costs.
 fn check_array_annotation(
     type_annotation: &TypeExpr,
     annotation_span: Option<ExprSpan>,
-    resolve_type: &dyn Fn(&TypeExpr) -> crate::Result<Ty>,
+    resolve_type: &dyn Fn(&TypeExpr) -> (Ty, Vec<ParseError>),
 ) -> (Option<Ty>, Ty, Vec<ParseError>) {
-    let resolved = match resolve_type(type_annotation) {
-        Ok(resolved) => resolved,
-        Err(err) => return (None, Ty::Array(Box::new(Ty::Any)), vec![err]),
-    };
+    let (resolved, mut diagnostics) = resolve_type(type_annotation);
+    if resolved == Ty::Any {
+        return (None, Ty::Array(Box::new(Ty::Any)), diagnostics);
+    }
     if matches!(resolved, Ty::Array(_)) {
-        (Some(resolved.clone()), resolved, Vec::new())
+        (Some(resolved.clone()), resolved, diagnostics)
     } else {
         let span = annotation_span.unwrap_or_else(|| type_annotation.span());
         let error = ParseError::new_range(
@@ -982,7 +985,8 @@ fn check_array_annotation(
             span.start,
             span.end,
         );
-        (Some(resolved), Ty::Array(Box::new(Ty::Any)), vec![error])
+        diagnostics.push(error);
+        (Some(resolved), Ty::Array(Box::new(Ty::Any)), diagnostics)
     }
 }
 
@@ -1020,7 +1024,7 @@ fn check_op(
     operands: &[Expr],
     span: ExprSpan,
     resolve_ident: &dyn Fn(&str) -> Option<Ty>,
-    resolve_type: &dyn Fn(&TypeExpr) -> crate::Result<Ty>,
+    resolve_type: &dyn Fn(&TypeExpr) -> (Ty, Vec<ParseError>),
     lookup: &CheckingEnvironment,
 ) -> (Ty, Vec<ParseError>) {
     let mut diagnostics = Vec::new();
@@ -1179,7 +1183,7 @@ fn check_cast(
     type_name: &str,
     span: ExprSpan,
     resolve_ident: &dyn Fn(&str) -> Option<Ty>,
-    resolve_type: &dyn Fn(&TypeExpr) -> crate::Result<Ty>,
+    resolve_type: &dyn Fn(&TypeExpr) -> (Ty, Vec<ParseError>),
     lookup: &CheckingEnvironment,
 ) -> (Ty, Vec<ParseError>) {
     let (expr_ty, mut diagnostics) = check_semantic_expr(expr, resolve_ident, resolve_type, lookup);
@@ -1214,7 +1218,7 @@ fn check_logical(
     rhs: &Expr,
     span: ExprSpan,
     resolve_ident: &dyn Fn(&str) -> Option<Ty>,
-    resolve_type: &dyn Fn(&TypeExpr) -> crate::Result<Ty>,
+    resolve_type: &dyn Fn(&TypeExpr) -> (Ty, Vec<ParseError>),
     lookup: &CheckingEnvironment,
 ) -> (Ty, Vec<ParseError>) {
     let (lhs_ty, mut diagnostics) = check_semantic_expr(lhs, resolve_ident, resolve_type, lookup);

@@ -448,8 +448,10 @@ impl CheckingEnvironment {
     /// Checks an annotation without constructing runtime descriptors.
     ///
     /// Missing host types follow `availability`; invalid language type syntax
-    /// remains a definite diagnostic.
-    /// - Complexity: O(n + b) for annotation nodes n and formatted name bytes b.
+    /// remains a definite diagnostic. Unresolved leaves become `Any` without
+    /// erasing tuple, array, or callable siblings. Every independent finding is retained.
+    /// - Complexity: O(n * (r + t)) for n annotation nodes, worst-case strict
+    ///   resolution cost r and returned type area t.
     ///
     /// # Examples
     /// ```
@@ -459,32 +461,27 @@ impl CheckingEnvironment {
     ///     .parse_type_expr_str("i32").unwrap();
     /// assert_eq!(environment.check_annotation(&ty, MetadataAvailability::Complete).value,
     ///     cel_parser::Ty::I32);
+    /// let ty = cel_parser::CELParser::new(cel_parser::OpLookup::new())
+    ///     .parse_type_expr_str("(Missing, bool)").unwrap();
+    /// let report = environment.check_annotation(&ty, MetadataAvailability::Unavailable);
+    /// assert_eq!(report.value,
+    ///     cel_parser::Ty::Tuple(vec![cel_parser::Ty::Any, cel_parser::Ty::Bool]));
+    /// assert!(report.diagnostics.is_empty());
+    /// assert_eq!(report.incomplete.len(), 1);
     /// ```
     pub fn check_annotation(
         &self,
         expr: &TypeExpr,
         availability: MetadataAvailability,
     ) -> CheckingReport<Ty> {
-        match self.resolve_annotation(expr) {
-            Ok(value) => CheckingReport {
-                value,
-                diagnostics: vec![],
-                incomplete: vec![],
-            },
-            Err(error)
-                if availability == MetadataAvailability::Unavailable && is_missing(&error) =>
-            {
-                CheckingReport {
-                    value: Ty::Any,
-                    diagnostics: vec![],
-                    incomplete: vec![error],
-                }
-            }
-            Err(error) => CheckingReport {
-                value: Ty::Any,
-                diagnostics: vec![error],
-                incomplete: vec![],
-            },
+        let (value, errors) = resolve_partial_annotation(expr, &|ty| self.resolve_annotation(ty));
+        let (incomplete, diagnostics) = errors.into_iter().partition(|error| {
+            availability == MetadataAvailability::Unavailable && is_missing(error)
+        });
+        CheckingReport {
+            value,
+            diagnostics,
+            incomplete,
         }
     }
 
@@ -510,7 +507,10 @@ impl CheckingEnvironment {
             .map(String::as_str)
     }
 
-    /// Resolves structural annotations without constructing runtime descriptors.
+    /// Resolves complete structural annotations without constructing runtime descriptors.
+    ///
+    /// # Errors
+    /// Returns the first unresolved or invalid type; never substitutes `Any`.
     ///
     /// - Complexity: O(n + b) for annotation nodes n and formatted name bytes b.
     pub(crate) fn resolve_annotation(&self, expr: &TypeExpr) -> Result<Ty, ParseError> {
@@ -1512,7 +1512,7 @@ pub fn check_expr_with_environment(
     let (value, errors) = crate::ty::check_semantic_expr(
         expr,
         resolve_ident,
-        &|ty| environment.resolve_annotation(ty),
+        &|ty| resolve_partial_annotation(ty, &|ty| environment.resolve_annotation(ty)),
         environment,
     );
     let (incomplete, diagnostics) = errors
@@ -1522,6 +1522,75 @@ pub fn check_expr_with_environment(
         value,
         diagnostics,
         incomplete,
+    }
+}
+
+/// Resolves annotation shapes, replacing only unresolved subtrees with `Any`.
+///
+/// Accumulates independent leaf and malformed-callable findings. Nominal generic
+/// applications remain unresolved if an argument is unresolved; they never become
+/// complete nominal types containing `Any`. `resolve` requires complete types.
+///
+/// - Complexity: O(n * (r + t)) time and result storage for n annotation nodes,
+///   worst-case strict resolver cost r and returned type area t; O(n) traversal stack.
+pub(crate) fn resolve_partial_annotation(
+    expr: &TypeExpr,
+    resolve: &dyn Fn(&TypeExpr) -> crate::Result<Ty>,
+) -> (Ty, Vec<ParseError>) {
+    let mut errors = Vec::new();
+    let value = partial_annotation_type(expr, resolve, &mut errors);
+    (value, errors)
+}
+
+/// Retains annotation shape and appends each independent finding once.
+///
+/// - Complexity: Matches [`resolve_partial_annotation`], excluding its result tuple.
+fn partial_annotation_type(
+    expr: &TypeExpr,
+    resolve: &dyn Fn(&TypeExpr) -> crate::Result<Ty>,
+    errors: &mut Vec<ParseError>,
+) -> Ty {
+    let mut child = |expr: &TypeExpr| partial_annotation_type(expr, resolve, errors);
+    match expr {
+        TypeExpr::Array { element, .. } => Ty::Array(Box::new(child(element))),
+        TypeExpr::Tuple { elements, .. } => Ty::Tuple(elements.iter().map(&mut child).collect()),
+        TypeExpr::Named { name, args, span } if name == "Fn" => {
+            if let [parameters, result] = args.as_slice() {
+                let parameters = child(parameters);
+                let result = child(result);
+                if let Ty::Tuple(parameters) = parameters {
+                    return Ty::Callable(parameters, Box::new(result));
+                }
+            } else {
+                args.iter().for_each(|arg| {
+                    child(arg);
+                });
+            }
+            errors.push(ParseError::new_range(
+                "Fn requires a parameter tuple and result type",
+                span.start,
+                span.end,
+            ));
+            Ty::Any
+        }
+        TypeExpr::Named { args, .. } => {
+            let mut complete = true;
+            // Visit every argument to retain independent annotation findings.
+            for arg in args {
+                complete &= !child(arg).contains_any();
+            }
+            if !complete {
+                Ty::Any
+            } else {
+                match resolve(expr) {
+                    Ok(ty) => ty,
+                    Err(error) => {
+                        errors.push(error);
+                        Ty::Any
+                    }
+                }
+            }
+        }
     }
 }
 
