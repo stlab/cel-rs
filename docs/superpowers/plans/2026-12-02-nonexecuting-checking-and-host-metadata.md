@@ -348,3 +348,128 @@ Run `cargo fmt --all` before each commit and include the required Copilot traile
 Before any PR publication, follow `pr-open`, including its exact-head local
 Talos review and verified GitHub publication. Do not merge without a separate
 user request.
+
+## PR #310 repair plan
+
+The approved design's "PR #310 repair addendum" governs this extension.
+The initial Talos review of `d69630a` accepted five findings. This plan repairs
+them without a resource-limit acceptance boundary.
+
+### Repair constraints and review focus
+
+Keep callback-free checking, source-specialization predicates, nominal identity,
+private-cell isolation, and runtime-only solvability unchanged. Do not change
+syntax, metadata schema, or extension configuration. Use the existing isolated
+`issues/239-274` worktree and harness-default subagent model settings.
+
+Pin these failure classes with contract-derived tests:
+
+- Shared nonempty DAGs must not multiply work by expanded occurrence count.
+- Outer conditionals must retain dependencies on deeply nested private writes.
+- Formal aliases and source flags must not share incompatible specializations.
+- Registered ordinary `()` calls must match executable dispatch precedence.
+- Unresolved annotation leaves must not erase known sibling/consumer errors.
+
+### Task 6: Repair composition with reusable structural summaries
+
+**Files:**
+- Modify: `adam-lang/src/module/checking.rs`.
+- Create: `adam-lang/src/module/checking/structure.rs`.
+- Modify if projection support is needed: `adam-rs/src/dependency.rs`.
+- Test: `adam-lang/tests/nonexecuting_checking.rs`,
+  `adam-lang/tests/module_analysis.rs`, and `adam-lsp/tests/modules.rs`.
+
+**Interfaces:**
+- Consume the existing private `Plan`, `Body`, `Kind`, and `Method` facts.
+- Preserve `validate_plans(plans: &mut [Plan<'_>], report: &mut ModuleCheckingReport)`
+  at existing call sites.
+- Preserve the unresolved-source local-check path's
+  `validate_graph(id: usize, plans: &[Plan<'_>], report: &mut ModuleCheckingReport)`
+  behavior by routing it through the same summary builder.
+- Keep summary/cache/witness representation private. The implementer chooses its
+  exact types; public `check_module*` and report interfaces do not change.
+
+- [ ] Add failing public-contract regressions for a depth-30 doubling DAG with
+  a nonempty private-cell leaf and a formal-only method leaf. Assert complete
+  acceptance, then add a definite invalid guard case to prevent a skipped-check
+  implementation from passing.
+- [ ] Run the new focused tests with `cargo test -p adam-lang --test
+  nonexecuting_checking <test_name>` against the old implementation. For a stall,
+  use a bounded subprocess, terminate only its exact PID, and retain the timeout
+  evidence; do not hang the test runner indefinitely.
+- [ ] Replace occurrence expansion with iterative cached specialization
+  summaries. Preserve ordinary and guard-bearing boundary reachability, internal
+  failures, synthetic write entries, source pruning, and compact provenance as
+  the approved design specifies. Put graph-composition code in `structure.rs`.
+- [ ] Add focused cases for cross-use/private identity, nested private writes
+  under outer conditionals, specialization changes, read/write overlap, legal
+  ordinary cycles, illegal guard cycles, native includes, and deterministic
+  representative source/use labels. Reuse existing cases where they already
+  assert these contracts.
+- [ ] Run `cargo test -p adam-rs -p adam-lang -p adam-lsp`, inspect all exits and
+  warnings, and run focused Clippy on changed crates. Record RED/GREEN evidence.
+- [ ] Format, self-review the scoped diff, and commit. Run a fresh scoped review
+  against the approved addendum before advancing; repair in-scope findings.
+
+### Task 7: Restore call and partial-annotation semantics
+
+**Files:**
+- Modify: `cel-parser/src/ty.rs`, `cel-parser/src/checking.rs`.
+- Test: `cel-parser/tests/checking_environment.rs`,
+  `adam-lang/tests/nonexecuting_checking.rs`,
+  `adam-lang/tests/checking_metadata.rs`,
+  `adam-lsp/tests/application_metadata.rs`.
+
+**Interfaces:**
+- Keep the existing public environment/checking APIs. Add partial annotation
+  resolution inside checking, without weakening strict concrete-type resolution.
+- Consult retained operation signatures with `"()"` and callee-first operands,
+  following executable registered/function-marker/closure dispatch precedence.
+- Return partially known tuple/array/callable types with leaf-local findings;
+  preserve availability/error classification through existing reports.
+
+- [ ] Add a host `Functor` regression registering `functor: () -> Functor` and
+  `(): (Functor, i32) -> i32`. Assert runtime acceptance and matching sheet,
+  module, and exported/imported-environment results. Add wrong-operand rejection
+  and existing function-marker/closure precedence cases.
+- [ ] Add tuple, nested array, and callable annotations with unresolved leaves.
+  Assert definite sibling/consumer errors survive in authoritative and
+  unavailable modes, with unresolved leaves classified appropriately.
+- [ ] Run the selected new tests for RED using the repository's Cargo selectors;
+  verify behavioral assertion failures rather than compilation failures.
+- [ ] Implement registered-call dispatch and partial annotation shape retention,
+  keeping one static checker and accumulating independent diagnostics.
+- [ ] Rerun the same tests for GREEN, then run `cargo test -p cel-parser -p
+  adam-lang -p adam-lsp` and focused Clippy. Record actual test counts and exits.
+- [ ] Format, self-review, commit, and obtain a fresh scoped review. Fix findings
+  in the same scope before advancing.
+
+### Task 8: Correct documentation and publish the repaired snapshot
+
+**Files:**
+- Modify: `adam-lsp/README.md`.
+- Modify: the tracked `.scout/memory/` page named
+  `module-checking-selects-registered-source-identity-and-checks-the-whole-collection.md`.
+- Update: this plan, the approved design if implementation details require
+  clarification, and the dated handoff.
+
+**Interfaces:**
+- Document actual `OpLookup::register_record(RecordSchema)`.
+- Describe callback-free expression/structural checking, summary complexity,
+  representative diagnostics, and unchanged runtime solvability boundaries.
+
+- [ ] Verify and correct the README API name and tracked knowledge claims and
+  source anchors against the repaired implementation.
+- [ ] Update the handoff with all five dispositions, design approval,
+  specialization/work dimensions, diagnostic deduplication, and actual test
+  evidence. Include any uncommitted Scout memory changes in the commit.
+- [ ] Run every command in "Full validation gate" and both extension commands,
+  preserving outputs and warning review. Format before committing.
+- [ ] Commit and verify a clean unchanged head. Push under the existing
+  authorization, reply to repaired findings, and resolve their review threads.
+- [ ] Run the required complete local Talos persona/challenge review at the
+  pushed head against actual `main`. Publish and fetch back its review and
+  inline anchors. Repair any new verified in-scope findings; do not substitute
+  previous reviews or hosted bots.
+- [ ] Reconcile all Doing IDs. Keep the parent open until every repair,
+  validation, handoff, and publication deliverable is verified.

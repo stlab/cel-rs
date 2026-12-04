@@ -369,3 +369,138 @@ this unreleased API.
 The builder may split delivery into dependency-ordered commits. That does not
 defer the shared checker, source/module parity, export, configuration, tests, or
 documentation required to close these issues.
+
+## PR #310 repair addendum: reusable structural summaries
+
+Status: approach and detailed design approved by the maintainer.
+
+This addendum guides library maintainers who replace occurrence expansion in
+the structural checker. Talos reproduced exponential work for compact, nonempty
+component inclusion DAGs. A roughly one-kilobyte source can block synchronous
+LSP processing. Checking must remain complete without allocating the graph of
+every transitive component occurrence.
+
+### Approaches and scope
+
+The maintainer selected reusable structural summaries rather than a checking-work
+limit that returns incomplete results. A limit contains the stall but adds an
+acceptance boundary for otherwise supported input. Continuing full occurrence
+expansion preserves the defect. Summaries preserve the structural answers while
+sharing work across equivalent component uses.
+
+This repair also restores registered call-operator parity, preserves partially
+known annotation shapes, and corrects the two documentation findings. It does
+not change syntax, runtime model instantiation, host metadata format, runtime
+solvability checks, or the approved nonexecution boundary.
+
+### Semantic summary
+
+Check each component specialization once. Its cache key includes the definition,
+formal source flags, and any formal-alias equivalence needed by supported native
+bindings. Resolve aliases before applying the existing whole-method source
+pruning and read/write-overlap rules. Do not equate specializations solely by
+definition or by the names of actual cells.
+
+A summary exposes formal boundary cells and a synthetic written-cell entry.
+The synthetic entry reaches every cell written by a surviving method, including
+private cells in nested uses. It is an analysis device, not a model cell. It
+lets a containing conditional guard the child's writes without exposing or
+enumerating private descendants.
+
+For each pair of exposed entries, retain both kinds of nonempty reachability
+when they exist:
+
+- A path containing only ordinary method edges.
+- A path containing at least one guard edge.
+
+Retain an internal guard-cycle result and incomplete-prerequisite state as
+separate facts. Ordinary method-only cycles remain legal. A cycle that contains
+a guard remains invalid, including a self-guard and a cycle assembled from
+several component summaries.
+
+To compose a parent, build its local graph from authored cells and direct uses.
+Substitute each child's formal entries with the actual cells. Represent each
+direct use's synthetic write entry separately and connect the parent's write
+entry to it. A conditional adds guard edges to direct method outputs and to
+the write entries of its child uses. These write-entry edges do not create
+paths from model cells unless the corresponding authored guard introduces one.
+Filters retain their existing candidate-placeholder exclusion.
+
+Analyze this local graph, then project its reachability to the parent's exposed
+entries. Eliminate child-private vertices only after retaining their effects on
+boundary reachability and internal guard cycles. Reusing the same summary for
+two uses shares immutable facts, not private model-cell identity. In particular,
+do not merge two occurrences merely because they share a definition.
+
+Use the shared `adam-rs` guard-dependency semantics rather than introducing a
+different definition of an illegal cycle. Add only the projection support that
+composition requires; runtime `Sheet` behavior remains unchanged.
+
+### Work, storage, and diagnostics
+
+Schedule summary construction iteratively in dependency order. Repeated
+equivalent uses reuse the cached result. Work depends on distinct reachable
+specializations and their compact local graphs, not on the number of expanded
+occurrences. Source and alias specializations can themselves be numerous;
+document that dimension rather than promising unconditional linear complexity.
+Reachability uses established graph traversal over the two states "no guard"
+and "contains a guard"; do not enumerate paths.
+
+Store provenance as shared witness structure. Materialize a deterministic
+representative explanation using authored source/use sites and the original
+guard. Do not materialize exponentially repeated paths or diagnostic copies.
+Deduplicate repeated authored labels and equivalent specialization findings.
+Reports preserve an actionable defining location and representative invocation
+chain, rather than promising one diagnostic for every expanded occurrence.
+The underlying shared graph API retains its existing deterministic shortest-path
+contract; the composed checker need not reproduce an expanded graph's diagnostic
+multiplicity or shortest path.
+
+Failed prerequisites must still produce incomplete status, and independently
+decidable body errors must survive. No resource-exhaustion shortcut may claim
+successful complete checking. No application callback becomes available to the
+summary builder.
+
+### Related semantic repairs
+
+Ordinary calls consult complete registered `()` signatures with the callee as
+operand zero. Preserve the executable compiler's precedence among registered
+function markers, ordinary call operators, and structural callables. Exercise
+the same accepted and rejected inputs through runtime compilation, sheet/module
+checking, and an exported/imported checking environment.
+
+Annotation resolution retains tuple, array, and callable structure after an
+unresolved leaf. Replace only that leaf with `Any`, accumulate independent
+annotation findings, and continue checking known siblings and consumers. Keep
+the distinction between unavailable metadata and an authoritative unknown type.
+Do not change strict resolution APIs that require a complete concrete type
+unless their callers also adopt an explicit partial-resolution contract.
+
+Correct the README's `register_record_schema` reference to `register_record`.
+Update tracked module-checking knowledge and source anchors to describe
+callback-free expression checking and static guard-cycle validation, while
+retaining runtime whole-graph solvability as a separate responsibility.
+
+### Acceptance and validation
+
+Derive regression tests from the public checking contracts:
+
+- A deep, shared nonempty component DAG completes with the same structural
+  verdict, both with private cells and with formal-only method bodies.
+- Separate uses preserve private-cell isolation; actual bindings preserve
+  cross-instance guard cycles, source specialization, read/write overlap,
+  conditional write frontiers, native includes, and imported source labels.
+- Nested private writes under an outer conditional participate in guard-cycle
+  detection even when they do not appear in the child's formal interface.
+- Ordinary cycles remain legal, and direct, nested, and cross-component guard
+  cycles remain invalid. Repeated invalid uses have bounded diagnostic output
+  with original authored and representative use provenance.
+- Registered ordinary call operators have runtime/checker/import parity.
+- Missing tuple, array, and callable annotation leaves do not suppress known
+  sibling or consumer errors, in complete and unavailable-metadata modes.
+
+Keep the existing small composition tests as semantic cross-checks. Add focused
+RED/GREEN regressions, then run related graph/checker/LSP suites. Before pushing,
+rerun the complete documented local gate at the repaired head. Update the
+handoff and PR, reply to and resolve verified repaired findings, and publish
+the required Talos review of the new pushed snapshot.
