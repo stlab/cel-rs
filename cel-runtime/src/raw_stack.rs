@@ -244,6 +244,8 @@ impl RawStack {
         if result.is_ok() {
             guard.armed = false;
         }
+        // Keep the result local until cleanup finishes, so unwinding drops it.
+        drop(guard);
         result
     }
 
@@ -1175,6 +1177,43 @@ mod tests {
         assert_eq!(stack.depth(), depth);
         drop(stack);
         assert_eq!(*drops.borrow(), [3, 2, 1]);
+    }
+
+    /// Drops the callback error when suffix cleanup panics.
+    #[test]
+    fn scoped_cleanup_panic_drops_callback_error() {
+        /// Records destruction of an owned callback error.
+        #[derive(Debug)]
+        struct TrackedError(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+        impl std::fmt::Display for TrackedError {
+            /// Formats the callback error.
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("callback error")
+            }
+        }
+
+        impl std::error::Error for TrackedError {}
+
+        impl Drop for TrackedError {
+            /// Records that the callback error was destroyed.
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let error_dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let drops = Rc::new(RefCell::new(Vec::new()));
+        let mut stack = RawStack::with_base_alignment(align_of::<Tracked>());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: anyhow::Result<()> = stack.with_unwind(0, 0, |stack| {
+                track(stack, &drops, 1, true);
+                Err(anyhow::Error::new(TrackedError(error_dropped.clone())))
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(*drops.borrow(), [1]);
+        assert!(error_dropped.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     /// Transfers a pushed scalar back to its caller without changing its value.

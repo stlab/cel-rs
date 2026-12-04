@@ -121,5 +121,10 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev
 
-    - name: Run workspace tests with LeakSanitizer
-      run: cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --workspace
+    # Dioxus 0.7.10 retains allocations that LeakSanitizer reports as leaks.
+    # https://github.com/DioxusLabs/dioxus/issues/6190
+    # Restore these packages when their tests pass without exclusions.
+    - name: Run workspace LeakSanitizer tests except Dioxus UI packages
+      run: >-
+        cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --workspace
+        --exclude adam-lang-book-live --exclude adam-web-ui --exclude begin --exclude ez-adam
