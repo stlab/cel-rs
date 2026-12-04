@@ -2,11 +2,47 @@
 
 This handoff records the #239/#274 implementation for the coordinating reviewer.
 The [approved design](specs/2026-12-02-nonexecuting-checking-and-host-metadata-design.md)
-defines its acceptance boundaries. All five implementation tasks and the final
-review repair are complete on `issues/239-274`. No issue closure, pull request
-publication, or merge is implied.
+defines its acceptance boundaries. The implementation and approved repair
+extension live on `issues/239-274` in
+[PR #310](https://github.com/stlab/cel-rs/pull/310). The PR records the latest
+pushed SHA, full-gate results, and published review status. Nothing here
+authorizes a merge or implies issue closure.
 
-## Final status
+## Repair checkpoint
+
+The initial published Talos review of `d69630a` accepted five findings. The
+maintainer approved reusable structural summaries instead of a checking-work
+cap, then approved the detailed design addendum and repair plan:
+
+| Finding | Repair and evidence |
+| --- | --- |
+| Exponential component expansion | `4922186` caches source-specialized structural summaries. Independent scoped review passes with no findings; 1,409 covering tests, Clippy, and strict docs pass. Separate private-cell and formal-only baseline probes time out; repaired depth-30 fixtures pass, including invalid guard cases. |
+| Missing registered call operators | `5820077` follows runtime marker, ordinary `()`, then structural-callable precedence. Runtime/sheet/module/import parity and nonexecution regressions pass. |
+| Lost partial annotation diagnostics | `5820077` retains compound shapes and known siblings, replacing only unresolved leaves with `Any`. Nested tuple/array/callable and consumer regressions preserve independent errors in complete and unavailable-metadata modes. |
+| Invalid README API | The host guide names the actual `OpLookup::register_record` API. |
+| Stale tracked checking knowledge | The module-checking knowledge page describes callback-free checking, static guard independence, summary composition, and current source anchors. |
+
+Task 7's independent scoped review passes with no findings; its final covering
+run passes 1,712 tests plus focused Clippy, strict docs, and formatting. These
+are scoped repair results, not a claim that the full pre-push gate ran at those
+commits. Require the complete documented gate and a published Talos review at
+the repaired pushed head before treating publication as complete; consult
+PR #310 for those exact-head results.
+
+Summaries preserve ordinary and guard-bearing reachability, private-cell
+isolation, source pruning, and nested conditional write frontiers. Their costs
+depend on distinct specializations, boundary size, and compact local graphs,
+not the number of expanded occurrences. Supported binding APIs reject aliased
+actuals. Shared witness structure gives deterministic representative authored
+and invocation labels without expanding repeated paths or diagnostic copies.
+The shared runtime graph keeps its deterministic shortest-path behavior;
+composed diagnostics need not reproduce the expanded graph's shortest path or
+diagnostic multiplicity.
+
+The remaining sections preserve the original implementation and validation
+history; their earlier completion statements describe their named snapshots.
+
+## Original implementation review
 
 The whole-branch review covered all 61 changed paths through `e3346b5` and
 identified I1, I2, and M1, described in the final repair section. Commit
@@ -22,10 +58,9 @@ results retain the applicability described in the final repair section.
 Indexed transitive impact and affected-test certification remain unknown;
 source/diff review and executed repository checks support this result.
 
-The remaining decision is whether to publish a pull request, merge locally,
-or retain the branch. This document-only completion checkpoint changes no
-tested implementation or dependency inputs. The sections below preserve the
-implementation and validation history.
+The maintainer subsequently chose PR publication. The repair checkpoint above
+supersedes this snapshot's integration status and its statement that no finding
+remained open.
 
 ## Completed scope
 

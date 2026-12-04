@@ -4,6 +4,14 @@
 type, and structural diagnostics over the Language Server Protocol (LSP).
 It checks source text; it doesn't construct models or execute application code.
 
+Structural checking reuses source-specialized component summaries instead of
+expanding every transitive use. Each use retains independent private cells;
+summaries preserve dependencies through nested private writes and distinguish
+ordinary relationship cycles from invalid guard cycles. Repeated equivalent
+failures produce a deterministic representative source/use explanation rather
+than one diagnostic for every expanded occurrence. Work depends on distinct
+source specializations and their compact boundary graphs, not expanded use count.
+
 Build the server from the repository root:
 
 ```bash
@@ -19,7 +27,7 @@ Register your application's types and aliases in `adam_lang::TypeRegistry`,
 and its operations, functions, and records in `cel_parser::OpLookup`. Install
 every optional library your application uses before exporting. Use complete
 persistent registrations, such as `register_function` and
-`register_record_schema`, rather than callback-only scopes.
+`register_record`, rather than callback-only scopes.
 
 Call `adam_lang::checking::metadata::export_checking_metadata` explicitly from
 your host after registration. Supply an `EnvironmentIdentity` with your

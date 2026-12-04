@@ -7,17 +7,24 @@ last_accessed: 2026-10-27T02:09:16Z
 last_reinforced: 2026-10-27T02:09:16Z
 access_count: 1
 sources:
-  - "adam-lang/src/module/analysis.rs:20-64"
-  - "adam-lang/src/module/analysis.rs:241-265"
-  - "adam-lang/tests/module_analysis.rs:133-233"
+  - "adam-lang/src/module/checking.rs:50-81"
+  - "adam-lang/src/module/checking.rs:350-353"
+  - "adam-lang/src/module/checking/structure.rs:18-54"
+  - "adam-lang/src/module/checking/structure.rs:482-507"
 tags: ["parameterized-sheets", "module-checking", "source-identity", "ownership", "nonexecution"]
 tier: knowledge
 ---
 
 # Module checking selects registered source identity and checks the whole collection
 
-The parameterized-sheet checker takes `check_module(&ModulePath, &ModuleSet, &TypeRegistry, &OpLookup)`, not an unassociated `ast::Module`: the registered collection owns the unique AST/source identity. A valid selected path checks every registered definition, including unrelated unused definitions; unknown selection produces a source-free diagnostic. Static analysis emits/checks retained expressions but never executes host defaults, initializers, methods, filters, requirements, or match expressions. Actual whole-graph planning and guard-independence validation remain construction-time; analysis success is not a solvability guarantee. The borrowed checked plans must be transferred to owning immutable recipes before capturing them in repeatable `'static` factories; never retain references into a consumed ModuleSet or clone live execution state.
+The parameterized-sheet checker takes `check_module(&ModulePath, &ModuleSet, &TypeRegistry, &OpLookup)`, not an unassociated `ast::Module`: the registered collection owns the unique AST/source identity. A valid selected path checks every registered definition, including unrelated unused definitions; unknown selection produces a source-free diagnostic.
 
-Evidence: `adam-lang/src/module/analysis.rs:20-64` public contract and entry; `adam-lang/src/module/analysis.rs:241-265` borrowed Checked representation and analyzer; `adam-lang/tests/module_analysis.rs:133-233` nonexecution tests with positive callback controls. Design rationale: a path-selected checker avoids guessing which registered source an external AST replaces.
+Checking projects runtime registrations into a data-only environment and checks expressions without executable emission. It never invokes host defaults, constructors, emitters, initializers, methods, filters, requirements, match expressions, or template factories. Imported environments use the same semantic checker. Missing metadata preserves independently decidable diagnostics and marks incomplete checking explicitly.
+
+Structural checking validates guard independence statically through the shared `adam-rs` dependency graph. It caches each definition/source-mask specialization, projects ordinary and guard-bearing boundary reachability, and retains nested private-write effects through synthetic write entries. Distinct uses do not share private model-cell identities. Equivalent failures have deterministic representative definition/use labels rather than exponentially duplicated occurrence diagnostics. Work depends on distinct specializations and compact local graphs; different source masks can still increase the specialization count. Whole-graph solvability, value-dependent checks, and callback success remain runtime responsibilities.
+
+Runtime compilation remains separate: borrowed checked plans must become owning immutable recipes before repeatable `'static` factories capture them. Do not retain references into a consumed `ModuleSet` or clone live execution state.
+
+Evidence: `adam-lang/src/module/checking.rs:50-81` public entry and data-only projection; `adam-lang/src/module/checking.rs:350-353` collection validation; `adam-lang/src/module/checking/structure.rs:18-54` specialization and summary facts; `adam-lang/src/module/checking/structure.rs:482-507` shared cache validation. Design rationale: a path-selected checker avoids guessing which registered source an external AST replaces.
 
 Related: [[issue-29-means-typed-parameterized-sheet-composition-not-equation-inference.md|Parameterized-sheet design]] defines composition semantics. [[lsp-isolates-dependency-groups-before-whole-collection-module-checks.md|LSP dependency isolation]] scopes collections for diagnostics. [[conditional-construction-errors-need-native-identity-context-to-retain-the-failed-child-source.md|Conditional construction provenance]] covers failures deferred until instantiation.
