@@ -22,6 +22,46 @@ struct Second;
 #[derive(Clone)]
 struct Function;
 
+/// Separates sound partial result shapes from validity and metadata completeness.
+#[test]
+fn partial_result_shapes_do_not_certify_expression_validity() {
+    let environment = CheckingBuilder::new().finish().unwrap();
+    for availability in [
+        MetadataAvailability::Complete,
+        MetadataAvailability::Unavailable,
+    ] {
+        for (source, expected) in [
+            ("missing && true", Ty::Bool),
+            ("missing as bool", Ty::Bool),
+            ("(missing, true)", Ty::Tuple(vec![Ty::Any, Ty::Bool])),
+            ("1 + true", Ty::Any),
+            ("(1 + true, false)", Ty::Tuple(vec![Ty::Any, Ty::Bool])),
+        ] {
+            let expr = Parser::<AstContext>::new(OpLookup::new())
+                .parse_str_ast(source)
+                .unwrap();
+            let report = check_expr_with_environment(&expr, &|_| None, &environment, availability);
+            assert_eq!(report.value, expected, "{source}");
+            if source.contains("missing") && availability == MetadataAvailability::Unavailable {
+                assert!(
+                    report.diagnostics.is_empty(),
+                    "{source}: {:?}",
+                    report.diagnostics
+                );
+                assert_eq!(report.incomplete.len(), 1);
+            } else {
+                assert_eq!(
+                    report.diagnostics.len(),
+                    1,
+                    "{source}: {:?}",
+                    report.diagnostics
+                );
+                assert!(report.incomplete.is_empty());
+            }
+        }
+    }
+}
+
 /// Checks a parsed source against an owned catalog.
 fn check(
     source: &str,

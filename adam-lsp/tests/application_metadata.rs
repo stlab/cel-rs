@@ -126,6 +126,77 @@ impl Session {
     }
 }
 
+/// Publishes independent result and recovered-body errors under both metadata policies.
+#[test]
+fn partial_typing_and_recovered_bodies_reach_transport_diagnostics() {
+    for environment in [Value::Null, artifact()] {
+        let authoritative = !environment.is_null();
+        let rejected = "use absent::thing; sheet app { cell x: i32 = true; cell y malformed; }";
+        let session = Session::new(json!({"checkingEnvironment":environment,"moduleSources":[
+            {"path":"app","uri":"file:///registered.adm2","text":rejected},
+            {"path":"consumer","uri":"file:///consumer.adm2","text":"use app::app; sheet consumer { cell x: i32 = false; }"}
+        ]}));
+        for (uri, text) in [
+            (
+                "file:///logical.adm2",
+                "sheet app { cell x: i32 = missing && true; }",
+            ),
+            (
+                "file:///cast.adm2",
+                "sheet app { cell x: i32 = missing as bool; }",
+            ),
+            (
+                "file:///multiple.adm2",
+                "sheet app { cell x: i32 = true; cell y malformed; } sheet other {}",
+            ),
+            ("file:///import.adm2", rejected),
+        ] {
+            session.open(uri, text);
+        }
+        let output = session.publications();
+        for uri in [
+            "file:///registered.adm2",
+            "file:///consumer.adm2",
+            "file:///logical.adm2",
+            "file:///cast.adm2",
+            "file:///multiple.adm2",
+            "file:///import.adm2",
+        ] {
+            let diagnostics = &output[uri].diagnostics;
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|d| d.message.contains("type mismatch")
+                        && d.severity == Some(lsp_types::DiagnosticSeverity::ERROR)),
+                "{uri}: {diagnostics:?}"
+            );
+            if !authoritative || !(uri.contains("logical") || uri.contains("cast")) {
+                assert!(
+                    diagnostics.iter().any(|d| d.message.contains("incomplete")
+                        && d.severity == Some(lsp_types::DiagnosticSeverity::WARNING)),
+                    "{uri}: {diagnostics:?}"
+                );
+            }
+            if uri.contains("logical") || uri.contains("cast") {
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|d| d.message.contains("unknown name `missing`")),
+                    "{uri}: {diagnostics:?}"
+                );
+            } else if !uri.contains("consumer") {
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|d| d.message.contains("expected `:`")),
+                    "{uri}: {diagnostics:?}"
+                );
+            }
+        }
+        session.finish();
+    }
+}
+
 /// Shares authoritative imports across registered and unregistered sources without library merging.
 #[test]
 fn session_environment_is_authoritative_for_all_sources() {

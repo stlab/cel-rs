@@ -134,6 +134,16 @@ fn checking_never_invokes_application_callbacks() {
     let mut modules = ModuleSet::new();
     modules.insert_source(path, "app.adm2", source).unwrap();
     assert!(check_module(&"app".parse().unwrap(), &modules, &types, &lookup,).is_empty());
+    let environment = adam_lang::checking_environment(&types, &lookup).unwrap();
+    let recovered = format!("use absent::thing; {source} sheet malformed {{ cell x broken; }}");
+    let owner = adam_lang::SourceMap::new().insert("actual.adm2", &recovered);
+    let report = adam_lang::check_recovered_source_with_environment(
+        &owner,
+        &environment,
+        cel_parser::checking::MetadataAvailability::Complete,
+    );
+    assert_eq!(report.diagnostics.len(), 1, "{:?}", report.diagnostics);
+    assert!(!report.incomplete.is_empty());
     assert_eq!(
         emitted.load(Ordering::Relaxed),
         0,
@@ -181,6 +191,107 @@ fn conditional_expression_results_retain_independent_errors() {
         let sheet = AdamAstParser::new().parse_str(&source).unwrap();
         let errors = check_sheet(&sheet, &TypeRegistry::new(), &OpLookup::new());
         assert_eq!(errors.len(), 2, "{source}: {errors:?}");
+    }
+}
+
+/// Preserves Boolean logical results through both checkers after an operand fails.
+#[test]
+fn independently_known_results_survive_failed_operands() {
+    for expression in ["missing && true", "missing || false"] {
+        let source = format!("sheet app {{ cell x: i32 = {expression}; }}");
+        assert_independent_findings(&source, &[("type mismatch", expression)], true);
+    }
+}
+
+/// Preserves a cast's declared result through both checkers after its source fails.
+#[test]
+fn independently_known_cast_results_survive_failed_operands() {
+    assert_independent_findings(
+        "sheet app { cell x: i32 = missing as bool; }",
+        &[("type mismatch", "missing as bool")],
+        true,
+    );
+}
+
+/// Preserves known logical and cast results inside disjoint contextual result shapes.
+#[test]
+fn nested_known_results_survive_failed_operands() {
+    for (source, expected) in [
+        (
+            "sheet app { cell x: (i32, i32) = (missing && true, 0); }",
+            vec![("type mismatch", "missing && true")],
+        ),
+        (
+            "sheet app { cell x: i32 = if true { missing as bool } else { false }; }",
+            vec![
+                ("type mismatch", "missing as bool"),
+                ("type mismatch", "false"),
+            ],
+        ),
+    ] {
+        assert_independent_findings(source, &expected, true);
+    }
+}
+
+/// Suppresses contextual cascades when an invalid operation has no sound result.
+#[test]
+fn invalid_operations_do_not_invent_contextual_results() {
+    let source = "sheet app { cell x: bool = 1 + true; }";
+    let sheet = AdamAstParser::new().parse_str(source).unwrap();
+    let errors = check_sheet(&sheet, &TypeRegistry::new(), &OpLookup::new());
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].message().contains("not defined"));
+    let mut modules = ModuleSet::new();
+    modules
+        .insert_source("app".parse().unwrap(), "app.adm2", source)
+        .unwrap();
+    let errors = check_module(
+        &"app".parse().unwrap(),
+        &modules,
+        &TypeRegistry::new(),
+        &OpLookup::new(),
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].message.contains("not defined"));
+}
+
+/// Retains syntax, independent semantics, and genuine ownership without resolving imports.
+#[test]
+fn recovered_source_checks_bodies_without_certifying_composition() {
+    use adam_lang::{SourceMap, check_recovered_source_with_environment, checking_environment};
+    use cel_parser::checking::MetadataAvailability;
+    let source = "use absent::thing; sheet component(a: i32) { cell x: i32 = true; cell y malformed; relationship thing(a: a); } sheet other {}";
+    let owner = SourceMap::new().insert("file:///actual.adm2", source);
+    let environment = checking_environment(&TypeRegistry::new(), &OpLookup::new()).unwrap();
+    for availability in [
+        MetadataAvailability::Complete,
+        MetadataAvailability::Unavailable,
+    ] {
+        let report = check_recovered_source_with_environment(&owner, &environment, availability);
+        assert_eq!(report.diagnostics.len(), 2, "{:?}", report.diagnostics);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("expected `:`"))
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("type mismatch"))
+        );
+        assert!(!report.incomplete.is_empty());
+        for finding in report.diagnostics.iter().chain(&report.incomplete) {
+            for label in &finding.labels {
+                let location = label
+                    .location
+                    .as_ref()
+                    .expect("recovery retains source ownership");
+                assert_eq!(location.source, owner);
+                assert_eq!(location.source.text(), source);
+            }
+        }
     }
 }
 
@@ -326,26 +437,26 @@ fn assert_independent_findings(source: &str, expected: &[(&str, &str)], missing:
                 standalone
                     .incomplete
                     .iter()
-                    .any(|e| e.message().contains("Missing"))
+                    .any(|e| e.message().contains("unknown"))
             );
             assert!(
                 module
                     .incomplete
                     .iter()
-                    .any(|e| e.message.contains("Missing"))
+                    .any(|e| e.message.contains("unknown"))
             );
         } else if missing {
             assert!(
                 standalone
                     .diagnostics
                     .iter()
-                    .any(|e| e.message().contains("Missing"))
+                    .any(|e| e.message().contains("unknown"))
             );
             assert!(
                 module
                     .diagnostics
                     .iter()
-                    .any(|e| e.message.contains("Missing"))
+                    .any(|e| e.message.contains("unknown"))
             );
         } else {
             assert!(!standalone.incomplete.is_empty());

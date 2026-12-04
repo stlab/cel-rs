@@ -17,7 +17,10 @@ pub(crate) mod checking;
 pub(crate) mod compile;
 mod resolve;
 
-pub use checking::{ModuleCheckingReport, check_module, check_module_with_environment};
+pub use checking::{
+    ModuleCheckingReport, check_module, check_module_with_environment,
+    check_recovered_source_with_environment,
+};
 pub use compile::{CompiledModules, ModuleCompiler, PreparedRoot, RootCell};
 
 use std::{collections::HashMap, fmt, str::FromStr};

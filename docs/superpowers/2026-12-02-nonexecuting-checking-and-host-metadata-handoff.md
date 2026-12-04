@@ -157,3 +157,71 @@ The local `task-5-fix-1-red.log`, `task-5-fix-1-green.log`, and
 TypeScript-only repair changes no Rust/full-gate inputs, so prior Rust validation
 remains evidence rather than being rerun. The controller owns exact-diff scoped
 re-review and final branch review.
+
+## Consolidated final-review repair: I1, I2, and M1
+
+The final review of `e3346b52a2062698fb95a5679aec07111c67911a`
+identified two diagnostic-retention failures and one complexity-contract error.
+One implementer addressed all three in this repair wave.
+
+- Adam now uses the shared CEL checker's inferred partial result independently
+  of expression validity and metadata completeness. Unknown logical operands and
+  cast sources no longer erase their known Boolean result. Invalid operations
+  still infer `Any`, so they do not invent contextual errors. Tuple, conditional,
+  and requirement regressions retain independent errors and authored ranges.
+- The public `check_recovered_source_with_environment` API checks recovered
+  bodies with their genuine immutable source owner. It shares the existing
+  unresolved-definition checker, leaves imports and component uses unresolved,
+  and always reports incomplete composition. Source-only module diagnostics and
+  rejected registered-source revisions use this fallback. They retain syntax
+  errors, independent initializer errors, and surrounding document diagnostics
+  without installing dummy modules or certifying composed structure.
+- `CheckingBuilder::register_type` and `register_range` now account for retained
+  type metadata, including alias entries and name bytes, plus incoming names.
+  Their algorithms are unchanged.
+
+The same partial-shape rule also retains the independently decidable array-versus-
+scalar initializer mismatch when an array has an invalid element annotation.
+The existing assertion now checks both errors; CEL's established array inference
+semantics are unchanged. Existing recovery assertions now also check the required
+incomplete warning.
+
+The exact logical/cast and module-recovery regressions fail before the repairs.
+Final validation records these results:
+
+| Command | Exit | Result |
+| --- | --- | --- |
+| `cargo test -p cel-parser -p adam-lang -p adam-lsp` | 0 | 1,698 passed; zero failed or ignored. |
+| `cargo clippy -p cel-parser -p adam-lang -p adam-lsp --all-targets -- -D warnings` | 0 | No warnings. |
+| `RUSTDOCFLAGS="-D warnings" cargo doc --lib --no-deps --workspace` | 0 | No rustdoc warnings. |
+| `cargo test --workspace` | 0 | 3,625 passed; zero failed; one intentional subprocess-helper ignore. Includes 625 passing doctests. |
+| `cargo clippy --workspace --exclude begin --all-targets -- -D warnings` | 0 | Passed. |
+| `cargo build --workspace` | 0 | Built. |
+| `cargo fmt --all -- --check` and `git diff --check` | 0 | Passed. |
+
+Only Cargo's previously permitted macOS `block v0.1.6` future-incompatibility
+notice appears in workspace commands. No compiler or rustdoc warning remains.
+The workspace test and workspace Clippy commands each ran once after the final
+Rust changes stabilized.
+
+The earlier full-gate and extension results remain history, not rerun claims.
+The desktop application sources, feature/build configuration, manifests,
+lockfiles, and extension files have no repair diff. Retain the four specialized
+`begin`/`ez-adam` Clippy results from `task-5-gate-results.json`, and the extension
+compile/53-test results from `task-5-fix-1-results.json`. Fresh workspace
+build/test/Clippy cover the changed Rust dependency path; the workspace test also
+executes all current doctests, so a separate doc-test-only rerun is unnecessary.
+The in-memory LSP transport regression covers both bundled and authoritative
+imported metadata, registered-source rejection, dependents, and loose documents.
+
+The local plan workspace contains `final-fix-report.md`, complete RED/GREEN and
+validation logs, exact tested input identities, and the self-reviewed repair
+diff. Scout discovery verified the initial baseline; final repair review uses
+native source/diff evidence. Final indexed impact and affected-test analyses
+remain unknown.
+
+Repair Doing ID: `ca1616764f8044ddac3cf196d78f5207`, linked to coordinating
+session `39ba0da8-5339-49e3-b02b-2101775f4e22`. The report records its final
+commit and completion checkpoint. The controller's single scoped final-fix
+re-review remains pending; this repair does not approve the branch or complete
+the parent task.

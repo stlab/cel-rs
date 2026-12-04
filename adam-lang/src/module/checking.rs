@@ -128,6 +128,88 @@ pub fn check_module_with_environment(
     )
 }
 
+/// Checks recovered source bodies without resolving or certifying component composition.
+///
+/// Retains every recovered syntax error and independently decidable body error.
+/// Imports and component uses remain unresolved; the report always marks composition
+/// incomplete. Every label retains the supplied immutable source owner. No runtime
+/// lowering, value construction, or host callback participates in checking.
+///
+/// - Complexity: Module parsing and expression checking plus retained source diagnostics;
+///   no composed dependency expansion.
+///
+/// # Examples
+/// ```
+/// use adam_lang::{SourceMap, check_recovered_source_with_environment};
+/// use cel_parser::checking::{CheckingBuilder, MetadataAvailability};
+/// let source = SourceMap::new().insert("app.adm2",
+///     "sheet app { cell x: i32 = true; cell y malformed; }");
+/// let environment = CheckingBuilder::new().finish().unwrap();
+/// let report = check_recovered_source_with_environment(
+///     &source, &environment, MetadataAvailability::Complete);
+/// assert_eq!(report.diagnostics.len(), 2);
+/// assert!(!report.incomplete.is_empty());
+/// ```
+pub fn check_recovered_source_with_environment(
+    source: &SourceId,
+    environment: &CheckingEnvironment,
+    availability: MetadataAvailability,
+) -> ModuleCheckingReport {
+    let mut report = ModuleCheckingReport {
+        diagnostics: Vec::new(),
+        incomplete: vec![source_error(
+            source,
+            SourceSpan::new(1, 0, 1, 0),
+            "incomplete checking: source installation failed; component resolution and composed dependency checks are unavailable",
+        )],
+    };
+    match AdamAstParser::new().parse_module_str(source.text()) {
+        Ok(module) => {
+            report
+                .diagnostics
+                .extend(module.errors.iter().map(|error| parse_error(source, error)));
+            for item in &module.items {
+                if let ast::ModuleItem::Sheet(sheet) = item {
+                    check_unresolved_sheet(sheet, source, environment, availability, &mut report);
+                }
+            }
+        }
+        Err(error) => report.diagnostics.push(parse_error(source, &error)),
+    }
+    report
+}
+
+/// Checks one definition's independent bodies without guessing component bindings.
+///
+/// - Complexity: Annotation and expression checking plus symbolic local body storage.
+fn check_unresolved_sheet<'a>(
+    sheet: &'a ast::Sheet,
+    owner: &SourceId,
+    environment: &CheckingEnvironment,
+    availability: MetadataAvailability,
+    report: &mut ModuleCheckingReport,
+) -> Plan<'a> {
+    let mut plan = Plan::new(label(owner, sheet.name_span, &sheet.name));
+    let mut spans = Vec::new();
+    let mut checker = Checker {
+        environment,
+        availability,
+        owner,
+        report,
+        plan: &mut plan,
+        spans: &mut spans,
+        resolution_failed: true,
+    };
+    for formal in sheet.parameters.iter().flatten() {
+        let ty = checker.annotation(&formal.type_name);
+        checker.declare(&formal.name, ty, Kind::Parameter, formal.name_span);
+    }
+    for item in &sheet.items {
+        checker.item(item, &[], &[], &mut 0);
+    }
+    plan
+}
+
 /// Checks parsed and explicitly bound native definitions with one symbolic backend.
 ///
 /// - Complexity: As [`check_module_with_environment`].
@@ -159,24 +241,13 @@ fn check_bound_module(
                 for definition in &entry.definitions {
                     if let DefinitionBody::Parsed { sheet, .. } = &definition.body {
                         let owner = entry.source.as_ref().expect("parsed source");
-                        let mut plan = Plan::new(definition.label().clone());
-                        let mut spans = Vec::new();
-                        let mut checker = Checker {
+                        let plan = check_unresolved_sheet(
+                            sheet,
+                            owner,
                             environment,
                             availability,
-                            owner,
-                            report: &mut report,
-                            plan: &mut plan,
-                            spans: &mut spans,
-                            resolution_failed: true,
-                        };
-                        for formal in sheet.parameters.iter().flatten() {
-                            let ty = checker.annotation(&formal.type_name);
-                            checker.declare(&formal.name, ty, Kind::Parameter, formal.name_span);
-                        }
-                        for item in &sheet.items {
-                            checker.item(item, &[], &[], &mut 0);
-                        }
+                            &mut report,
+                        );
                         validate_graph(0, &[plan], &mut report);
                     } else if let DefinitionBody::Native(template) = &definition.body {
                         let mut plans = vec![Plan::new(definition.label().clone())];
@@ -533,16 +604,11 @@ impl<'a> Checker<'a, '_> {
             self.environment,
             self.availability,
         );
-        let valid = report.diagnostics.is_empty() && report.incomplete.is_empty();
         self.extend(report.diagnostics, report.incomplete);
         if dependent.get() {
             self.error("cell-dependent initializers are unsupported", syntax.span());
         }
-        (
-            if valid { report.value } else { Ty::Any },
-            inputs.into_inner(),
-            used.get(),
-        )
+        (report.value, inputs.into_inner(), used.get())
     }
 
     /// Registers a declaration unless its local name is already bound.
@@ -618,7 +684,7 @@ impl<'a> Checker<'a, '_> {
         }
     }
 
-    /// Reports incompatible complete results while avoiding cascades through unknown types.
+    /// Reports incompatible known result shapes while ignoring unknown portions.
     ///
     /// - Complexity: O(t) compared/formatted type nodes.
     fn expect(&mut self, actual: &Ty, expected: &Ty, span: ExprSpan, context: &str) {
@@ -694,9 +760,7 @@ impl<'a> Checker<'a, '_> {
                 self.environment,
                 self.availability,
             );
-            if result.diagnostics.is_empty() && result.incomplete.is_empty() {
-                self.expect(&result.value, expected, branch.span(), context);
-            }
+            self.expect(&result.value, expected, branch.span(), context);
         }
         if self.report.diagnostics.len() != before {
             let mut findings = self.report.diagnostics.split_off(expression_start);

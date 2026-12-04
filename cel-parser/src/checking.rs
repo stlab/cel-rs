@@ -852,7 +852,9 @@ impl CheckingBuilder {
 
     /// Registers a source alias and default availability for a concrete host leaf.
     ///
-    /// - Complexity: O(t + l) for registered types t and name bytes l.
+    /// - Complexity: Expected O(m + l) time for retained type metadata size m
+    ///   (including alias entries and name bytes) and incoming names' bytes l;
+    ///   O(l) additional name storage.
     ///
     /// # Errors
     /// Rejects names exceeding metadata limits and conflicting source aliases.
@@ -922,7 +924,9 @@ impl CheckingBuilder {
 
     /// Registers an inclusive range's accepted element identity and both source names.
     ///
-    /// - Complexity: O(t + l) for types t and copied name bytes l.
+    /// - Complexity: Expected O(m + l) time for retained type metadata size m
+    ///   (including alias entries and name bytes) and incoming names' bytes l;
+    ///   O(l) additional name storage.
     ///
     /// # Errors
     /// Rejects conflicting range element identities.
@@ -1476,6 +1480,11 @@ pub(crate) fn optional_missing(message: String, span: ExprSpan) -> ParseError {
 /// `Some(Ty::Any)` declares an unresolved value; `None` permits function-name lookup.
 /// Closure bodies remain noncapturing. Unavailable host facts do not erase definite
 /// errors in children. No host emitter, constructor, or value operation is invoked.
+/// The returned type retains independently known result shapes even when diagnostics
+/// are present: logical results are Boolean and resolved casts retain their target.
+/// Invalid operations whose results cannot be inferred return [`Ty::Any`], including
+/// within compound shapes. A known result type does not imply a valid expression
+/// or complete checking; callers must retain both diagnostic collections.
 ///
 /// - Complexity: Matches [`crate::ty::check_expr_with_type_resolver`], excluding projection.
 ///
@@ -1488,6 +1497,11 @@ pub(crate) fn optional_missing(message: String, span: ExprSpan) -> ParseError {
 /// let report = check_expr_with_environment(&expr, &|_| None, &env, MetadataAvailability::Complete);
 /// assert_eq!(report.value, Ty::I32);
 /// assert!(report.diagnostics.is_empty());
+/// let expr = Parser::<AstContext>::new(OpLookup::new())
+///     .parse_str_ast("missing && true").unwrap();
+/// let report = check_expr_with_environment(&expr, &|_| None, &env, MetadataAvailability::Complete);
+/// assert_eq!(report.value, Ty::Bool);
+/// assert_eq!(report.diagnostics.len(), 1);
 /// ```
 pub fn check_expr_with_environment(
     expr: &Expr,

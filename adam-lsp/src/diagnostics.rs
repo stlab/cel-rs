@@ -9,7 +9,8 @@
 
 use crate::environment::CheckingEnvironmentState;
 use adam_lang::{
-    AdamAstParser, ModuleDiagnostic, ModulePath, ModuleSet, ast, check_module_with_environment,
+    AdamAstParser, ModuleDiagnostic, ModulePath, ModuleSet, SourceMap, ast,
+    check_module_with_environment, check_recovered_source_with_environment,
     check_sheet_with_environment,
 };
 use cel_parser::{CELError, SourceSpan};
@@ -17,7 +18,9 @@ use lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range};
 
 /// Parses and checks one complete Adam module without executing its expressions.
 ///
-/// Returns every recovered syntax error. Checks syntactically clean modules,
+/// Returns every recovered syntax error and independently checkable body error.
+/// Marks recovered module composition incomplete instead of guessing imports.
+/// Checks syntactically clean modules,
 /// including local component definitions and named bindings, with [`check_module_with_environment`].
 /// A single root without component uses retains [`check_sheet_with_environment`]'s recovered
 /// syntax/type diagnostics and expression-level ranges.
@@ -76,10 +79,12 @@ pub(crate) fn source_with_environment(
             .collect();
     }
     if !module.errors.is_empty() {
-        return module
-            .errors
+        let report = recovered_with_environment("<document>", source, state);
+        return report
+            .diagnostics
             .into_iter()
-            .map(|e| to_diagnostic(e.into(), source))
+            .chain(report.incomplete)
+            .map(to_module_diagnostic)
             .collect();
     }
     drop(module);
@@ -92,6 +97,18 @@ pub(crate) fn source_with_environment(
         .into_iter()
         .map(to_module_diagnostic)
         .collect()
+}
+
+/// Checks rejected text with its actual source name and no inferred module bindings.
+///
+/// - Complexity: Source copying plus recovered module checking.
+pub(crate) fn recovered_with_environment(
+    file_name: &str,
+    source: &str,
+    state: &CheckingEnvironmentState,
+) -> adam_lang::ModuleCheckingReport {
+    let owner = SourceMap::new().insert(file_name, source);
+    check_recovered_source_with_environment(&owner, &state.environment, state.availability)
 }
 
 /// Identifies component definitions and uses, including conditional/default branches.
@@ -251,6 +268,46 @@ pub(crate) fn source_range(source: &str, span: SourceSpan) -> Range {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Retains independent body errors and incomplete status after module syntax recovery.
+    #[test]
+    fn recovered_module_bodies_retain_independent_errors() {
+        for source in [
+            "sheet app { cell x: i32 = true; cell y malformed; } sheet other {}",
+            "use absent::thing; sheet app { cell x: i32 = true; cell y malformed; }",
+        ] {
+            for availability in [
+                cel_parser::checking::MetadataAvailability::Complete,
+                cel_parser::checking::MetadataAvailability::Unavailable,
+            ] {
+                let state = CheckingEnvironmentState {
+                    availability,
+                    ..CheckingEnvironmentState::default()
+                };
+                let diagnostics = source_with_environment(source, &state);
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|d| d.message.contains("expected `:`")),
+                    "{diagnostics:?}"
+                );
+                let mismatch = diagnostics
+                    .iter()
+                    .find(|d| d.message.contains("type mismatch"))
+                    .expect("independent initializer mismatch");
+                let start = source.find("true").unwrap() as u32;
+                assert_eq!(
+                    mismatch.range,
+                    Range::new(Position::new(0, start), Position::new(0, start + 4))
+                );
+                assert!(
+                    diagnostics.iter().any(|d| d.message.contains("incomplete")
+                        && d.severity == Some(DiagnosticSeverity::WARNING)),
+                    "{diagnostics:?}"
+                );
+            }
+        }
+    }
 
     /// Marks missing facts once and preserves warning severity and source ranges.
     #[test]
@@ -457,8 +514,18 @@ mod tests {
             "use missing::ordered;
              sheet app { cell x unknown_syntax; cell y unknown_syntax; }",
         );
-        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
-        assert!(diagnostics.iter().all(|error| error.range.start.line == 1));
+        let syntax: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+            .collect();
+        assert_eq!(syntax.len(), 2, "{diagnostics:?}");
+        assert!(syntax.iter().all(|error| error.range.start.line == 1));
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.severity == Some(DiagnosticSeverity::WARNING)
+                    && d.message.contains("incomplete checking"))
+        );
     }
 
     /// Reports a mismatched initializer with error severity.
@@ -485,7 +552,19 @@ mod tests {
     /// Publishes every file-level recovery error for malformed module declarations.
     #[test]
     fn malformed_module_declarations_are_diagnostics() {
-        assert_eq!(diagnostics_for_source("not a sheet at all").len(), 2);
+        let diagnostics = diagnostics_for_source("not a sheet at all");
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .count(),
+            2
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("incomplete checking"))
+        );
     }
 
     /// Accepts a correctly typed placeholder filter.

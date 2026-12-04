@@ -311,7 +311,7 @@ pub use composition::{
 pub use fmt::{FormatSourceError, format_module, format_sheet, format_source};
 pub use module::{
     CompiledModules, ModuleCheckingReport, ModuleCompiler, ModulePath, ModuleSet, PreparedRoot,
-    RootCell, check_module, check_module_with_environment,
+    RootCell, check_module, check_module_with_environment, check_recovered_source_with_environment,
 };
 pub use parser::{AdamParser, ParsedSheet};
 pub use sheet_diagnostics::SheetDiagnostics;

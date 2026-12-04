@@ -211,17 +211,18 @@ mod tests {
         );
     }
 
-    /// Retains CEL array-annotation diagnostics in cell initializers.
+    /// Retains array element errors and the independently known array-result mismatch.
     #[test]
     fn cell_initializer_array_annotation_diagnostics_still_surface() {
-        // The initializer's own body diagnostics (here, a CEL typed-array annotation mismatch)
-        // must still be reported even though the initializer isn't a bare literal.
         let sheet = parse("sheet s { cell x: f64 = [0, 1]: [f64]; }");
         let diags = check_sheet(&sheet, &TypeRegistry::new(), &cel_parser::OpLookup::new());
         let messages: Vec<&str> = diags.iter().map(cel_parser::ParseError::message).collect();
         assert_eq!(
             messages,
-            vec!["array elements must match the annotation exactly: expected `f64`, found `i32`"]
+            [
+                "array elements must match the annotation exactly: expected `f64`, found `i32`",
+                "cell `x`: initializer: type mismatch: expected `f64`, got `[f64]`",
+            ]
         );
     }
 

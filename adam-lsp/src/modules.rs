@@ -13,7 +13,9 @@ use lsp_types::{
 };
 use serde_json::Value;
 
-use crate::diagnostics::{module_with_environment, source_range, source_with_environment};
+use crate::diagnostics::{
+    module_with_environment, recovered_with_environment, source_range, source_with_environment,
+};
 use crate::environment::{CheckingEnvironmentState, validate_choices};
 
 /// Owns one validated wire record; paths and absolute URIs are unique in its snapshot.
@@ -170,7 +172,22 @@ impl ModuleSources {
             let text = documents.get(source.uri.as_str()).unwrap_or(&source.text);
             match modules.insert_source(source.path.clone(), source.uri.as_str(), text) {
                 Ok(()) => inserted.push(source),
-                Err(error) => errors.push(error),
+                Err(error) => {
+                    let report =
+                        recovered_with_environment(source.uri.as_str(), text, &self.environment);
+                    if !report.diagnostics.iter().any(|finding| {
+                        finding.message == error.message
+                            && finding.labels.len() == error.labels.len()
+                            && finding.labels.iter().zip(&error.labels).all(|(a, b)| {
+                                a.location.as_ref().map(|l| l.span)
+                                    == b.location.as_ref().map(|l| l.span)
+                            })
+                    }) {
+                        errors.push(error);
+                    }
+                    errors.extend(report.diagnostics);
+                    errors.extend(report.incomplete);
+                }
             }
         }
         if let Some(first) = inserted.first() {
@@ -648,6 +665,62 @@ mod tests {
                 .flat_map(|d| d.related_information.iter().flatten())
                 .all(|r| r.location.uri.as_str() == "file:///lib.adm2")
         );
+    }
+
+    /// Checks rejected source overlays under their real owner without hiding other documents.
+    #[test]
+    fn rejected_source_bodies_retain_independent_errors() {
+        for availability in [
+            cel_parser::checking::MetadataAvailability::Complete,
+            cel_parser::checking::MetadataAvailability::Unavailable,
+        ] {
+            let mut registry = ModuleSources::default();
+            registry.configure(&snapshot());
+            registry.environment.availability = availability;
+            let text = "use absent::thing; sheet app { cell x: i32 = true; cell y malformed; cell z malformed; }";
+            let documents = HashMap::from([
+                ("file:///app.adm2".into(), text.into()),
+                (
+                    "file:///independent.adm2".into(),
+                    "sheet independent { cell x: i32 = false; }".into(),
+                ),
+            ]);
+            let output = registry.diagnostics(&documents);
+            let findings = &output["file:///app.adm2"];
+            assert_eq!(
+                findings
+                    .iter()
+                    .filter(|d| d.message.contains("expected `:`"))
+                    .count(),
+                2,
+                "{findings:?}"
+            );
+            let mismatch = findings
+                .iter()
+                .find(|d| d.message.contains("type mismatch"))
+                .expect("rejected source body mismatch");
+            let start = text.find("true").unwrap() as u32;
+            assert_eq!(
+                mismatch.range,
+                Range::new(Position::new(0, start), Position::new(0, start + 4))
+            );
+            assert!(
+                findings.iter().any(|d| d.message.contains("incomplete")
+                    && d.severity == Some(DiagnosticSeverity::WARNING)),
+                "{findings:?}"
+            );
+            assert!(
+                findings
+                    .iter()
+                    .flat_map(|d| d.related_information.iter().flatten())
+                    .all(|r| r.location.uri.as_str() == "file:///app.adm2")
+            );
+            assert!(
+                output["file:///independent.adm2"]
+                    .iter()
+                    .any(|d| d.message.contains("type mismatch"))
+            );
+        }
     }
 
     /// Source-free native context is not discarded or assigned a fabricated location.
