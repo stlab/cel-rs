@@ -99,3 +99,27 @@ jobs:
 
     - name: Clippy ez-adam app (desktop features)
       run: cargo clippy -p ez-adam --all-targets -- -D warnings
+
+  leak-sanitizer:
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -Zsanitizer=leak
+      RUSTDOCFLAGS: -Zsanitizer=leak
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Install Node.js
+      uses: actions/setup-node@v5
+      with:
+        node-version: 22.12.0
+
+    - name: Install Rust nightly and source
+      run: rustup toolchain install nightly --profile minimal --component rust-src
+
+    - name: Install Linux desktop dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev
+
+    - name: Run workspace tests with LeakSanitizer
+      run: cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --workspace
