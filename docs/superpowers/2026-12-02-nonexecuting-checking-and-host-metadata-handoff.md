@@ -54,13 +54,63 @@ bindings remain explicit and host-owned. The host must regenerate metadata and
 update its contract revision when registrations change; an offline editor
 cannot detect an unexported change under an unchanged revision.
 
-## Validation and remaining work
+## Validation and blocker
+
+Implementation commit:
+`3fe5ce5acc63c35d1cc99deec39c6e781bab5acb`.
+The full gate ran against that exact, clean committed HEAD. This handoff's
+validation update changes documentation only; the implementation remains
+identical to the tested commit.
 
 Focused RED/GREEN evidence and complete command logs live in the local plan
 workspace, `.superpowers/sdd/2026-12-02-nonexecuting-checking-and-host-metadata/`.
-The implementation commit is prepared after the focused server and extension
-suites and strict server lint. The full workspace gate and its actual counts
-are recorded in a subsequent documentation-only completion update.
+The detailed `task-5-report.md` and `task-5-gate-results.json` retain commands,
+exits, counts, and warning review.
+
+The required gate produced these results:
+
+| Command | Exit | Result |
+| --- | --- | --- |
+| `cargo fmt --all --check` | 0 | Formatted. |
+| `cargo build --workspace` | 0 | Built. |
+| `cargo test --workspace` | 101 | Unchanged-base compilation blocker described next; no workspace test count certified. |
+| `cargo test --doc --workspace` | 0 | 624 passed; no failures or ignored tests. |
+| `cargo clippy --workspace --exclude begin --all-targets -- -D warnings` | 101 | Same unchanged-base blocker. |
+| `cargo clippy -p begin --no-default-features --all-targets -- -D warnings` | 0 | Passed. |
+| `cargo clippy -p begin --all-targets -- -D warnings` | 0 | Passed. |
+| `cargo clippy -p ez-adam --no-default-features --all-targets -- -D warnings` | 0 | Passed. |
+| `cargo clippy -p ez-adam --all-targets -- -D warnings` | 0 | Passed. |
+| `RUSTDOCFLAGS="-D warnings" cargo doc --lib --no-deps --workspace` | 0 | No rustdoc warnings. |
+| `cargo build -p adam-lsp` | 0 | Built. |
+| Extension `npm run compile` | 0 | Compiled. |
+| Extension `npm test` | 0 | 49 passed; no failures or skipped tests. |
+
+`cel-euclid/src/records.rs:180` contains
+`assert_eq!(ordered([], []), [])`. Rust 1.100.1 cannot infer the empty expected
+array element type when Serde JSON supplies an additional `f64: PartialEq<Value>`
+implementation, producing E0282/E0283. Both the file and its entire dependency
+subtree/manifests are unchanged from saved base
+`6bed8024f978770edde0aa508c2e2ee1757fa84f`. The standalone command
+`cargo test -p cel-euclid --features adam --lib` reproduces the failure without
+depending on Task 5's server or extension code. No out-of-scope correction was made.
+
+Additional, explicitly non-certifying coverage excludes that blocker:
+`cargo test --workspace --exclude cel-euclid` passes 3,527 tests with one
+intentionally ignored subprocess helper, and workspace clippy excluding both
+`begin` and `cel-euclid` passes. These commands do not replace the required gate.
+The focused `adam-lsp` suite passes 63 unit/integration/doc tests, including all
+nine application-metadata tests.
+
+Successful gate commands emit no compiler/rustdoc warnings apart from Cargo's
+permitted macOS `block v0.1.6` future-incompatibility notice. The two failed
+commands also emit Cargo's secondary “build failed” warning. Dependency restore
+reported existing npm deprecation/audit notices; dependency manifests and lockfiles
+were not changed to address them.
+
+The task remains **blocked**, not complete. The controller must authorize or
+supply the baseline test-only type annotation, then rerun the blocked workspace
+test and clippy commands and resolve any further gate failures. Doing entry
+`3fb73851def644b6b0fb18eba192b4c1` remains open; the parent entry remains open.
 
 The coordinating controller owns independent scoped review and the final broad
 branch review. Both remain pending; this implementation does not substitute a
