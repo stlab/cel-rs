@@ -2,8 +2,30 @@
 
 This handoff records the #239/#274 implementation for the coordinating reviewer.
 The [approved design](specs/2026-12-02-nonexecuting-checking-and-host-metadata-design.md)
-defines its acceptance boundaries. Implementation work continues on
-`issues/239-274`; no issue closure, pull request publication, or merge is implied.
+defines its acceptance boundaries. All five implementation tasks and the final
+review repair are complete on `issues/239-274`. No issue closure, pull request
+publication, or merge is implied.
+
+## Final status
+
+The whole-branch review covered all 61 changed paths through `e3346b5` and
+identified I1, I2, and M1, described in the final repair section. Commit
+`788d044018c87d71dd83dfc396c3d532d16df8d9` repairs all three. The scoped
+re-review inspected all 11 repair paths and verified every finding addressed,
+with no new findings. No review finding remains open.
+
+Final validation records 3,625 passing workspace tests, one intentional
+subprocess-helper ignore, and 625 passing doctests included in that run.
+Workspace build, changed-crate/workspace Clippy, strict docs, and formatting
+pass. The unchanged specialized desktop checks and extension compile/53-test
+results retain the applicability described in the final repair section.
+Indexed transitive impact and affected-test certification remain unknown;
+source/diff review and executed repository checks support this result.
+
+The remaining decision is whether to publish a pull request, merge locally,
+or retain the branch. This document-only completion checkpoint changes no
+tested implementation or dependency inputs. The sections below preserve the
+implementation and validation history.
 
 ## Completed scope
 
@@ -130,9 +152,9 @@ and final rerun evidence. Doing entry `3fb73851def644b6b0fb18eba192b4c1`
 is reconciled after committing the final cleanup and checking the clean tree.
 The parent task remains open.
 
-The coordinating controller owns independent scoped review and the final broad
-branch review. Both remain pending; this implementation does not substitute a
-second reviewer, Talos run, or integration decision.
+At this implementation checkpoint, independent scoped review and the final broad
+branch review remained pending. The final status section records their completed
+results; no Talos run or integration decision is implied.
 
 ## Task 5 scoped repair round 1
 
@@ -223,5 +245,5 @@ remain unknown.
 Repair Doing ID: `ca1616764f8044ddac3cf196d78f5207`, linked to coordinating
 session `39ba0da8-5339-49e3-b02b-2101775f4e22`. The report records its final
 commit and completion checkpoint. The controller's single scoped final-fix
-re-review remains pending; this repair does not approve the branch or complete
-the parent task.
+re-review subsequently verified I1, I2, and M1 addressed, with no new findings.
+Publication and integration remain separate decisions.
