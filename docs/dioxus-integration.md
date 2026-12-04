@@ -47,8 +47,13 @@ For an application next to a `cel-rs` checkout, add these dependencies to your
 application's `Cargo.toml`:
 
 ```toml
+[features]
+default = ["desktop"]
+desktop = ["adam-web-ui/desktop", "dioxus/desktop"]
+web = ["adam-web-ui/web", "dioxus/web"]
+
 [dependencies]
-adam-web-ui = { path = "../cel-rs/adam-web-ui", features = ["desktop"] }
+adam-web-ui = { path = "../cel-rs/adam-web-ui" }
 adam-lang = { path = "../cel-rs/adam-lang" }
 cel-parser = { path = "../cel-rs/cel-parser" }
 cel-runtime = { path = "../cel-rs/cel-runtime" }
@@ -57,13 +62,17 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys = { version = "0.3", features = ["Window", "Storage"] }
+
 [dev-dependencies]
 dioxus-ssr = "0.7.10"
 ```
 
 Adjust the paths to your checkout. `adam-web-ui/desktop` forwards
 `dioxus/desktop`. Without that feature, the library selects no renderer.
-A web application selects `dioxus/web` itself and enables `adam-web-ui/web`.
+For a browser build, disable default features and enable `web` in the
+application, for example with `--no-default-features --features web`.
 The standalone example target requires `desktop` for a native application or
 `web` and `dioxus/web` for a browser.
 
@@ -72,12 +81,14 @@ Copy `sheet_binding.rs` to your application's `src/main.rs` and
 
 ```rust
 use adam_lang::{ModuleCompiler, ModulePath, ModuleSet, TypeRegistry};
+#[cfg(not(target_arch = "wasm32"))]
+use adam_web_ui::binding::SheetOwner;
 use adam_web_ui::{
     BuildError, Renderer, ScalarCodec,
     binding::{
         CellEdit, CheckBox, EditNumber, EditSlider, EditText, HostOutcome,
         HostRejection, ModelFactory, PlaybackError, Recording, RecoveryState,
-        SheetEvent, SheetHandle, SheetOwner, UpdateOrigin, use_sheet,
+        SheetEvent, SheetHandle, UpdateOrigin, use_sheet,
     },
     components::Theme,
     initialize_sheet,
@@ -86,7 +97,9 @@ use cel_parser::{OpLookup, OperationSignature, ResolvedLeafType};
 use cel_runtime::ValueType;
 use dioxus::prelude::*;
 use serde::Serialize;
-use std::{io::Write, path::Path, rc::Rc};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::{io::Write, rc::Rc};
 ```
 
 ## Register types and select a root
