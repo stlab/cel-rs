@@ -186,12 +186,19 @@ A host registers additional Rust types under Adam names with
 fails at parse time. Registration happens in the host before parsing, not in sheet source.
 
 Record syntax requires a separate `OpLookup::register_record` schema, and dot
-operations require host implementations (optionally with registered operation
-signatures). The host passes its lookup as the third argument to
-`check_sheet(&sheet, &registry, &lookup)` so static checking sees the same
-metadata as execution. Known custom annotations and results retain complete
-leaf descriptors and do not unify with unrelated types; truly unresolved values
-and custom calls without metadata remain best-effort, with all children checked.
+operations require host implementations. Register persistent operation signatures
+for callback-free static checking; callback-only lookup scopes cause explicit
+metadata-projection errors. Pass the lookup to
+`check_sheet(&sheet, &registry, &lookup)` to project the host's registrations.
+This entry point treats the metadata as complete: missing types, values, and
+operations produce definite diagnostics. Known custom annotations and results
+retain their nominal identities and do not unify with unrelated types.
+
+For integrations with partial metadata, use `check_sheet_with_environment` with
+`MetadataAvailability::Unavailable`. Known semantic errors remain in the report's
+`diagnostics`; missing application facts produce `incomplete` findings.
+Retain both lists: an incomplete report does not establish that the sheet is
+valid. Neither entry point invokes application callbacks during checking.
 
 Record fields are required exactly once and match their types exactly: no
 implicit integer-to-float conversion. Unknown constructors and

@@ -59,8 +59,10 @@ pub enum Ty {
     /// A callable with complete parameter and result types.
     Callable(Vec<Ty>, Box<Ty>),
     /// A known leaf, retaining data-only nominal identity, name, and capabilities.
-    /// Registered function markers are callable only through their registered identity;
-    /// other leaves, including builtin ranges and foreign values, are not callable.
+    ///
+    /// Registered function markers resolve calls through their registered identity,
+    /// without falling back to ordinary call operators. Other leaves are callable
+    /// through a matching registered `()` signature with the callee as operand zero.
     Registered(NominalLeaf),
     /// Anything not statically known: an unannotated cell, an
     /// unresolved identifier, or a call without available metadata.

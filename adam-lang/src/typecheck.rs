@@ -698,10 +698,9 @@ mod tests {
             );
         }
         let sheet = parse("sheet s { cell value: i32 = 1 filter value._; }");
-        assert_eq!(
-            check_sheet(&sheet, &TypeRegistry::new(), &cel_parser::OpLookup::new()).len(),
-            1
-        );
+        let diags = check_sheet(&sheet, &TypeRegistry::new(), &cel_parser::OpLookup::new());
+        assert_eq!(diags.len(), 2, "{diags:?}");
+        assert!(diags.iter().any(|error| error.message().contains("cycle")));
     }
 
     /// Accepts a direct binding with a matching tuple-valued body.

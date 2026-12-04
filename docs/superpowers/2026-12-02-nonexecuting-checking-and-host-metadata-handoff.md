@@ -29,6 +29,19 @@ commits. Require the complete documented gate and a published Talos review at
 the repaired pushed head before treating publication as complete; consult
 PR #310 for those exact-head results.
 
+The fresh full-diff Talos review of `11f97a9` accepted four additional findings:
+two independent guard-diagnostic omissions and two stale public contracts.
+The following repair retains each recovered sheet's local structural plan and
+known filter dependencies even when result typing is incomplete. Recovery
+still does not compose unresolved component uses. Regression tests fail before
+the repair and pass afterward: two Adam tests and one LSP test cover local
+cycles, incomplete metadata, source ownership, and unresolved-composition
+boundaries. The covering Adam/LSP run passes 816 tests, Clippy, and strict
+Adam rustdoc. The Adam reference documents authoritative `check_sheet` metadata
+and explicit unavailable mode; `Ty::Registered` documents ordinary call
+operators and marker precedence. These scoped results do not replace the
+required final exact-head full gate and published review recorded on PR #310.
+
 Summaries preserve ordinary and guard-bearing reachability, private-cell
 isolation, source pruning, and nested conditional write frontiers. Their costs
 depend on distinct specializations, boundary size, and compact local graphs,

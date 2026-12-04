@@ -803,6 +803,116 @@ fn recovered_source_checks_bodies_without_certifying_composition() {
     }
 }
 
+/// Retains local guard facts during syntax recovery without composing unresolved uses.
+#[test]
+fn recovered_source_retains_independent_guard_cycles() {
+    use adam_lang::{SourceMap, check_recovered_source_with_environment, checking_environment};
+    use cel_parser::checking::MetadataAvailability;
+    let environment = checking_environment(&TypeRegistry::new(), &OpLookup::new()).unwrap();
+    for (body, cycle) in [
+        ("sheet app { cell a: i32 filter _ + a; }", true),
+        (
+            "sheet app { cell a: i32; cell b: i32 filter _ + a; relationship { a := b; } }",
+            true,
+        ),
+        (
+            "sheet part(a: i32, b: i32) { relationship { a := b; } }
+             sheet app { cell a: i32; cell b: i32 filter _ + a; relationship part(a: a, b: b); }",
+            false,
+        ),
+    ] {
+        let source = format!("{body} sheet other {{ cell x broken; }}");
+        let owner = SourceMap::new().insert("file:///recovered.adm2", &source);
+        for availability in [
+            MetadataAvailability::Complete,
+            MetadataAvailability::Unavailable,
+        ] {
+            let report =
+                check_recovered_source_with_environment(&owner, &environment, availability);
+            assert!(
+                report
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.message.contains("expected `:`")),
+                "{:?}",
+                report.diagnostics
+            );
+            let cycles: Vec<_> = report
+                .diagnostics
+                .iter()
+                .filter(|d| d.message.contains("cycle"))
+                .collect();
+            assert_eq!(cycles.len(), usize::from(cycle), "{:?}", report.diagnostics);
+            if cycle {
+                assert!(
+                    cycles[0]
+                        .labels
+                        .iter()
+                        .any(|site| site.label.contains("guard"))
+                );
+            }
+            assert!(!report.incomplete.is_empty());
+            for diagnostic in report.diagnostics.iter().chain(&report.incomplete) {
+                for site in &diagnostic.labels {
+                    assert_eq!(site.location.as_ref().unwrap().source, owner);
+                }
+            }
+        }
+    }
+}
+
+/// Retains resolved guard edges despite unknown results without inventing cell bindings.
+#[test]
+fn incomplete_filters_retain_independent_guard_cycles() {
+    use adam_lang::{check_module_with_environment, checking_environment};
+    use cel_parser::checking::MetadataAvailability;
+    let environment = checking_environment(&TypeRegistry::new(), &OpLookup::new()).unwrap();
+    for (source, cycle) in [
+        ("sheet app { cell a: i32 filter _ + a + missing(); }", true),
+        (
+            "sheet app { cell a: i32; cell b: i32 filter _ + a + missing(); relationship { a := b; } }",
+            true,
+        ),
+        (
+            "sheet app { cell a: i32 filter _ + absent + missing(); }",
+            false,
+        ),
+        (
+            "sheet app { cell a: i32; cell a: i32 filter _ + a + missing(); }",
+            false,
+        ),
+    ] {
+        let mut modules = ModuleSet::new();
+        modules
+            .insert_source("app".parse().unwrap(), "file:///incomplete.adm2", source)
+            .unwrap();
+        let report = check_module_with_environment(
+            &"app".parse().unwrap(),
+            &modules,
+            &environment,
+            MetadataAvailability::Unavailable,
+        );
+        assert_eq!(
+            report
+                .diagnostics
+                .iter()
+                .filter(|d| d.message.contains("cycle"))
+                .count(),
+            usize::from(cycle),
+            "{source}: {:?}",
+            report.diagnostics
+        );
+        assert!(
+            report
+                .incomplete
+                .iter()
+                .any(|d| d.message.contains("missing")),
+            "{:?}",
+            report.incomplete
+        );
+    }
+}
+
 /// Preserves definite tuple siblings through both checkers.
 #[test]
 fn partial_results_preserve_independent_context_errors() {

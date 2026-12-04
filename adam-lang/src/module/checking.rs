@@ -143,8 +143,9 @@ pub fn check_module_with_environment(
 /// incomplete. Every label retains the supplied immutable source owner. No runtime
 /// lowering, value construction, or host callback participates in checking.
 ///
-/// - Complexity: Module parsing and expression checking plus retained source diagnostics;
-///   no composed dependency expansion.
+/// - Complexity: Module parsing plus expression checking and compact local graph
+///   validation as specified by [`check_module_with_environment`], plus retained
+///   source diagnostics; no composed dependency expansion.
 ///
 /// # Examples
 /// ```
@@ -178,7 +179,14 @@ pub fn check_recovered_source_with_environment(
                 .extend(module.errors.iter().map(|error| parse_error(source, error)));
             for item in &module.items {
                 if let ast::ModuleItem::Sheet(sheet) = item {
-                    check_unresolved_sheet(sheet, source, environment, availability, &mut report);
+                    let plan = check_unresolved_sheet(
+                        sheet,
+                        source,
+                        environment,
+                        availability,
+                        &mut report,
+                    );
+                    validate_graph(0, &[plan], &mut report);
                 }
             }
         }
@@ -853,9 +861,7 @@ impl<'a> Checker<'a, '_> {
                     self.error("value filter must reference `_`", filter.span);
                 }
             }
-            if actual != Ty::Any
-                && let Some(id) = id
-            {
+            if let Some(id) = id {
                 self.plan.body.push(Body::Filter {
                     cell: id,
                     inputs,

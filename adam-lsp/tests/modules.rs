@@ -6,6 +6,46 @@ use lsp_server::{Connection, Message, Notification, Request};
 use serde_json::json;
 use std::time::Duration;
 
+/// Publishes definite local guard errors alongside syntax and unavailable-metadata warnings.
+#[test]
+fn independent_guard_cycles_survive_incomplete_source_checking() {
+    use adam_lsp::diagnostics::diagnostics_for_source;
+    use lsp_types::DiagnosticSeverity;
+    for (source, syntax_error) in [
+        (
+            "sheet app { cell a: i32 filter _ + a; } sheet other { cell x broken; }",
+            true,
+        ),
+        (
+            "sheet app { cell a: i32 filter _ + a + missing(); } sheet other {}",
+            false,
+        ),
+    ] {
+        let diagnostics = diagnostics_for_source(source);
+        let cycle = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.message.contains("cycle"))
+            .expect("independently known local guard cycle");
+        assert_eq!(cycle.severity, Some(DiagnosticSeverity::ERROR));
+        let start = source.find("a:").unwrap() as u32;
+        assert_eq!(cycle.range.start, lsp_types::Position::new(0, start));
+        assert_eq!(cycle.range.end, lsp_types::Position::new(0, start + 1));
+        assert_eq!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("expected `:`")),
+            syntax_error
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.severity == Some(DiagnosticSeverity::WARNING)
+                    && d.message.contains("incomplete")),
+            "{diagnostics:?}"
+        );
+    }
+}
+
 /// Bounds repeated invalid-DAG diagnostics and selects deterministic real source/use labels.
 #[test]
 fn shared_invalid_components_retain_representative_editor_labels() {
