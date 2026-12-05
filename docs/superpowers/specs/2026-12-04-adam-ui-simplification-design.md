@@ -1,6 +1,6 @@
 # Adam UI simplification and loan-affordability example
 
-Status: Draft for approval.
+Status: Approved on 2026-12-04.
 
 ## Intent and scope
 
@@ -21,7 +21,7 @@ The confirmed decisions are:
 - Include requirements on cells read by contributing requirements transitively.
 - Use a loan-affordability estimator, with currency rounded only for display.
 
-The remaining choices in this document are design proposals for approval.
+The remaining choices in this document are part of the approved design.
 Existing APIs cited here describe the starting point. Proposed interfaces and
 paths describe the intended implementation, not APIs already available.
 
