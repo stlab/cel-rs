@@ -918,6 +918,8 @@ impl CellBinding {
     /// Commits accepted previews once, preserving their actual transaction boundaries.
     ///
     /// Returns false when no preview was accepted.
+    /// Recorder failure emits `HostOutcome::RecordingFailed` with the committed
+    /// change, retaining the model and history; callers must not retry the gesture.
     ///
     /// # Errors
     /// Returns stale-instance, contention, or wrong-gesture-owner errors.

@@ -238,8 +238,9 @@ impl SheetOwner {
 
     /// Commits the originating key's previews as one history and recorder action.
     ///
-    /// Returns false when no preview was accepted. Recorder failure retains the commit
-    /// and stops recording; reactive hosts receive that outcome through `CellBinding`.
+    /// Returns `None` when no preview was accepted, otherwise the commit's outcome.
+    /// `RecordingFailed` retains the model and history commit and stops recording;
+    /// callers must report its diagnostic without retrying the accepted gesture.
     ///
     /// # Errors
     /// Returns retired-instance or wrong-owner errors without restoring a failed model.
@@ -248,8 +249,9 @@ impl SheetOwner {
     ///
     /// # Examples
     /// See [`Self::begin_gesture`]; `owner.commit_gesture("count")` ends the interaction.
-    pub fn commit_gesture(&mut self, key: &str) -> Result<bool, BindingError> {
-        self.finish_gesture(key).map(|result| result.is_some())
+    pub fn commit_gesture(&mut self, key: &str) -> Result<Option<HostOutcome>, BindingError> {
+        self.finish_gesture(key)
+            .map(|result| result.map(|commit| commit.outcome))
     }
 
     /// Transfers committed groups and recorder outcome to the host notification boundary.

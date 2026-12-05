@@ -1,5 +1,6 @@
 /**
- * Captures one native text input synchronously and sends immutable JSON frames.
+ * Captures one native numeric input and its optional slider's pointer lifecycle.
+ * Sends immutable JSON frames, including matching global release/cancellation.
  * Validates actual full snapshots against the composition's selected interval;
  * never constructs a submitted value from a composed passage. Time/space O(n)
  * per event in text length. Missing authoritative ranges report a limitation.
@@ -8,6 +9,7 @@ export function createNumericSource(element, token, send) {
     let epoch = "0", sequence = 0n, sessionId = 0n;
     let session = null, fence = null, stopped = false;
     let stepping = false;
+    let pointer = null;
     let lastValue = element.value;
     let lastSelection = [element.selectionStart,element.selectionEnd,element.selectionDirection];
     const listeners = [];
@@ -37,8 +39,9 @@ export function createNumericSource(element, token, send) {
     function close() {
         if (stopped) return;
         stopped = true;
-        for (const [type, listener] of listeners) element.removeEventListener(type, listener, true);
+        for (const [target, type, listener] of listeners) target.removeEventListener(type, listener, true);
         session = fence = null;
+        pointer = null;
         resolveClosed();
     }
 
@@ -156,11 +159,11 @@ export function createNumericSource(element, token, send) {
         complete(event);
     }
 
-    /** Installs a local listener whose exceptions become explicit source diagnostics. */
-    function listen(type, handler) {
+    /** Owns a capture listener whose exceptions become explicit source diagnostics. */
+    function listen(type, handler, target = element) {
         const listener = event => {
             if (stopped || !element.isConnected) return;
-            if (element.disabled || element.readOnly) {
+            if (target === element && (element.disabled || element.readOnly)) {
                 session = fence = null;
                 if (event.type === "input") restore();
                 return;
@@ -171,8 +174,8 @@ export function createNumericSource(element, token, send) {
                 finally { close(); }
             }
         };
-        listeners.push([type, listener]);
-        element.addEventListener(type, listener, true);
+        listeners.push([target, type, listener]);
+        target.addEventListener(type, listener, true);
     }
 
     /** Applies host resets and sequence-guarded display without an async native-value read. */
@@ -183,6 +186,7 @@ export function createNumericSource(element, token, send) {
             epoch = message.epoch;
             session = fence = null;
             stepping = false;
+            pointer = null;
             element.disabled = message.disabled;
             element.readOnly = message.readonly;
             element.value = message.value;
@@ -202,6 +206,28 @@ export function createNumericSource(element, token, send) {
     }
 
     try {
+        const wrapper = element.closest?.("[data-adam-slider]");
+        if (wrapper) {
+            const window = element.ownerDocument.defaultView;
+            listen("pointerdown", event => {
+                const slider = event.target.closest("[role=group]");
+                if (!slider || !wrapper.contains(slider)) return;
+                if (event.button !== 0 || pointer !== null
+                    || slider.getAttribute("data-disabled") === "true") return;
+                pointer = event.pointerId;
+                emit("gesture_begin", event);
+            }, wrapper);
+            listen("pointerup", event => {
+                if (pointer !== event.pointerId) return;
+                pointer = null;
+                emit("gesture_commit", event);
+            }, window);
+            listen("pointercancel", event => {
+                if (pointer !== event.pointerId) return;
+                pointer = null;
+                emit("escape", event);
+            }, window);
+        }
         listen("compositionstart", start);
         listen("compositionupdate", () => {});
         listen("select", () => {

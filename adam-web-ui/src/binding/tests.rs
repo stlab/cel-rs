@@ -24,13 +24,65 @@ fn owner_gesture_groups_bound_submissions_and_cancels_without_history() {
         owner.submit("x", "3".into()),
         HostOutcome::Accepted
     ));
-    assert!(owner.commit_gesture("x").unwrap());
+    assert!(matches!(
+        owner.commit_gesture("x").unwrap(),
+        Some(HostOutcome::Accepted)
+    ));
     assert!(!owner.undo().unwrap());
     assert_eq!(owner.views()[0].text, "3");
 }
 use crate::{BuildError, BuiltSheet, PreparedWrite, build_sheet};
 use adam_rs::Method;
 use std::{cell::Cell, rc::Rc};
+
+/// Exposes recorder failure without losing accepted gesture history or retrying capture.
+#[test]
+fn owner_gesture_recorder_failure_is_observable_without_retry() {
+    let fail = Rc::new(Cell::new(false));
+    let captures = Rc::new(Cell::new(0));
+    let mut built = build_sheet("sheet s { cell x: i32 = 1; }", "capture.adm2").unwrap();
+    let id = built.keys["x"];
+    let failing = fail.clone();
+    let count = captures.clone();
+    built.labels.cells.get_mut(&id).unwrap().capture = Box::new(move |parsed| {
+        count.set(count.get() + 1);
+        if failing.get() {
+            Err(crate::input::InputError::UnsupportedEditor(
+                "capture failed".into(),
+            ))
+        } else {
+            Ok(parsed.read::<i32>(id).unwrap().to_string())
+        }
+    });
+    let mut owner = SheetOwner::new(built, SheetOptions { history: true }).unwrap();
+    owner.start_recording("s/v1".into(), &["x"]).unwrap();
+    owner.begin_gesture("x").unwrap();
+    assert!(matches!(
+        owner.submit("x", "3".into()),
+        HostOutcome::Accepted
+    ));
+    fail.set(true);
+    let outcome = owner.commit_gesture("x").unwrap();
+    assert!(
+        matches!(outcome, Some(HostOutcome::RecordingFailed(CaptureError::Encoding {
+        key, error: crate::input::InputError::UnsupportedEditor(message),
+    })) if key == "x" && message == "capture failed")
+    );
+    assert_eq!(owner.views()[0].text, "3");
+    let captured = captures.get();
+    assert!(owner.commit_gesture("x").unwrap().is_none());
+    assert_eq!(captures.get(), captured);
+    fail.set(false);
+    assert!(owner.undo().unwrap());
+    assert_eq!(owner.views()[0].text, "1");
+    assert!(owner.redo().unwrap());
+    assert_eq!(owner.views()[0].text, "3");
+    assert!(matches!(
+        owner.submit("x", "4".into()),
+        HostOutcome::Accepted
+    ));
+    assert!(owner.recordings().is_empty());
+}
 
 /// Captures filtered effective values without replacing recovery aspirations.
 #[test]

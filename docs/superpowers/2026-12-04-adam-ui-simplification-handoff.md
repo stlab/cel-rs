@@ -52,8 +52,9 @@ future-incompatibility notice.
 
 ## Review and slider repair
 
-Task-scoped and whole-branch reviews found no outstanding code defects. The
-calculator review's two guide corrections are committed.
+The initial task-scoped and whole-branch reviews reported no outstanding code
+defects. The later challenged Talos findings and their repairs appear below.
+The calculator review's two guide corrections are committed.
 
 The physical-slider gate exposed a cancellation defect after the initial
 review: restoring the checkpoint left the upstream drag alive, allowing its
@@ -90,6 +91,57 @@ The controller must rerun the full workspace gates before opening the PR.
 This integration did not rerun rendered UI verification, JavaScript suites,
 workspace rustdoc, or sanitizers. No push or PR creation occurred.
 
+## Challenged Talos repair wave, 2026-12-05
+
+Review `6205532524` on #312 identified three behavioral failures and graph
+knowledge citation drift after the passing `2ab3725` baseline. Focused regression
+tests demonstrated each behavioral failure before production changes:
+
+- Global-only slider release did not commit history.
+- A dirty `OnCommit` draft of `50` stepped the old model value instead of the
+  draft and could overwrite the accepted step on blur.
+- Direct `SheetOwner::commit_gesture` returned `true` instead of the recorder's
+  failure diagnostic.
+
+The numeric source now owns capture-phase slider listeners and global
+release/cancellation listeners. Its existing ordered channel forwards those
+boundaries through the slider's shared gesture tracker. The mounted test releases
+globally without also dispatching wrapper `pointerup`. The existing keyed slider
+lifetime still retires movement after Escape and preserves redo.
+
+Numeric stepping normalizes a dirty draft with its originating locale, uses the
+existing next-zero-anchored-multiple operation, and consumes the draft before
+submission. For example, `50` with step `3` becomes `51`, not the prior model's
+next step. Repeated keys, blur, cancellation, invalid text, and blocked bounds
+have focused coverage. Nudge availability uses the same draft origin.
+
+The direct owner commit API returns `Result<Option<HostOutcome>, BindingError>`:
+`None` means no accepted preview; `Some(RecordingFailed(...))` retains accepted
+model/history and stops recording. It is not a request to retry. Reactive bindings
+retain their boolean result and deliver that same diagnostic with the committed
+change event. Both knowledge pages now cite the extracted graph sources and
+verified live-book ranges. The conditional-failure page distinguishes its current
+diagnostic-retention test from historical browser evidence.
+
+Targeted verification passed on the repair tree:
+
+- `adam-web-ui` with `--no-default-features --features web,example`: 199 library,
+  three integration, and 93 documentation tests.
+- All 11 calculator tests in each of web/example and desktop modes.
+- All 22 numeric JavaScript tests.
+- All-target `adam-web-ui` Clippy in web/example and desktop modes, with
+  `-D warnings`; focused warning-denied library rustdoc.
+- Format and whitespace checks.
+
+Release web builds for `gesture_probe` and `sheet-binding` passed with explicit
+`--features web,example,dioxus/web`. The shorter feature selection lacks the
+Dioxus web launcher and failed compilation; no manifest workaround was added.
+The temporary public-API probe source is removed after building; its artifact
+remains at `target/dx/gesture_probe/release/web/public`. The calculator artifact is
+at `target/dx/sheet-binding/release/web/public`. These builds do not verify rendered
+interaction. The controller owns fresh browser checks, the complete workspace
+gate, push, thread resolution, and the required Talos rerun.
+
 ## Deferred and CI-only verification
 
 The user explicitly deferred native rendered verification. Native launch created
@@ -97,8 +149,9 @@ an on-screen calculator window, but macOS denied Accessibility access (`-25211`)
 and window capture. Native pixels, controls, and clipboard success/failure remain
 unverified. A successful launch isn't rendered verification.
 
-LeakSanitizer rejects the macOS target as unsupported. Linux CI must run the
-existing sanitizer job after the authorized push. The extracted graph package
+LeakSanitizer rejects the macOS target as unsupported. Linux CI, including its
+sanitizer job, passed at `2ab3725`; that result is historical for this repair wave.
+The controller must obtain fresh CI after the next authorized push. The extracted graph package
 inherits the former Dioxus-package exclusion under
 [DioxusLabs/dioxus#6190](https://github.com/DioxusLabs/dioxus/issues/6190);
 core coverage isn't excluded.

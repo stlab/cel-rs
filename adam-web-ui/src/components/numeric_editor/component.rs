@@ -13,6 +13,7 @@ use crate::components::{
 use crate::input::{InputError, NumberKind, NumericRange};
 use dioxus::prelude::*;
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     rc::Rc,
 };
@@ -106,6 +107,8 @@ pub struct NumericEditorProps {
 /// Focus retains the originating locale and equivalent spelling. Blur restores
 /// the latest effective value, committing dirty text under `OnCommit`. Blur clears discarded lexical/range
 /// errors, but retains unresolved locale, support, and event-source failures.
+/// Stepping uses a complete dirty draft before the effective model value and
+/// consumes that draft; incomplete or invalid drafts report an error without stepping.
 /// Replacing `id` or `kind` retires
 /// the old instance; use a different key when replacing the underlying model.
 ///
@@ -698,7 +701,7 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
             kind,
         );
         let effect = step_effect(
-            &state,
+            &mut state,
             kind,
             &step,
             increase,
@@ -706,6 +709,7 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
             *readonly.peek(),
             range.peek().as_ref(),
         );
+        publish(&state, visible);
         drop(state);
         deliver(effect, error, on_value, on_error);
     });
@@ -844,10 +848,11 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
     let error_text = error.read().as_ref().map(error_message);
     let invalid = (props.invalid)() || error_text.is_some();
     let blocked = (props.disabled)() || (props.readonly)() || !ready() || source_failed();
-    let current = props.value.read();
     let range = props.range.read();
     let at_bound = |increase| {
-        current.as_deref().is_some_and(|current| {
+        let state = state.borrow();
+        let origin = step_origin(&state, kind);
+        origin.as_deref().ok().is_some_and(|current| {
             matches!(
                 bounded_step(current, kind, &props.step, increase, range.as_ref()),
                 Ok(None)
@@ -905,12 +910,12 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
     }
 }
 
-/// Computes checked stepping without submitting nonfinite or blocked values.
+/// Computes checked stepping and consumes a dirty draft only when submitting its step.
 ///
 /// The inclusive range blocks nudges, while model filters validate submissions.
-/// - Complexity: O(value + step + range bytes) time and space.
+/// - Complexity: O(value + draft + step + range + locale bytes) time and space.
 fn step_effect(
-    state: &EditorState,
+    state: &mut EditorState,
     kind: NumberKind,
     step: &str,
     increase: bool,
@@ -924,11 +929,34 @@ fn step_effect(
     if state.locale.is_none() {
         return UiEffect::None;
     }
-    match bounded_step(state.draft.canonical(), kind, step, increase, range) {
-        Ok(Some(value)) => UiEffect::Submit(Some(value)),
+    let stepped = step_origin(state, kind)
+        .and_then(|current| bounded_step(&current, kind, step, increase, range));
+    match stepped {
+        Ok(Some(value)) => {
+            state.event(DraftEvent::Reset, kind, false);
+            UiEffect::Submit(Some(value))
+        }
         Ok(None) => UiEffect::None,
         Err(failure) => UiEffect::Report(failure),
     }
+}
+
+/// Resolves a complete local draft before falling back to the effective canonical value.
+///
+/// # Errors
+/// Returns numeric input errors for incomplete or invalid drafts.
+/// - Complexity: O(draft + locale bytes) time and space for dirty drafts.
+fn step_origin(state: &EditorState, kind: NumberKind) -> Result<Cow<'_, str>, InputError> {
+    if let Some(locale) = &state.locale
+        && state.draft.is_dirty()
+    {
+        return match normalize_draft(state.draft.text(), state.draft.display_locale(locale), kind)?
+        {
+            NormalizedDraft::Complete(value) => Ok(Cow::Owned(value)),
+            NormalizedDraft::Incomplete => Err(InputError::Lexical(state.draft.text().into())),
+        };
+    }
+    Ok(Cow::Borrowed(state.draft.canonical()))
 }
 
 /// Computes the next step if it lies within the inclusive range.
@@ -1103,6 +1131,8 @@ fn slider_effect(value: f64, kind: NumberKind, blocked: bool) -> UiEffect {
 /// Wide integers, absent bounds and values outside the handle domain retain only
 /// the editor. Bounds never rewrite the visible model value. A changed
 /// `reset_revision` retires the slider's pointer interaction along with the draft.
+/// A matching pointer release commits even outside the wrapper; pointer
+/// cancellation discards previews.
 ///
 /// - Complexity: O(value + draft + range + locale bytes) per transition.
 ///
@@ -1138,7 +1168,7 @@ pub fn NumericSlider(props: NumericEditorProps) -> Element {
     );
     let gesture = use_gesture(props.on_gesture, disabled, readonly, props.reset_revision);
     rsx! {
-        div { class: Styles::slider,
+        div { class: Styles::slider, "data-adam-slider": "",
             if domain.is_some() {
               div {
                 style: "display: contents",
@@ -1170,7 +1200,7 @@ pub fn NumericSlider(props: NumericEditorProps) -> Element {
                     },
                 }
             }
-            NumericEditor { ..props }
+            NumericEditor { on_gesture: Some(gesture), ..props }
         }
     }
 }

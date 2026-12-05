@@ -51,6 +51,47 @@ test("Enter commits, Escape cancels, and repeated arrows form one released gestu
     source.close();
 });
 
+test("slider release outside its wrapper commits only its active pointer", () => {
+    const field = new Field();
+    const wrapper = new Field();
+    const window = new Field();
+    field.closest = selector => selector === "[data-adam-slider]" ? wrapper : null;
+    wrapper.closest = () => wrapper;
+    wrapper.contains = node => node === wrapper;
+    wrapper.getAttribute = () => "false";
+    field.ownerDocument = {defaultView: window};
+    const frames = [];
+    const source = createNumericSource(field, "1", frame => frames.push(frame));
+    wrapper.closest = () => null;
+    wrapper.fire("pointerdown", {pointerId: 7, button: 0});
+    window.fire("pointerup", {pointerId: 7});
+    assert.deepEqual(frames.map(f => f.action), ["ready"]);
+    wrapper.closest = () => wrapper;
+    wrapper.fire("pointerdown", {pointerId: 7, button: 1});
+    window.fire("pointerup", {pointerId: 7});
+    assert.deepEqual(frames.map(f => f.action), ["ready"]);
+    wrapper.fire("pointerdown", {pointerId: 7, button: 0});
+    window.fire("pointerup", {pointerId: 8});
+    assert.deepEqual(frames.map(f => f.action), ["ready", "gesture_begin"]);
+    window.fire("pointerup", {pointerId: 7});
+    assert.equal(frames.at(-1).action, "gesture_commit");
+    const committed = frames.length;
+    window.fire("pointerup", {pointerId: 7});
+    assert.equal(frames.length, committed);
+    wrapper.fire("pointerdown", {pointerId: 7, button: 0});
+    source.receive({kind:"reset", epoch:"1", value:"12", disabled:false, readonly:false});
+    window.fire("pointerup", {pointerId: 7});
+    assert.equal(frames.at(-1).action, "ready");
+    wrapper.fire("pointerdown", {pointerId: 7, button: 0});
+    window.fire("pointercancel", {pointerId: 7});
+    assert.equal(frames.at(-1).action, "escape");
+    source.close();
+    const closed = frames.length;
+    wrapper.fire("pointerdown", {pointerId: 7, button: 0});
+    window.fire("pointerup", {pointerId: 7});
+    assert.equal(frames.length, closed);
+});
+
 test("delayed post-end final never submits captured numeric intermediate", async () => {
     const {field, source, writes} = mount();
     field.fire("compositionstart", {}, "12", 0, 2);

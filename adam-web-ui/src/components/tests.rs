@@ -19,6 +19,8 @@ thread_local! {
     static SOURCES: RefCell<HashMap<usize, Rc<RefCell<SourceQueue>>>> = RefCell::default();
     /// Retains the upstream primitive's document-level pointer transport.
     static POINTER_SOURCE: RefCell<Option<Rc<RefCell<SourceQueue>>>> = const { RefCell::new(None) };
+    /// Associates the mounted first slider with its element-local native receiver.
+    static SLIDER_SOURCE: RefCell<Option<usize>> = const { RefCell::new(None) };
 }
 
 /// Models the renderer's ordered JSON eval transport, including display/reset delivery.
@@ -504,6 +506,9 @@ fn pointer(dom: &VirtualDom, id: ElementId, name: &'static str) {
 
 /// Dispatches a primary pointer at a viewport coordinate to the real upstream handler.
 fn pointer_at(dom: &VirtualDom, id: ElementId, name: &'static str, x: f64) {
+    if name == "pointerdown" {
+        slider_source_frame("gesture_begin");
+    }
     dioxus_html::set_event_converter(Box::new(dioxus_html::SerializedHtmlEventConverter));
     let mut data = serde_json::to_value(dioxus_html::SerializedMouseData::default()).unwrap();
     let serde_json::Value::Object(fields) = serde_json::json!({
@@ -597,10 +602,38 @@ fn pointer_frame(action: &str, x: f64) {
             waker.wake();
         }
     });
+    if action == "up" {
+        slider_source_frame("gesture_commit");
+    }
+}
+
+/// Routes the native slider listener's frame through the mounted numeric channel.
+fn slider_source_frame(action: &str) {
+    SLIDER_SOURCE.with(|token| {
+        if let Some(token) = *token.borrow() {
+            SOURCES.with(|sources| {
+                if let Some(source) = sources.borrow().get(&token)
+                    && !source.borrow().closed
+                {
+                    source.borrow_mut().push(action, "");
+                }
+            });
+        }
+    });
 }
 
 /// Mounts the first upstream slider's geometry and returns its group and thumb.
 fn mount_slider(dom: &VirtualDom, mutations: &dioxus::core::Mutations) -> (ElementId, ElementId) {
+    if let Some(token) = mutations.edits.iter().find_map(|mutation| match mutation {
+        Mutation::SetAttribute {
+            name: "data-adam-number-source",
+            value: dioxus::core::AttributeValue::Text(token),
+            ..
+        } => Some(token.parse().unwrap()),
+        _ => None,
+    }) {
+        SLIDER_SOURCE.with(|source| *source.borrow_mut() = Some(token));
+    }
     let group = mutations
         .edits
         .iter()
@@ -660,7 +693,6 @@ async fn mounted_slider_pointer_escape_retires_drag_and_preserves_redo() {
     assert_eq!(sheet.cell("x").view().unwrap().text, "65");
     assert!(!sheet.can_undo().unwrap());
     pointer_frame("up", 65.0);
-    pointer(&dom, wrapper, "pointerup");
     settle(&mut dom).await;
     assert!(sheet.undo().unwrap());
     let mutations = dom.render_immediate_to_vec();
@@ -717,6 +749,61 @@ async fn mounted_slider_pointer_escape_retires_drag_and_preserves_redo() {
     assert_eq!(sheet.cell("x").view().unwrap().text, "66");
     assert!(sheet.undo().unwrap());
     assert_eq!(sheet.cell("x").view().unwrap().text, "65");
+}
+
+/// Steps a deferred draft once per key and never resubmits old text on blur.
+#[tokio::test]
+async fn mounted_dirty_commit_draft_steps_then_blurs_or_cancels() {
+    let observed = Rc::new(RefCell::new(Observed::default()));
+    let mut dom = VirtualDom::new(bound_host);
+    dom.provide_root_context(observed.clone());
+    dom.provide_root_context(Rc::new(NodeDocument::default()) as Rc<dyn Document>);
+    let id = dom
+        .rebuild_to_vec()
+        .edits
+        .into_iter()
+        .find_map(|mutation| match mutation {
+            Mutation::SetAttribute {
+                name: "data-adam-number-source",
+                value: dioxus::core::AttributeValue::Text(token),
+                ..
+            } => Some(ElementId(token.parse().unwrap())),
+            _ => None,
+        })
+        .unwrap();
+    settle(&mut dom).await;
+    let sheet = observed.borrow().sheet.unwrap();
+    focus(&mut dom, id, "focus");
+    input(&mut dom, id, "50");
+    focus(&mut dom, id, "gesture_begin");
+    for expected in ["51", "52"] {
+        focus(&mut dom, id, "up");
+        settle(&mut dom).await;
+        assert_eq!(sheet.cell("x").view().unwrap().text, expected);
+    }
+    focus(&mut dom, id, "gesture_commit");
+    focus(&mut dom, id, "blur");
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "52");
+    assert_display(id, "52.00");
+    assert!(sheet.undo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+    assert!(!sheet.can_undo().unwrap());
+    settle(&mut dom).await;
+    focus(&mut dom, id, "focus");
+    input(&mut dom, id, "70");
+    focus(&mut dom, id, "gesture_begin");
+    focus(&mut dom, id, "up");
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "71");
+    focus(&mut dom, id, "escape");
+    focus(&mut dom, id, "gesture_commit");
+    focus(&mut dom, id, "blur");
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+    assert!(!sheet.can_undo().unwrap());
+    assert!(sheet.redo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "52");
 }
 
 /// Mounts two separately owned sliders for the same history-enabled cell.
