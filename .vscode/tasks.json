@@ -72,6 +72,57 @@
                 "panel": "dedicated"
             }
         },
+        // ============ Adam Web UI Tasks ============
+        {
+            "label": "web-ui: serve (desktop)",
+            "type": "shell",
+            "command": "dx",
+            "args": [
+                "serve",
+                "--example",
+                "sheet-binding",
+                "--features",
+                "desktop",
+                "--platform",
+                "desktop"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}/adam-web-ui"
+            },
+            "problemMatcher": [
+                "$rustc"
+            ],
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated"
+            },
+            "isBackground": true
+        },
+        {
+            "label": "web-ui: serve (web)",
+            "type": "shell",
+            "command": "dx",
+            "args": [
+                "serve",
+                "--example",
+                "sheet-binding",
+                "--features",
+                "web,dioxus/web",
+                "--platform",
+                "web"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}/adam-web-ui"
+            },
+            "problemMatcher": [
+                "$rustc"
+            ],
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated"
+            },
+            "isBackground": true
+        },
         // ============ Adam Book Tasks ============
         {
             "label": "book: install preprocessor",

@@ -4,12 +4,22 @@
 //! Edit Area to 24: Width becomes 8 with Height fixed at 3. Capture, then replay
 //! into a fresh owner. See the integration guide for failure and recovery policy.
 
+#![cfg_attr(
+    any(
+        all(not(target_arch = "wasm32"), not(feature = "desktop")),
+        all(target_arch = "wasm32", not(feature = "web"))
+    ),
+    allow(dead_code)
+)]
+
 use adam_lang::{ModuleCompiler, ModulePath, ModuleSet, TypeRegistry};
+#[cfg(not(target_arch = "wasm32"))]
+use adam_web_ui::binding::SheetOwner;
 use adam_web_ui::{
     BuildError, Renderer, ScalarCodec,
     binding::{
         CellEdit, CheckBox, EditNumber, EditSlider, EditText, HostOutcome, HostRejection,
-        ModelFactory, PlaybackError, Recording, RecoveryState, SheetEvent, SheetHandle, SheetOwner,
+        ModelFactory, PlaybackError, Recording, RecoveryState, SheetEvent, SheetHandle,
         UpdateOrigin, use_sheet,
     },
     components::Theme,
@@ -19,14 +29,20 @@ use cel_parser::{OpLookup, OperationSignature, ResolvedLeafType};
 use cel_runtime::ValueType;
 use dioxus::prelude::*;
 use serde::Serialize;
-use std::{io::Write, path::Path, rc::Rc};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::{io::Write, rc::Rc};
 
 /// Identifies the selected graph, initial state, and exact codec contract.
 const SCHEMA: &str = "sheet-binding/demo/v1";
 /// Contains both roots, including the deliberately unselected root.
 const SOURCE: &str = include_str!("sheet_binding.adm2");
 /// Names the recovery document relative to the process launch directory.
+#[cfg(not(target_arch = "wasm32"))]
 const RECOVERY_FILE: &str = "sheet-binding-recovery.json";
+/// Names the browser's persisted recovery document.
+#[cfg(target_arch = "wasm32")]
+const RECOVERY_KEY: &str = "stlab.sheet-binding.recovery.v1";
 
 /// Stores an application scalar with exact unsigned integer encoding.
 #[derive(Clone, Debug, PartialEq)]
@@ -184,6 +200,7 @@ fn write_recovery(writer: impl Write, accepted: &RecoveryState) -> serde_json::R
 /// # Errors
 /// Returns persistence errors without substituting an empty document.
 /// - Complexity: O(source and accepted input bytes).
+#[cfg(not(target_arch = "wasm32"))]
 fn save_recovery(accepted: &RecoveryState) -> anyhow::Result<()> {
     let mut file = std::fs::File::create(Path::new(RECOVERY_FILE))?;
     write_recovery(&mut file, accepted)?;
@@ -191,9 +208,31 @@ fn save_recovery(accepted: &RecoveryState) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Writes accepted recovery inputs to browser local storage.
+///
+/// # Errors
+/// Returns serialization or browser storage errors.
+/// - Complexity: O(source and accepted input bytes).
+#[cfg(target_arch = "wasm32")]
+fn save_recovery(accepted: &RecoveryState) -> anyhow::Result<()> {
+    let mut bytes = Vec::new();
+    write_recovery(&mut bytes, accepted)?;
+    let json = String::from_utf8(bytes)?;
+    let window = web_sys::window().ok_or_else(|| anyhow::anyhow!("browser window unavailable"))?;
+    let storage = window
+        .local_storage()
+        .map_err(|error| anyhow::anyhow!("localStorage unavailable: {error:?}"))?
+        .ok_or_else(|| anyhow::anyhow!("localStorage unavailable"))?;
+    storage
+        .set_item(RECOVERY_KEY, &json)
+        .map_err(|error| anyhow::anyhow!("localStorage write failed: {error:?}"))?;
+    Ok(())
+}
+
 /// Reports persistence status and exits nonzero; never reconstructs a retired model.
 ///
 /// - Complexity: O(persistence diagnostic bytes).
+#[cfg(not(target_arch = "wasm32"))]
 fn terminate(persistence: anyhow::Result<()>) -> ! {
     match persistence {
         Ok(()) => eprintln!("Accepted recovery saved to {RECOVERY_FILE}"),
@@ -202,20 +241,54 @@ fn terminate(persistence: anyhow::Result<()>) -> ! {
     std::process::exit(1)
 }
 
+/// Reports the fatal diagnostic and browser recovery outcome.
+///
+/// - Complexity: O(diagnostic bytes) time and space.
+#[cfg(any(target_arch = "wasm32", test))]
+fn browser_fatal_status(diagnostic: &str, persistence: anyhow::Result<()>) -> String {
+    match persistence {
+        Ok(()) => format!("{diagnostic}\nAccepted recovery saved to localStorage."),
+        Err(error) => format!("{diagnostic}\nRecovery persistence failed: {error:#}"),
+    }
+}
+
+/// Stops the host after reporting the fatal diagnostic and persistence outcome.
+///
+/// - Complexity: O(diagnostic bytes) time and space.
+fn finish_fatal(diagnostic: &str, persistence: anyhow::Result<()>, fatal: Signal<Option<String>>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (diagnostic, fatal);
+        terminate(persistence);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut fatal = fatal;
+        fatal.set(Some(browser_fatal_status(diagnostic, persistence)));
+    }
+}
+
 /// Reports a structured build failure and saves accepted inputs on fatal propagation.
 ///
 /// - Complexity: Diagnostic rendering and recovery persistence cost.
-fn report_build(error: BuildError, sheet: SheetHandle, mut status: Signal<String>) {
-    let fatal = matches!(error, BuildError::Runtime(_));
+fn report_build(
+    error: BuildError,
+    sheet: SheetHandle,
+    mut status: Signal<String>,
+    fatal: Signal<Option<String>>,
+) {
+    let is_fatal = matches!(error, BuildError::Runtime(_));
     let message = error.render(&Renderer::plain());
     eprintln!("{message}");
-    status.set(message);
-    if fatal {
-        terminate(
+    status.set(message.clone());
+    if is_fatal {
+        finish_fatal(
+            &message,
             sheet
                 .with_accepted_state(save_recovery)
                 .map_err(anyhow::Error::from)
                 .and_then(|saved| saved),
+            fatal,
         );
     }
 }
@@ -225,7 +298,7 @@ fn report_build(error: BuildError, sheet: SheetHandle, mut status: Signal<String
 /// Recovery is explicit for validation/mutation rejection. Recording failure is
 /// already accepted, so this handler does not undo its publication or history.
 /// - Complexity: Diagnostic rendering and optional reconstruction/persistence cost.
-fn handle_event(event: SheetEvent, mut status: Signal<String>) {
+fn handle_event(event: SheetEvent, mut status: Signal<String>, fatal: Signal<Option<String>>) {
     let action = policy(&event.outcome);
     let message = match event.outcome {
         HostOutcome::Accepted => "Accepted".into(),
@@ -238,20 +311,22 @@ fn handle_event(event: SheetEvent, mut status: Signal<String>) {
         }
     };
     eprintln!("{message}");
-    status.set(message);
+    status.set(message.clone());
     match action {
         Policy::Report => {}
         Policy::Restore => {
             if let Err(error) = event.sheet.restore_accepted() {
-                report_build(error, event.sheet, status);
+                report_build(error, event.sheet, status, fatal);
             }
         }
-        Policy::Terminate => terminate(
+        Policy::Terminate => finish_fatal(
+            &message,
             event
                 .sheet
                 .with_accepted_state(save_recovery)
                 .map_err(anyhow::Error::from)
                 .and_then(|saved| saved),
+            fatal,
         ),
     }
 }
@@ -259,14 +334,19 @@ fn handle_event(event: SheetEvent, mut status: Signal<String>) {
 /// Reports playback errors and treats fresh-candidate propagation failure as fatal.
 ///
 /// - Complexity: Diagnostic rendering and optional recovery persistence cost.
-fn report_playback(error: PlaybackError, sheet: SheetHandle, mut status: Signal<String>) {
+fn report_playback(
+    error: PlaybackError,
+    sheet: SheetHandle,
+    mut status: Signal<String>,
+    fatal: Signal<Option<String>>,
+) {
     match error {
         PlaybackError::Fatal(error) => {
-            report_build(BuildError::Runtime(Box::new(error)), sheet, status)
+            report_build(BuildError::Runtime(Box::new(error)), sheet, status, fatal)
         }
-        PlaybackError::Build(error) => report_build(error, sheet, status),
+        PlaybackError::Build(error) => report_build(error, sheet, status, fatal),
         PlaybackError::Rejected(error) => {
-            report_build(BuildError::Recovery(Box::new(error)), sheet, status)
+            report_build(BuildError::Recovery(Box::new(error)), sheet, status, fatal)
         }
         error => {
             let message = format!("Playback rejected: {error:?}");
@@ -311,12 +391,13 @@ fn play_recording(
     factory: ModelFactory,
     captured: Signal<Option<Rc<Recording>>>,
     mut status: Signal<String>,
+    fatal: Signal<Option<String>>,
 ) {
     let recording = captured.read().as_ref().cloned();
     if let Some(recording) = recording {
         match sheet.playback(factory, SCHEMA.into(), &recording) {
             Ok(()) => status.set("Fresh playback; zero user recordings".into()),
-            Err(error) => report_playback(error, sheet, status),
+            Err(error) => report_playback(error, sheet, status, fatal),
         }
     }
 }
@@ -324,9 +405,9 @@ fn play_recording(
 /// Requests explicit accepted-aspiration restoration and reports reconstruction errors.
 ///
 /// - Complexity: Factory and accepted-history replay cost.
-fn restore_accepted(sheet: SheetHandle, status: Signal<String>) {
+fn restore_accepted(sheet: SheetHandle, status: Signal<String>, fatal: Signal<Option<String>>) {
     if let Err(error) = sheet.restore_accepted() {
-        report_build(error, sheet, status);
+        report_build(error, sheet, status, fatal);
     }
 }
 
@@ -344,25 +425,36 @@ fn App() -> Element {
         }
     };
     let status = use_signal(|| "Ready".to_owned());
+    let fatal = use_signal(|| None::<String>);
     let captured = use_signal::<Option<Rc<Recording>>>(|| None);
     let sheet = match use_sheet(
         factory.clone(),
         SCHEMA.into(),
-        EventHandler::new(move |event| handle_event(event, status)),
+        EventHandler::new(move |event| handle_event(event, status, fatal)),
     ) {
         Ok(sheet) => sheet,
         Err(error) => {
             let message = error.render(&Renderer::plain());
             eprintln!("{message}");
-            if matches!(error.as_ref(), BuildError::Runtime(_)) {
-                terminate(save_recovery(&RecoveryState {
-                    schema_key: SCHEMA.into(),
-                    transactions: vec![],
-                }));
+            if matches!(error.as_ref(), BuildError::Runtime(_)) && fatal.peek().is_none() {
+                finish_fatal(
+                    &message,
+                    save_recovery(&RecoveryState {
+                        schema_key: SCHEMA.into(),
+                        transactions: vec![],
+                    }),
+                    fatal,
+                );
+            }
+            if let Some(message) = fatal.read().as_ref() {
+                return rsx! { pre { role: "alert", "{message}" } };
             }
             return rsx! { pre { role: "alert", "{message}" } };
         }
     };
+    if let Some(message) = fatal.read().as_ref() {
+        return rsx! { pre { role: "alert", "{message}" } };
+    }
     let history = sheet.with_accepted_state(|accepted| accepted.transactions.len());
     rsx! {
         Theme {
@@ -380,15 +472,15 @@ fn App() -> Element {
                     button { id: "record", onclick: move |_| start_recording(sheet, status), "Start recording" }
                     button { id: "capture", onclick: move |_| capture_recording(sheet, captured, status), "Capture" }
                     button { id: "playback", disabled: captured.read().is_none(),
-                        onclick: move |_| play_recording(sheet, factory.clone(), captured, status), "Fresh playback" }
-                    button { id: "restore", onclick: move |_| restore_accepted(sheet, status), "Restore accepted inputs" }
+                        onclick: move |_| play_recording(sheet, factory.clone(), captured, status, fatal), "Fresh playback" }
+                    button { id: "restore", onclick: move |_| restore_accepted(sheet, status, fatal), "Restore accepted inputs" }
                 }
                 p { id: "history", "Accepted input groups: {history:?}" }
                 p { id: "recording-count", "Last user recording: {sheet.last_recording().is_some()}" }
                 pre { id: "status", role: "status", style: "white-space:pre-wrap", "{status}" }
                 details {
                     summary { "Deliberate fatal runtime test" }
-                    p { "Division by zero saves accepted recovery JSON and exits with status 1." }
+                    p { "Division by zero saves accepted recovery JSON and stops the application." }
                     button { id: "fatal", onclick: move |_| sheet.apply(
                         &[CellEdit { key: "divisor".into(), canonical: "0".into() }], UpdateOrigin::User),
                         "Inject runtime failure"
@@ -404,6 +496,7 @@ fn App() -> Element {
 /// # Errors
 /// Returns construction errors; the deliberate fatal path exits with status 1.
 /// - Complexity: Compilation, three transactions, and persistence cost.
+#[cfg(not(target_arch = "wasm32"))]
 fn fatal_check(factory: ModelFactory) -> anyhow::Result<()> {
     let mut owner = SheetOwner::new(factory, SCHEMA.into())
         .map_err(|error| anyhow::anyhow!("{}", error.render(&Renderer::plain())))?;
@@ -437,6 +530,7 @@ fn fatal_check(factory: ModelFactory) -> anyhow::Result<()> {
 /// # Errors
 /// Returns setup errors in fatal-check mode; the desktop root reports its own setup errors.
 /// - Complexity: Compilation plus application lifetime.
+#[cfg(all(not(target_arch = "wasm32"), feature = "desktop"))]
 fn main() -> anyhow::Result<()> {
     if std::env::args().any(|arg| arg == "--fatal-check") {
         return fatal_check(demo_factory()?);
@@ -453,10 +547,40 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Launches the browser consumer.
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+fn main() {
+    dioxus::LaunchBuilder::web().launch(App);
+}
+
+/// Reports that the example needs a renderer.
+///
+/// # Errors
+/// Returns an error when the target's renderer feature is not enabled.
+#[cfg(any(
+    all(not(target_arch = "wasm32"), not(feature = "desktop")),
+    all(target_arch = "wasm32", not(feature = "web"))
+))]
+fn main() -> anyhow::Result<()> {
+    anyhow::bail!("enable the desktop feature for native targets or web and dioxus/web for wasm")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use adam_web_ui::binding::{CellEdit, HostOutcome, SheetOwner, UpdateOrigin};
+
+    /// Reports whether browser recovery succeeded without hiding the fatal diagnostic.
+    #[test]
+    fn browser_fatal_status_includes_diagnostic_and_storage_outcome() {
+        let saved = browser_fatal_status("division by zero", Ok(()));
+        assert!(saved.contains("division by zero"));
+        assert!(saved.contains("localStorage"));
+        let failed =
+            browser_fatal_status("division by zero", Err(anyhow::anyhow!("quota exceeded")));
+        assert!(failed.contains("division by zero"));
+        assert!(failed.contains("quota exceeded"));
+    }
 
     /// Exposes scope-owned handles while their virtual DOM remains alive.
     #[derive(Clone, Copy)]
@@ -464,6 +588,7 @@ mod tests {
         sheet: SheetHandle,
         status: Signal<String>,
         captured: Signal<Option<Rc<Recording>>>,
+        fatal: Signal<Option<String>>,
     }
 
     /// Mounts the example's real host policy without starting a renderer.
@@ -473,16 +598,18 @@ mod tests {
         let slot: Rc<std::cell::RefCell<Option<Host>>> = consume_context();
         let status = use_signal(String::new);
         let captured = use_signal(|| None);
+        let fatal = use_signal(|| None);
         let sheet = use_sheet(
             demo_factory().unwrap(),
             SCHEMA.into(),
-            EventHandler::new(move |event| handle_event(event, status)),
+            EventHandler::new(move |event| handle_event(event, status, fatal)),
         )
         .unwrap();
         *slot.borrow_mut() = Some(Host {
             sheet,
             status,
             captured,
+            fatal,
         });
         rsx! {}
     }
@@ -498,6 +625,7 @@ mod tests {
             sheet,
             mut status,
             mut captured,
+            fatal,
         } = slot.borrow().unwrap();
         start_recording(sheet, status);
         assert!(status.peek().contains("Recording"));
@@ -506,7 +634,7 @@ mod tests {
         capture_recording(sheet, captured, status);
         assert!(captured.peek().is_some());
         assert!(sheet.last_recording().is_some());
-        play_recording(sheet, demo_factory().unwrap(), captured, status);
+        play_recording(sheet, demo_factory().unwrap(), captured, status, fatal);
         assert_eq!(sheet.cell("width").view().unwrap().text, "8");
         assert!(sheet.last_recording().is_none());
         assert!(status.peek().contains("zero"));
@@ -521,18 +649,18 @@ mod tests {
         assert!(status.peek().contains("Cannot record"));
         capture_recording(sheet, captured, status);
         assert!(status.peek().contains("Capture failed"));
-        restore_accepted(sheet, status);
+        restore_accepted(sheet, status, fatal);
         assert!(sheet.inspect(|_, _| ()).is_ok());
         assert!(!rejected.is_empty());
         captured.set(None);
         status.set("unchanged".into());
-        play_recording(sheet, demo_factory().unwrap(), captured, status);
+        play_recording(sheet, demo_factory().unwrap(), captured, status, fatal);
         assert_eq!(&*status.peek(), "unchanged");
         captured.set(Some(Rc::new(Recording {
             schema_key: "wrong".into(),
             values: vec![],
         })));
-        play_recording(sheet, demo_factory().unwrap(), captured, status);
+        play_recording(sheet, demo_factory().unwrap(), captured, status, fatal);
         assert!(status.peek().contains("SchemaMismatch"));
         let mut rejected_owner = SheetOwner::new(demo_factory().unwrap(), SCHEMA.into()).unwrap();
         let HostOutcome::Rejected(rejection) =
@@ -540,7 +668,7 @@ mod tests {
         else {
             panic!("fixture must reject its named area requirement");
         };
-        report_playback(PlaybackError::Rejected(rejection), sheet, status);
+        report_playback(PlaybackError::Rejected(rejection), sheet, status, fatal);
         assert!(status.peek().contains(" --> sheet_binding.adm2"));
         assert!(status.peek().contains("area_limit"));
         report_build(
@@ -549,6 +677,7 @@ mod tests {
             ))),
             sheet,
             status,
+            fatal,
         );
         assert!(status.peek().contains("missing"));
         handle_event(
@@ -559,6 +688,7 @@ mod tests {
                 ),
             },
             status,
+            fatal,
         );
         assert!(status.peek().contains("Accepted; recording stopped"));
         assert!(sheet.inspect(|_, _| ()).is_ok());

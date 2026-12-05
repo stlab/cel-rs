@@ -5,8 +5,9 @@ edition = "2024"
 description = "Reusable Dioxus + Spectrum Web Components UI for browsing and editing a live adam-rs Sheet"
 
 [features]
-desktop = ["dioxus/desktop"]
-web = ["dioxus-primitives/web"]
+desktop = ["dioxus/desktop", "example"]
+web = ["dioxus-primitives/web", "example"]
+example = []
 
 [dependencies]
 dioxus = { version = "0.7.10", features = [] }
@@ -38,7 +39,7 @@ lightningcss = { version = "1.0.0-alpha.72", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
-web-sys = { version = "0.3", features = ["console"] }
+web-sys = { version = "0.3", features = ["console", "Window", "Storage"] }
 
 [lints]
 workspace = true
@@ -46,4 +47,4 @@ workspace = true
 [[example]]
 name = "sheet-binding"
 path = "examples/sheet_binding.rs"
-required-features = ["desktop"]
+required-features = ["example"]

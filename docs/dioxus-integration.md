@@ -32,6 +32,10 @@ slider's numeric entry.
    candidate before publication. The status shows the source diagnostic, and the
    host explicitly restores the last accepted inputs.
 
+To serve the example with the Dioxus CLI, run the VS Code task
+`web-ui: serve (desktop)` or `web-ui: serve (web)`. The web task also
+requires the `wasm32-unknown-unknown` Rust target.
+
 The [complete example](../adam-web-ui/examples/sheet_binding.rs) contains all
 imports, registration, host policy, controls, and contract-derived tests. Its
 [module fixture](../adam-web-ui/examples/sheet_binding.adm2) contains two roots;
@@ -43,8 +47,13 @@ For an application next to a `cel-rs` checkout, add these dependencies to your
 application's `Cargo.toml`:
 
 ```toml
+[features]
+default = ["desktop"]
+desktop = ["adam-web-ui/desktop", "dioxus/desktop"]
+web = ["adam-web-ui/web", "dioxus/web"]
+
 [dependencies]
-adam-web-ui = { path = "../cel-rs/adam-web-ui", features = ["desktop"] }
+adam-web-ui = { path = "../cel-rs/adam-web-ui" }
 adam-lang = { path = "../cel-rs/adam-lang" }
 cel-parser = { path = "../cel-rs/cel-parser" }
 cel-runtime = { path = "../cel-rs/cel-runtime" }
@@ -53,26 +62,33 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys = { version = "0.3", features = ["Window", "Storage"] }
+
 [dev-dependencies]
 dioxus-ssr = "0.7.10"
 ```
 
 Adjust the paths to your checkout. `adam-web-ui/desktop` forwards
 `dioxus/desktop`. Without that feature, the library selects no renderer.
-A web application selects `dioxus/web` itself and enables `adam-web-ui/web`.
-The standalone example target requires `desktop`.
+For a browser build, disable default features and enable `web` in the
+application, for example with `--no-default-features --features web`.
+The standalone example target requires `desktop` for a native application or
+`web` and `dioxus/web` for a browser.
 
 Copy `sheet_binding.rs` to your application's `src/main.rs` and
 `sheet_binding.adm2` next to it to use the complete application. Its imports are:
 
 ```rust
 use adam_lang::{ModuleCompiler, ModulePath, ModuleSet, TypeRegistry};
+#[cfg(not(target_arch = "wasm32"))]
+use adam_web_ui::binding::SheetOwner;
 use adam_web_ui::{
     BuildError, Renderer, ScalarCodec,
     binding::{
         CellEdit, CheckBox, EditNumber, EditSlider, EditText, HostOutcome,
         HostRejection, ModelFactory, PlaybackError, Recording, RecoveryState,
-        SheetEvent, SheetHandle, SheetOwner, UpdateOrigin, use_sheet,
+        SheetEvent, SheetHandle, UpdateOrigin, use_sheet,
     },
     components::Theme,
     initialize_sheet,
@@ -81,7 +97,9 @@ use cel_parser::{OpLookup, OperationSignature, ResolvedLeafType};
 use cel_runtime::ValueType;
 use dioxus::prelude::*;
 use serde::Serialize;
-use std::{io::Write, path::Path, rc::Rc};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::{io::Write, rc::Rc};
 ```
 
 ## Register types and select a root
@@ -139,7 +157,7 @@ explicit operation. The application passes its handler to the hook:
 use_sheet(
     factory.clone(),
     SCHEMA.into(),
-    EventHandler::new(move |event| handle_event(event, status)),
+    EventHandler::new(move |event| handle_event(event, status, fatal)),
 )
 ```
 
@@ -180,7 +198,7 @@ The example's host policy distinguishes these outcomes:
 | `RecordingFailed` | Report the stopped recorder. Keep the newly accepted model, publication, and history. |
 | `Rejected(Input)` or `Rejected(Binding)` | Report the input/configuration problem without automatic reconstruction. |
 | `Rejected(Validation)` or `Rejected(Mutation)` | Report owned source diagnostics, then explicitly call `restore_accepted`. Report restoration errors too. |
-| `Fatal` | Report the owned runtime diagnostic, attempt accepted recovery persistence, then exit nonzero. Never restore, retry, or replace the retired model. |
+| `Fatal` | Report the owned runtime diagnostic and attempt accepted recovery persistence. On desktop, exit nonzero; in a browser, replace the controls with a fatal error and persistence status. Never restore, retry, or replace the retired model. |
 
 A rejected owner transaction preserves accepted views and history but makes live
 inspection unavailable until explicit restoration. After an input error, use
@@ -224,9 +242,12 @@ is `10`, not the original `20`.
 ## Persist fatal recovery inputs
 
 Expand **Deliberate fatal runtime test** and select **Inject runtime failure**.
-The host sets `divisor` to zero, triggering integer division failure. It reports
-the diagnostic, attempts to write `sheet-binding-recovery.json` in the launch
-directory, reports any persistence error, and exits with status `1`.
+The host sets `divisor` to zero, triggering integer division failure. On desktop,
+it reports the diagnostic, attempts to write `sheet-binding-recovery.json` in
+the launch directory, reports any persistence error, and exits with status `1`.
+In a browser, it instead stores the JSON in localStorage under
+`stlab.sheet-binding.recovery.v1` and replaces the controls with a fatal error
+and persistence status. Storage errors appear in that message.
 Use a separate process to verify termination without closing a test harness:
 
 ```bash
@@ -247,8 +268,8 @@ the owner's one accepted journal through
 unclamped aspirations. The document contains no closures or runtime IDs.
 The host must supply trusted operation/type/codec registrations when rebuilding
 in a later process; JSON does not contain executable application code.
-The example writes recovery inputs but does not implement a recovery-file loader.
-Remove or archive the named recovery file after examining it.
+The example writes recovery inputs but does not automatically load them.
+Remove or archive the recovery file or localStorage entry after examining it.
 
 ## Keep ownership on the event loop
 
