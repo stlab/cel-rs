@@ -36,6 +36,21 @@ function mount(value = "12", start = 0, end = value.length) {
     return {field, frames, source, writes};
 }
 
+test("Enter commits, Escape cancels, and repeated arrows form one released gesture", () => {
+    const {field, frames, source} = mount();
+    field.fire("keydown", {key:"Enter"});
+    field.fire("keydown", {key:"ArrowUp"});
+    field.fire("keydown", {key:"ArrowUp", repeat:true});
+    field.fire("keyup", {key:"ArrowUp"});
+    field.fire("keydown", {key:"Escape"});
+    assert.deepEqual(frames.map(frame=>frame.action),
+        ["ready","commit","gesture_begin","up","up","gesture_commit","escape"]);
+    field.fire("compositionstart");
+    field.fire("keydown", {key:"Enter",isComposing:true});
+    assert.equal(frames.at(-1).action, "start");
+    source.close();
+});
+
 test("delayed post-end final never submits captured numeric intermediate", async () => {
     const {field, source, writes} = mount();
     field.fire("compositionstart", {}, "12", 0, 2);

@@ -7,6 +7,7 @@
 export function createNumericSource(element, token, send) {
     let epoch = "0", sequence = 0n, sessionId = 0n;
     let session = null, fence = null, stopped = false;
+    let stepping = false;
     let lastValue = element.value;
     let lastSelection = [element.selectionStart,element.selectionEnd,element.selectionDirection];
     const listeners = [];
@@ -181,6 +182,7 @@ export function createNumericSource(element, token, send) {
         if (message.kind === "reset") {
             epoch = message.epoch;
             session = fence = null;
+            stepping = false;
             element.disabled = message.disabled;
             element.readOnly = message.readonly;
             element.value = message.value;
@@ -211,16 +213,37 @@ export function createNumericSource(element, token, send) {
         listen("input", input);
         listen("compositionend", end);
         listen("focus", event => emit("focus",event));
-        listen("blur", event => { session = fence = null; emit("blur",event); });
+        listen("blur", event => {
+            session = fence = null;
+            if (stepping) { stepping = false; emit("gesture_commit",event); }
+            emit("blur",event);
+        });
         listen("keydown", event => {
             if (session?.ended && !event.isComposing) {
                 session = fence = null;
                 emit("cancel", event);
             }
+            if (event.key === "Escape") {
+                session = fence = null;
+                stepping = false;
+                emit("escape",event);
+                return;
+            }
             if (session || event.isComposing) return;
+            if (event.key === "Enter") {
+                event.preventDefault();
+                emit("commit",event);
+            }
             if (event.key === "ArrowUp" || event.key === "ArrowDown") {
                 event.preventDefault();
+                if (!stepping) { stepping = true; emit("gesture_begin",event); }
                 emit(event.key === "ArrowUp" ? "up" : "down",event);
+            }
+        });
+        listen("keyup", event => {
+            if (stepping && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+                stepping = false;
+                emit("gesture_commit",event);
             }
         });
         emit("ready");

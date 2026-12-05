@@ -8,7 +8,7 @@ use super::types::*;
 use super::{CaptureError, PlaybackError, Recording, recording};
 use crate::{BuildError, BuiltSheet, Labels, PreparedWrite, RuntimeFailure, ValidationIssue};
 use adam_lang::ParsedSheet;
-use adam_rs::{CellId, Error};
+use adam_rs::{CellId, Error, SheetCheckpoint};
 use std::{collections::HashSet, rc::Rc};
 
 /// Owns a live model or permanently retires it after a mutating failure.
@@ -19,10 +19,25 @@ enum ModelState {
     Retired,
 }
 
+/// Owns the starting state and actual ordered preview groups for one key.
+struct Gesture {
+    key: String,
+    start: SheetCheckpoint,
+    transactions: Vec<Vec<CellEdit>>,
+}
+
+/// Transfers one committed interaction and its recorder outcome to reactive hosts.
+pub(super) struct GestureCommit {
+    pub transactions: Vec<Vec<CellEdit>>,
+    pub outcome: HostOutcome,
+}
+
 /// Owns one event-loop-confined model, optional history, and immutable publication.
 ///
 /// Conversion errors preserve the model and redo. Mutating errors discard the
 /// model; retained views are the last successful publication, not live inspection.
+/// A pending gesture admits only its key's bound user submissions; previews
+/// publish immediately but enter history and recording only at commit.
 ///
 /// # Examples
 /// ```
@@ -41,17 +56,19 @@ pub struct SheetOwner {
     views: Vec<Rc<CellView>>,
     recording_results: Option<(String, Vec<String>)>,
     recordings: Vec<Rc<Recording>>,
+    gesture: Option<Gesture>,
 }
 
 impl SheetOwner {
-    /// Starts installation history at the current live state without changing its options.
+    /// Starts installation history at the current state and discards prior gesture ownership.
     ///
     /// - Complexity: Checkpoint cost plus destruction of prior checkpoints.
     pub(super) fn begin_installation(&mut self) {
+        let pending_gesture = self.gesture.take().is_some();
         if self
             .history
             .as_ref()
-            .is_some_and(|history| history.can_undo() || history.can_redo())
+            .is_some_and(|history| pending_gesture || history.can_undo() || history.can_redo())
             && let ModelState::Live(built) = &self.model
         {
             self.history = Some(SheetHistory::new(&built.parsed));
@@ -77,6 +94,7 @@ impl SheetOwner {
             views,
             recording_results: None,
             recordings: Vec::new(),
+            gesture: None,
         })
     }
 
@@ -94,11 +112,51 @@ impl SheetOwner {
     /// # Examples
     /// See [`SheetOwner`].
     pub fn apply(&mut self, edits: &[CellEdit], origin: UpdateOrigin) -> HostOutcome {
+        self.apply_from(edits, origin, None)
+    }
+
+    /// Submits one key's user aspiration, previewing when that key owns a gesture.
+    ///
+    /// Rejections and retirement follow [`Self::apply`]. An unrelated active
+    /// gesture rejects the submission before mutation.
+    ///
+    /// - Complexity: Transaction costs plus key bytes and retained preview text.
+    ///
+    /// # Examples
+    /// See [`SheetOwner`]; after `owner.begin_gesture("count")?`,
+    /// `owner.submit("count", "2".into())` previews without recording history.
+    pub fn submit(&mut self, key: &str, canonical: String) -> HostOutcome {
+        self.apply_from(
+            &[CellEdit {
+                key: key.into(),
+                canonical,
+            }],
+            UpdateOrigin::User,
+            Some(key),
+        )
+    }
+
+    /// Applies a bound preview only when its key owns the active gesture.
+    ///
+    /// - Complexity: Transaction costs plus owned edit bytes for accepted previews.
+    pub(super) fn apply_from(
+        &mut self,
+        edits: &[CellEdit],
+        origin: UpdateOrigin,
+        key: Option<&str>,
+    ) -> HostOutcome {
         let ModelState::Live(built) = &self.model else {
             return HostOutcome::Rejected(HostRejection::Binding(BindingError::RetiredInstance));
         };
         if edits.is_empty() {
             return HostOutcome::Accepted;
+        }
+        if self.gesture.as_ref().is_some_and(|gesture| {
+            key != Some(gesture.key.as_str())
+                || origin != UpdateOrigin::User
+                || edits.iter().any(|edit| edit.key != gesture.key)
+        }) {
+            return HostOutcome::Rejected(HostRejection::Binding(BindingError::GestureInProgress));
         }
         let prepared = match prepare(built, edits) {
             Ok(prepared) => prepared,
@@ -124,12 +182,151 @@ impl SheetOwner {
             Ok(views) => views,
             Err(error) => return HostOutcome::Rejected(error.into()),
         };
-        if let Some(history) = &mut self.history {
+        if self.gesture.is_none()
+            && let Some(history) = &mut self.history
+        {
             history.record(&built.parsed);
         }
         self.views = views;
         self.model = ModelState::Live(built);
+        if let Some(gesture) = &mut self.gesture {
+            gesture.transactions.push(edits.to_vec());
+            return HostOutcome::Accepted;
+        }
         self.record_accepted(origin)
+    }
+
+    /// Captures one starting state for a key without changing history or redo.
+    ///
+    /// # Errors
+    /// Returns key/capability, retired-instance, or overlapping-gesture errors.
+    ///
+    /// - Complexity: Key lookup and checkpoint costs.
+    ///
+    /// # Examples
+    /// See [`SheetOwner`]; call `owner.begin_gesture("count")` before bound previews.
+    pub fn begin_gesture(&mut self, key: &str) -> Result<(), BindingError> {
+        let ModelState::Live(built) = &self.model else {
+            return Err(BindingError::RetiredInstance);
+        };
+        if self.gesture.is_some() {
+            return Err(BindingError::GestureInProgress);
+        }
+        let view = self
+            .views
+            .iter()
+            .find(|view| view.key == key)
+            .ok_or_else(|| BindingError::UnknownKey(key.into()))?;
+        if view.flags.readonly {
+            return Err(BindingError::IncompatibleEditor(key.into()));
+        }
+        if !view.codec_supported {
+            return Err(BindingError::UnsupportedCodec(key.into()));
+        }
+        self.gesture = Some(Gesture {
+            key: key.into(),
+            start: built.parsed.checkpoint(),
+            transactions: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Reports whether a live interaction owns previews.
+    pub(super) fn has_gesture(&self) -> bool {
+        self.gesture.is_some()
+    }
+
+    /// Commits the originating key's previews as one history and recorder action.
+    ///
+    /// Returns false when no preview was accepted. Recorder failure retains the commit
+    /// and stops recording; reactive hosts receive that outcome through `CellBinding`.
+    ///
+    /// # Errors
+    /// Returns retired-instance or wrong-owner errors without restoring a failed model.
+    ///
+    /// - Complexity: Checkpoint, capture, and retained transaction destruction costs.
+    ///
+    /// # Examples
+    /// See [`Self::begin_gesture`]; `owner.commit_gesture("count")` ends the interaction.
+    pub fn commit_gesture(&mut self, key: &str) -> Result<bool, BindingError> {
+        self.finish_gesture(key).map(|result| result.is_some())
+    }
+
+    /// Transfers committed groups and recorder outcome to the host notification boundary.
+    ///
+    /// - Complexity: Checkpoint and capture costs.
+    pub(super) fn finish_gesture(
+        &mut self,
+        key: &str,
+    ) -> Result<Option<GestureCommit>, BindingError> {
+        self.inspect(|_, _| ())?;
+        if self
+            .gesture
+            .as_ref()
+            .is_some_and(|gesture| gesture.key != key)
+        {
+            return Err(BindingError::GestureInProgress);
+        }
+        let Some(gesture) = self.gesture.take() else {
+            return Ok(None);
+        };
+        if gesture.transactions.is_empty() {
+            return Ok(None);
+        }
+        if let ModelState::Live(built) = &self.model
+            && let Some(history) = &mut self.history
+        {
+            history.record(&built.parsed);
+        }
+        Ok(Some(GestureCommit {
+            transactions: gesture.transactions,
+            outcome: self.record_accepted(UpdateOrigin::User),
+        }))
+    }
+
+    /// Restores the originating key's starting state without changing redo.
+    ///
+    /// Returns false when no gesture exists.
+    ///
+    /// # Errors
+    /// Returns wrong-owner or retired-instance errors; publication failure retires
+    /// the model and preserves the owned diagnostic without attempting recovery.
+    ///
+    /// - Complexity: Checkpoint restore and publication costs.
+    ///
+    /// # Examples
+    /// See [`Self::begin_gesture`]; `owner.cancel_gesture("count")` discards previews.
+    pub fn cancel_gesture(&mut self, key: &str) -> Result<bool, BindingError> {
+        self.inspect(|_, _| ())?;
+        if self
+            .gesture
+            .as_ref()
+            .is_some_and(|gesture| gesture.key != key)
+        {
+            return Err(BindingError::GestureInProgress);
+        }
+        self.cancel_pending_gesture()
+    }
+
+    /// Restores a live pending gesture without propagating or discarding redo.
+    ///
+    /// - Complexity: Checkpoint restore, publication, and transaction destruction costs.
+    fn cancel_pending_gesture(&mut self) -> Result<bool, BindingError> {
+        let ModelState::Live(built) = &mut self.model else {
+            return Err(BindingError::RetiredInstance);
+        };
+        let Some(gesture) = self.gesture.take() else {
+            return Ok(false);
+        };
+        built.parsed.restore(&gesture.start);
+        match publish(built, &self.views) {
+            Ok(views) => self.views = views,
+            Err(error) => {
+                self.model = ModelState::Retired;
+                return Err(BindingError::Publication(error));
+            }
+        }
+        Ok(true)
     }
 
     /// Returns whether an enabled history has a preceding checkpoint.
@@ -154,7 +351,9 @@ impl SheetOwner {
         self.inspect(|_, _| self.history.as_ref().is_some_and(SheetHistory::can_redo))
     }
 
-    /// Restores the preceding checkpoint, or returns false without changes.
+    /// Cancels pending previews and restores the preceding history checkpoint if present.
+    ///
+    /// Returns whether history navigated; cancellation can occur when false.
     ///
     /// # Errors
     /// Returns `RetiredInstance` when unavailable, or `Publication` with the original
@@ -168,7 +367,9 @@ impl SheetOwner {
         self.navigate(HistoryDirection::Undo)
     }
 
-    /// Restores the following checkpoint, or returns false without changes.
+    /// Cancels pending previews and restores the following history checkpoint if present.
+    ///
+    /// Returns whether history navigated; cancellation can occur when false.
     ///
     /// # Errors
     /// Returns `RetiredInstance` when unavailable, or `Publication` with the original
@@ -186,6 +387,7 @@ impl SheetOwner {
     ///
     /// - Complexity: Checkpoint restore and publication costs.
     fn navigate(&mut self, direction: HistoryDirection) -> Result<bool, BindingError> {
+        self.cancel_pending_gesture()?;
         let ModelState::Live(built) = &mut self.model else {
             return Err(BindingError::RetiredInstance);
         };

@@ -201,10 +201,12 @@ pub enum BindingError {
     RetiredInstance,
     /// No usable model is available.
     Unavailable,
-    /// Publication failed after navigation, retiring the model without recovery.
+    /// Publication failed after checkpoint restoration, retiring the model without recovery.
     Publication(PublicationError),
     /// Another transaction currently owns the candidate.
     ReentrantMutation,
+    /// Another gesture owns previews, or an unrelated edit attempted to join it.
+    GestureInProgress,
 }
 
 impl std::fmt::Display for BindingError {
@@ -230,6 +232,7 @@ impl std::fmt::Display for BindingError {
             Self::Unavailable => f.write_str("model is unavailable"),
             Self::Publication(error) => write!(f, "model publication failed: {error:?}"),
             Self::ReentrantMutation => f.write_str("model transaction is already in progress"),
+            Self::GestureInProgress => f.write_str("another gesture owns the model interaction"),
         }
     }
 }

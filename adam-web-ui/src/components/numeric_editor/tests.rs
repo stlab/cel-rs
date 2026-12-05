@@ -1,6 +1,31 @@
 //! Verifies numeric adapter decisions independently of a mounted model.
 use super::*;
 
+/// Releases/cancels only active gestures and rejects stale release after reset.
+#[test]
+fn gesture_boundaries_are_once_only_and_reset_invalidates_release() {
+    let mut gesture = GestureTracker::default();
+    assert_eq!(gesture.transition(GesturePhase::Begin, true), None);
+    assert_eq!(
+        gesture.transition(GesturePhase::Begin, false),
+        Some(GesturePhase::Begin)
+    );
+    assert_eq!(gesture.transition(GesturePhase::Begin, false), None);
+    assert_eq!(
+        gesture.transition(GesturePhase::Commit, true),
+        Some(GesturePhase::Commit)
+    );
+    assert_eq!(gesture.transition(GesturePhase::Cancel, false), None);
+    gesture.transition(GesturePhase::Begin, false);
+    assert_eq!(
+        gesture.transition(GesturePhase::Cancel, true),
+        Some(GesturePhase::Cancel)
+    );
+    gesture.transition(GesturePhase::Begin, false);
+    gesture.reset(1);
+    assert_eq!(gesture.transition(GesturePhase::Commit, false), None);
+}
+
 /// Resolves an independently specified locale fixture for transition tests.
 fn locale() -> NumberLocale {
     serde_json::from_str(

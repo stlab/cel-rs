@@ -1,4 +1,5 @@
 //! Exercises numeric callbacks through mounted eval receivers and source-captured snapshots.
+use super::number::{CommitPolicy, GesturePhase};
 use super::*;
 use crate::input::{InputError, NumberKind, NumericRange};
 use dioxus::{
@@ -122,6 +123,7 @@ struct Gate {
     held: bool,
     fail: bool,
     wakers: Vec<std::task::Waker>,
+    script_match: Option<String>,
 }
 
 impl Gate {
@@ -178,7 +180,13 @@ impl Document for NodeDocument {
         let gate = script
             .contains("Ok: formatNumber(")
             .then(|| self.gate.clone())
-            .flatten();
+            .flatten()
+            .filter(|gate| {
+                gate.borrow()
+                    .script_match
+                    .as_ref()
+                    .is_none_or(|needle| script.contains(needle))
+            });
         let message = result
             .as_ref()
             .and_then(|result: &serde_json::Value| result["messages"].get(0))
@@ -341,6 +349,9 @@ struct Controls {
     invalid: Signal<bool>,
     range: Signal<Option<NumericRange>>,
     locale: Signal<Option<String>>,
+    policy: Signal<CommitPolicy>,
+    fraction_digits: Signal<Option<u8>>,
+    reset_revision: Signal<u64>,
 }
 
 /// Shares fixture observations with the owning test.
@@ -349,6 +360,180 @@ struct Observed {
     controls: Option<Controls>,
     writes: Vec<Option<String>>,
     errors: Vec<InputError>,
+    gestures: Vec<GesturePhase>,
+    sheet: Option<crate::binding::SheetHandle>,
+    changes: Vec<crate::binding::ModelChange>,
+}
+
+/// Mounts a history-enabled bound editor with deferred text commits.
+fn bound_host() -> Element {
+    use crate::binding::*;
+    let observed: Rc<RefCell<Observed>> = consume_context();
+    let events = observed.clone();
+    let sheet = use_sheet(
+        Rc::new(|| crate::build_sheet("sheet s { cell x: f64 = 1.0; }", "bound.adm2")),
+        SheetOptions { history: true },
+        EventHandler::new(move |event: SheetEvent| {
+            if let Some(change) = event.change {
+                events.borrow_mut().changes.push(change);
+            }
+        }),
+    )
+    .unwrap();
+    observed.borrow_mut().sheet = Some(sheet);
+    rsx! { Theme { EditNumber { bind: sheet.cell("x"), commit_policy: CommitPolicy::OnCommit, fraction_digits: 2 } } }
+}
+
+/// Exercises draft resets and repeated keyboard preview transactions through the bound control.
+#[tokio::test]
+async fn mounted_binding_groups_repeated_steps_and_undo_discards_dirty_draft() {
+    use crate::binding::ModelChange;
+    let observed = Rc::new(RefCell::new(Observed::default()));
+    let mut dom = VirtualDom::new(bound_host);
+    dom.provide_root_context(observed.clone());
+    dom.provide_root_context(Rc::new(NodeDocument::default()) as Rc<dyn Document>);
+    let id = dom
+        .rebuild_to_vec()
+        .edits
+        .into_iter()
+        .find_map(|mutation| match mutation {
+            Mutation::SetAttribute {
+                name: "data-adam-number-source",
+                value: dioxus::core::AttributeValue::Text(token),
+                ..
+            } => Some(ElementId(token.parse().unwrap())),
+            _ => None,
+        })
+        .unwrap();
+    settle(&mut dom).await;
+    let sheet = observed.borrow().sheet.unwrap();
+    focus(&mut dom, id, "focus");
+    input(&mut dom, id, "50");
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+    focus(&mut dom, id, "commit");
+    focus(&mut dom, id, "blur");
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "50");
+    focus(&mut dom, id, "focus");
+    input(&mut dom, id, "999");
+    sheet.undo().unwrap();
+    focus(&mut dom, id, "blur");
+    settle(&mut dom).await;
+    assert_display(id, "1.00");
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+    observed.borrow_mut().changes.clear();
+    focus(&mut dom, id, "gesture_begin");
+    for expected in ["2", "3", "4"] {
+        focus(&mut dom, id, "up");
+        settle(&mut dom).await;
+        assert_eq!(sheet.cell("x").view().unwrap().text, expected);
+    }
+    focus(&mut dom, id, "gesture_commit");
+    {
+        let observed = observed.borrow();
+        assert!(
+            matches!(observed.changes.as_slice(), [ModelChange::Preview, ModelChange::Preview,
+            ModelChange::Preview, ModelChange::Committed { transactions, .. }] if transactions.len() == 3)
+        );
+    }
+    sheet.undo().unwrap();
+    settle(&mut dom).await;
+    assert_display(id, "1.00");
+    sheet.redo().unwrap();
+    settle(&mut dom).await;
+    assert_display(id, "4.00");
+    focus(&mut dom, id, "gesture_begin");
+    focus(&mut dom, id, "up");
+    settle(&mut dom).await;
+    frame(&mut dom, id, "fatal", "");
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "4");
+    drop(dom);
+    assert!(matches!(
+        observed.borrow().changes.last(),
+        Some(ModelChange::GestureCancelled)
+    ));
+}
+
+/// Dispatches a pointer boundary to a mounted gesture wrapper.
+fn pointer(dom: &VirtualDom, id: ElementId, name: &'static str) {
+    dioxus_html::set_event_converter(Box::new(dioxus_html::SerializedHtmlEventConverter));
+    let mut data = serde_json::to_value(dioxus_html::SerializedMouseData::default()).unwrap();
+    let serde_json::Value::Object(fields) = serde_json::json!({
+        "pointer_id":1, "width":1.0, "height":1.0, "pressure":0.0, "tangential_pressure":0.0,
+        "tilt_x":0, "tilt_y":0, "twist":0, "pointer_type":"mouse", "is_primary":true,
+    }) else {
+        unreachable!("pointer fields form an object")
+    };
+    data.as_object_mut().unwrap().extend(fields);
+    let data: dioxus_html::SerializedPointerData = serde_json::from_value(data).unwrap();
+    dom.runtime().handle_event(
+        name,
+        Event::new(
+            Rc::new(dioxus_html::PlatformEventData::new(Box::new(data))),
+            true,
+        ),
+        id,
+    );
+}
+
+/// Verifies mounted slider pointer release and cancellation produce balanced boundaries.
+#[tokio::test]
+async fn mounted_slider_pointer_boundaries_commit_or_cancel_once() {
+    let (mut dom, observed, _) = mount_config(
+        false,
+        NumberKind::F64,
+        true,
+        Rc::new(NodeDocument::default()),
+    );
+    settle(&mut dom).await;
+    let mut controls = observed.borrow().controls.unwrap();
+    controls.range.set(Some(NumericRange {
+        min: "0".into(),
+        max: "100".into(),
+    }));
+    let id = dom
+        .render_immediate_to_vec()
+        .edits
+        .into_iter()
+        .find_map(|mutation| match mutation {
+            Mutation::NewEventListener { name, id } if name == "pointercancel" => Some(id),
+            _ => None,
+        })
+        .unwrap();
+    pointer(&dom, id, "pointerdown");
+    pointer(&dom, id, "pointerup");
+    pointer(&dom, id, "lostpointercapture");
+    pointer(&dom, id, "pointerdown");
+    pointer(&dom, id, "pointercancel");
+    pointer(&dom, id, "pointerup");
+    assert_eq!(
+        observed.borrow().gestures,
+        vec![
+            GesturePhase::Begin,
+            GesturePhase::Commit,
+            GesturePhase::Begin,
+            GesturePhase::Cancel
+        ]
+    );
+    pointer(&dom, id, "pointerdown");
+    controls.disabled.set(true);
+    settle(&mut dom).await;
+    assert_eq!(
+        observed.borrow().gestures.last(),
+        Some(&GesturePhase::Cancel)
+    );
+    let before = observed.borrow().gestures.len();
+    pointer(&dom, id, "pointerup");
+    assert_eq!(observed.borrow().gestures.len(), before);
+    controls.disabled.set(false);
+    settle(&mut dom).await;
+    pointer(&dom, id, "pointerdown");
+    drop(dom);
+    assert_eq!(
+        observed.borrow().gestures.last(),
+        Some(&GesturePhase::Cancel)
+    );
 }
 
 /// Renders an editor with live controlled state and independently observable callbacks.
@@ -359,6 +544,9 @@ fn host((optional, kind, slider): (bool, NumberKind, bool)) -> Element {
     let invalid = use_signal(|| false);
     let range = use_signal(|| None::<NumericRange>);
     let locale = use_signal(|| Some("en-US".to_string()));
+    let policy = use_signal(CommitPolicy::default);
+    let fraction_digits = use_signal(|| None);
+    let reset_revision = use_signal(|| 0);
     let observed: Rc<RefCell<Observed>> = consume_context();
     observed.borrow_mut().controls = Some(Controls {
         value,
@@ -367,14 +555,20 @@ fn host((optional, kind, slider): (bool, NumberKind, bool)) -> Element {
         invalid,
         range,
         locale,
+        policy,
+        fraction_digits,
+        reset_revision,
     });
     let errors = observed.clone();
+    let gestures = observed.clone();
     rsx! {
         Theme {
             if slider {
                 NumericSlider {
                     id: "amount", label: "Amount", value, kind, range, step: "1",
                     disabled, readonly, invalid, locale: locale(), optional,
+                    commit_policy: policy(), fraction_digits: fraction_digits(), reset_revision: reset_revision(),
+                    on_gesture: move |phase| gestures.borrow_mut().gestures.push(phase),
                     on_value: move |v| observed.borrow_mut().writes.push(v),
                     on_error: move |e| errors.borrow_mut().errors.push(e),
                 }
@@ -385,12 +579,122 @@ fn host((optional, kind, slider): (bool, NumberKind, bool)) -> Element {
                 range,
                 step: "1", disabled, readonly, invalid,
                 locale: locale(), optional,
+                commit_policy: policy(), fraction_digits: fraction_digits(), reset_revision: reset_revision(),
+                on_gesture: move |phase| gestures.borrow_mut().gestures.push(phase),
                 on_value: move |v| observed.borrow_mut().writes.push(v),
                 on_error: move |e| errors.borrow_mut().errors.push(e),
             }
             }
         }
     }
+}
+
+/// Exercises commit policy, rounded display, Escape, and reset through mounted receivers.
+#[tokio::test]
+async fn mounted_committed_drafts_submit_once_and_reset_without_resurrection() {
+    let gate = Rc::new(RefCell::new(Gate::default()));
+    let document = Rc::new(NodeDocument {
+        owner: Default::default(),
+        gate: Some(gate.clone()),
+    });
+    let (mut dom, observed, id) = mount_config(false, NumberKind::F64, false, document);
+    let mut controls = observed.borrow().controls.unwrap();
+    controls.policy.set(CommitPolicy::OnCommit);
+    controls.fraction_digits.set(Some(2));
+    controls.value.set(Some("386.6666666666667".into()));
+    settle(&mut dom).await;
+    assert_display(id, "386.67");
+    focus(&mut dom, id, "focus");
+    focus(&mut dom, id, "commit");
+    assert!(observed.borrow().writes.is_empty());
+    input(&mut dom, id, "123");
+    assert!(observed.borrow().writes.is_empty());
+    focus(&mut dom, id, "commit");
+    focus(&mut dom, id, "blur");
+    assert_eq!(observed.borrow().writes, vec![Some("123".into())]);
+    focus(&mut dom, id, "focus");
+    input(&mut dom, id, "-");
+    focus(&mut dom, id, "blur");
+    assert!(!observed.borrow().errors.is_empty());
+    assert_eq!(observed.borrow().writes.len(), 1);
+    focus(&mut dom, id, "focus");
+    input(&mut dom, id, "50");
+    focus(&mut dom, id, "escape");
+    focus(&mut dom, id, "blur");
+    assert_eq!(observed.borrow().writes.len(), 1);
+    gate.borrow_mut().held = true;
+    controls.value.set(Some("25".into()));
+    settle(&mut dom).await;
+    assert!(!gate.borrow().wakers.is_empty());
+    focus(&mut dom, id, "focus");
+    input(&mut dom, id, "777");
+    controls.value.set(Some("8".into()));
+    controls.reset_revision.set(1);
+    settle(&mut dom).await;
+    gate.borrow_mut().release();
+    settle(&mut dom).await;
+    assert_display(id, "8.00");
+    focus(&mut dom, id, "blur");
+    assert_eq!(observed.borrow().writes.len(), 1);
+}
+
+/// Defers optional composition clearing and retains explicit formatter support errors.
+#[tokio::test]
+async fn mounted_optional_commit_waits_for_composition_and_reports_invalid_precision() {
+    let (mut dom, observed, id) = mount(true);
+    let mut controls = observed.borrow().controls.unwrap();
+    controls.policy.set(CommitPolicy::OnCommit);
+    settle(&mut dom).await;
+    focus(&mut dom, id, "focus");
+    composition(&mut dom, id, "compositionstart");
+    input(&mut dom, id, "");
+    focus(&mut dom, id, "commit");
+    assert!(observed.borrow().writes.is_empty());
+    composition(&mut dom, id, "compositionend");
+    assert!(observed.borrow().writes.is_empty());
+    focus(&mut dom, id, "commit");
+    focus(&mut dom, id, "blur");
+    assert_eq!(observed.borrow().writes, vec![None]);
+    controls.fraction_digits.set(Some(255));
+    settle(&mut dom).await;
+    assert!(
+        observed
+            .borrow()
+            .errors
+            .iter()
+            .any(|error| matches!(error, InputError::Locale(_)))
+    );
+    assert_eq!(observed.borrow().writes, vec![None]);
+    controls.fraction_digits.set(Some(2));
+    settle(&mut dom).await;
+    assert_display(id, "12.00");
+}
+
+/// Rejects late replies from previous precision settings, even when the model value is unchanged.
+#[tokio::test]
+async fn mounted_fraction_digits_rejects_late_previous_options() {
+    let gate = Rc::new(RefCell::new(Gate {
+        held: true,
+        script_match: Some("\"minimumFractionDigits\":2".into()),
+        ..Default::default()
+    }));
+    let document = Rc::new(NodeDocument {
+        owner: Default::default(),
+        gate: Some(gate.clone()),
+    });
+    let (mut dom, observed, id) = mount_config(false, NumberKind::F64, false, document);
+    let mut controls = observed.borrow().controls.unwrap();
+    controls.value.set(Some("12.345".into()));
+    controls.fraction_digits.set(Some(2));
+    settle(&mut dom).await;
+    assert!(!gate.borrow().wakers.is_empty());
+    controls.fraction_digits.set(Some(3));
+    settle(&mut dom).await;
+    assert_display(id, "12.345");
+    gate.borrow_mut().release();
+    settle(&mut dom).await;
+    assert_display(id, "12.345");
+    assert!(observed.borrow().writes.is_empty());
 }
 
 /// Mounts a real editor and records its opaque native source identity.

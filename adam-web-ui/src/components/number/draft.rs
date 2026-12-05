@@ -4,6 +4,39 @@
 use super::{NormalizedDraft, NumberLocale, normalize_draft};
 use crate::input::{InputError, NumberKind};
 
+/// Selects when a complete user-entered draft submits.
+///
+/// # Examples
+/// ```
+/// use adam_web_ui::components::number::CommitPolicy;
+/// assert_eq!(CommitPolicy::default(), CommitPolicy::OnInput);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CommitPolicy {
+    /// Submits each complete input.
+    #[default]
+    OnInput,
+    /// Submits dirty text on explicit commit or blur.
+    OnCommit,
+}
+
+/// Identifies a model-independent interaction boundary.
+///
+/// # Examples
+/// ```
+/// use adam_web_ui::components::number::GesturePhase;
+/// assert_ne!(GesturePhase::Commit, GesturePhase::Cancel);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GesturePhase {
+    /// Starts a grouped interaction.
+    Begin,
+    /// Accepts all preview transactions as one action.
+    Commit,
+    /// Discards preview transactions.
+    Cancel,
+}
+
 /// Carries synchronous native events or revision-tagged formatting replies.
 ///
 /// `generation` identifies the binding instance, not a model value revision.
@@ -19,8 +52,14 @@ pub enum DraftEvent {
     Input(String),
     /// Captures the originating locale.
     Focus,
-    /// Restores latest model display without submitting.
+    /// Commits according to policy and restores the latest model display.
     Blur,
+    /// Submits a complete dirty draft unless composing.
+    Commit,
+    /// Discards local text without submitting.
+    Cancel,
+    /// Discards local text after synchronization and invalidates formatter replies.
+    Reset,
     /// Suppresses submissions until composition ends.
     CompositionStart,
     /// Processes the final composed draft.
@@ -106,14 +145,39 @@ pub struct NumberDraft {
     submitted: Option<String>,
     /// Allows localization of authoritative model text, never of an entered draft.
     format_visible: bool,
+    /// Selects the submission boundary.
+    policy: CommitPolicy,
+    /// Distinguishes actual input from model formatting.
+    dirty: bool,
 }
 
 impl NumberDraft {
+    /// Selects the submission boundary without submitting existing text.
+    ///
+    /// # Examples
+    /// ```
+    /// use adam_web_ui::components::number::{CommitPolicy, NumberDraft};
+    /// NumberDraft::default().set_commit_policy(CommitPolicy::OnCommit);
+    /// ```
+    pub fn set_commit_policy(&mut self, policy: CommitPolicy) {
+        self.policy = policy;
+    }
+
+    /// Returns whether actual input awaits submission.
+    ///
+    /// # Examples
+    /// ```
+    /// assert!(!adam_web_ui::components::number::NumberDraft::default().is_dirty());
+    /// ```
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
     /// Applies a synchronous event belonging to this binding instance.
     ///
     /// Queue asynchronous native events through [`Self::reduce_stamped`].
     /// Focus retains its locale; composition never submits intermediate text.
-    /// Blur restores the latest display without submitting. Disabled/readonly
+    /// Blur commits dirty text under `OnCommit`, then restores the display. Disabled/readonly
     /// updates discard local drafts. Formatter replies never replace focused
     /// user edits, and stale generations/revisions have no effect.
     ///
@@ -153,6 +217,7 @@ impl NumberDraft {
                     self.local = false;
                     self.composing = false;
                     self.submitted = None;
+                    self.dirty = false;
                     self.generation = generation;
                 }
                 if !self.advance() {
@@ -165,6 +230,7 @@ impl NumberDraft {
                     self.local = false;
                     self.composing = false;
                     self.submitted = None;
+                    self.dirty = false;
                 }
                 let keep = self.focused
                     && !self.blocked
@@ -180,6 +246,7 @@ impl NumberDraft {
                 if !keep {
                     self.text.clone_from(&self.display);
                     self.submitted = None;
+                    self.dirty = false;
                     self.format_visible = true;
                 }
             }
@@ -189,17 +256,27 @@ impl NumberDraft {
                     self.origin = Some(locale.clone());
                 }
             }
-            DraftEvent::Blur => {
+            DraftEvent::Commit => return self.commit(locale, kind),
+            DraftEvent::Blur | DraftEvent::Cancel | DraftEvent::Reset => {
+                let effect = if matches!(event, DraftEvent::Blur) {
+                    self.commit(locale, kind)
+                } else {
+                    DraftEffect::None
+                };
                 if !self.advance() {
                     return DraftEffect::None;
                 }
-                self.focused = false;
+                if matches!(event, DraftEvent::Blur) {
+                    self.focused = false;
+                    self.origin = None;
+                }
                 self.composing = false;
                 self.local = false;
-                self.origin = None;
                 self.submitted = None;
+                self.dirty = false;
                 self.text.clone_from(&self.display);
                 self.format_visible = true;
+                return effect;
             }
             DraftEvent::CompositionStart => {
                 if !self.blocked {
@@ -215,6 +292,7 @@ impl NumberDraft {
                     self.composing = false;
                     self.local = false;
                     self.submitted = None;
+                    self.dirty = false;
                     self.text.clone_from(&self.display);
                     self.format_visible = true;
                 }
@@ -362,6 +440,7 @@ impl NumberDraft {
         self.composing = false;
         self.origin = None;
         self.submitted = None;
+        self.dirty = false;
         self.format_visible = false;
         self.text.clone_from(&self.display);
     }
@@ -392,6 +471,7 @@ impl NumberDraft {
         self.text = text;
         self.format_visible = false;
         self.local = true;
+        self.dirty = true;
         self.submitted = None;
         if self.composing {
             return DraftEffect::None;
@@ -399,9 +479,34 @@ impl NumberDraft {
         match normalize_draft(&self.text, self.origin.as_ref().unwrap_or(locale), kind) {
             Ok(NormalizedDraft::Incomplete) => DraftEffect::None,
             Ok(NormalizedDraft::Complete(canonical)) => {
+                if self.policy == CommitPolicy::OnCommit {
+                    return DraftEffect::None;
+                }
+                self.local = false;
+                self.dirty = false;
+                self.submitted = Some(canonical.clone());
+                DraftEffect::Submit(canonical)
+            }
+            Err(error) => DraftEffect::Report(error),
+        }
+    }
+
+    /// Consumes one dirty commit attempt without submitting composition or display-only text.
+    ///
+    /// - Complexity: O(draft + locale vocabulary bytes) time and space.
+    fn commit(&mut self, locale: &NumberLocale, kind: NumberKind) -> DraftEffect {
+        if self.blocked || self.composing || !self.dirty || self.policy != CommitPolicy::OnCommit {
+            return DraftEffect::None;
+        }
+        self.dirty = false;
+        match normalize_draft(&self.text, self.origin.as_ref().unwrap_or(locale), kind) {
+            Ok(NormalizedDraft::Complete(canonical)) => {
                 self.local = false;
                 self.submitted = Some(canonical.clone());
                 DraftEffect::Submit(canonical)
+            }
+            Ok(NormalizedDraft::Incomplete) => {
+                DraftEffect::Report(InputError::Lexical(self.text.clone()))
             }
             Err(error) => DraftEffect::Report(error),
         }

@@ -36,6 +36,7 @@ fn next_instance() -> u64 {
 struct HandleState {
     owner: RefCell<SheetOwner>,
     instance: Cell<u64>,
+    reset_revision: Cell<u64>,
     on_outcome: EventHandler<SheetEvent>,
     pending_outcomes: RefCell<VecDeque<(HostOutcome, Option<ModelChange>)>>,
     draining_outcomes: Cell<bool>,
@@ -147,6 +148,7 @@ impl SheetHandle {
             state: Signal::new(Rc::new(HandleState {
                 owner: RefCell::new(owner),
                 instance: Cell::new(next_instance()),
+                reset_revision: Cell::new(0),
                 on_outcome,
                 pending_outcomes: RefCell::new(VecDeque::new()),
                 draining_outcomes: Cell::new(false),
@@ -177,12 +179,20 @@ impl SheetHandle {
     ///
     /// - Complexity: Queued callback work.
     fn emit_change(&self, outcome: HostOutcome, change: Option<ModelChange>) {
+        self.queue_change(outcome, change);
+        self.drain_outcomes();
+    }
+
+    /// Appends a transition without delivering callbacks inside a compound operation.
+    ///
+    /// - Complexity: Amortized O(1) bookkeeping, with O(q) moves on reallocation
+    ///   for q queued events.
+    fn queue_change(&self, outcome: HostOutcome, change: Option<ModelChange>) {
         let state = self.state();
         state
             .pending_outcomes
             .borrow_mut()
             .push_back((outcome, change));
-        self.drain_outcomes();
     }
 
     /// Delivers pending outcomes in order without holding model or queue borrows.
@@ -220,6 +230,27 @@ impl SheetHandle {
     pub fn instance(&self) -> u64 {
         let _ = self.revision.read();
         self.state().instance.get()
+    }
+
+    /// Returns the draft-reset revision without changing installation identity.
+    ///
+    /// # Examples
+    /// See [`use_sheet`]; navigation advances `sheet.reset_revision()`.
+    pub fn reset_revision(&self) -> u64 {
+        let _ = self.revision.read();
+        self.state().reset_revision.get()
+    }
+
+    /// Invalidates local drafts without remounting controls or wrapping revisions.
+    fn reset_drafts(&self) {
+        let state = self.state();
+        state.reset_revision.set(
+            state
+                .reset_revision
+                .get()
+                .checked_add(1)
+                .expect("draft reset revisions exhausted"),
+        );
     }
 
     /// Creates a symbolic binding owned by this exact model installation.
@@ -282,10 +313,19 @@ impl SheetHandle {
     /// # Examples
     /// See [`SheetOwner`] for `CellEdit` groups; call `sheet.apply(&edits, UpdateOrigin::User)`.
     pub fn apply(&self, edits: &[CellEdit], origin: UpdateOrigin) {
+        self.apply_from(edits, origin, None);
+    }
+
+    /// Publishes a bound preview or ordinary transaction after releasing owner borrows.
+    ///
+    /// - Complexity: Transaction costs plus committed edit bytes and callback work.
+    fn apply_from(&self, edits: &[CellEdit], origin: UpdateOrigin, key: Option<&str>) {
         let state = self.state();
+        let mut preview = false;
         let outcome = match state.owner.try_borrow_mut() {
             Ok(mut owner) => {
-                let outcome = owner.apply(edits, origin);
+                let outcome = owner.apply_from(edits, origin, key);
+                preview = owner.has_gesture();
                 if owner.inspect(|_, _| ()).is_err() {
                     state.instance.set(next_instance());
                 }
@@ -300,9 +340,15 @@ impl SheetHandle {
                 outcome,
                 HostOutcome::Accepted | HostOutcome::RecordingFailed(_)
             ))
-        .then(|| ModelChange::Committed {
-            transactions: vec![edits.to_vec()],
-            origin,
+        .then(|| {
+            if preview {
+                ModelChange::Preview
+            } else {
+                ModelChange::Committed {
+                    transactions: vec![edits.to_vec()],
+                    origin,
+                }
+            }
         });
         self.publish();
         self.emit_change(outcome, change);
@@ -346,7 +392,10 @@ impl SheetHandle {
         result
     }
 
-    /// Publishes the preceding checkpoint without committing or recording writes.
+    /// Cancels pending previews and publishes the preceding checkpoint when present.
+    ///
+    /// Returns whether history navigated. Successful calls reset drafts even
+    /// when no preceding checkpoint exists.
     ///
     /// Publication failure retires the installation and delivers its original
     /// rejection diagnostic after releasing the model borrow.
@@ -362,7 +411,9 @@ impl SheetHandle {
         self.navigate(HistoryDirection::Undo)
     }
 
-    /// Publishes the following checkpoint without committing or recording writes.
+    /// Cancels pending previews and publishes the following checkpoint when present.
+    ///
+    /// Returns whether history navigated; cancellation and draft reset can occur when false.
     ///
     /// Publication failure has the same retirement and notification guarantees
     /// as [`Self::undo`].
@@ -383,8 +434,9 @@ impl SheetHandle {
     /// - Complexity: History navigation, publication, and queued callback costs.
     fn navigate(&self, direction: HistoryDirection) -> Result<bool, BindingError> {
         let state = self.state();
-        let result = match state.owner.try_borrow_mut() {
+        let (result, cancelled) = match state.owner.try_borrow_mut() {
             Ok(mut owner) => {
+                let cancelled = owner.has_gesture();
                 let result = match direction {
                     HistoryDirection::Undo => owner.undo(),
                     HistoryDirection::Redo => owner.redo(),
@@ -392,14 +444,20 @@ impl SheetHandle {
                 if matches!(&result, Err(BindingError::Publication(_))) {
                     state.instance.set(next_instance());
                 }
-                result
+                (result, cancelled)
             }
-            Err(_) => Err(BindingError::ReentrantMutation),
+            Err(_) => (Err(BindingError::ReentrantMutation), false),
         };
+        if result.is_ok() {
+            self.reset_drafts();
+            self.publish();
+            if cancelled {
+                self.queue_change(HostOutcome::Accepted, Some(ModelChange::GestureCancelled));
+            }
+        }
         match &result {
             Ok(true) => {
-                self.publish();
-                self.emit_change(
+                self.queue_change(
                     HostOutcome::Accepted,
                     Some(ModelChange::Navigated(direction)),
                 );
@@ -823,6 +881,124 @@ impl<T: Any + Clone + 'static> TypedCellBinding<T> {
 }
 
 impl CellBinding {
+    /// Tracks draft invalidation independently of this binding's installation key.
+    pub(super) fn reset_revision(&self) -> u64 {
+        self.sheet.reset_revision()
+    }
+
+    /// Rejects queued control actions immediately after navigation, before reactive effects run.
+    pub(super) fn accepts_reset_revision(&self, revision: u64) -> bool {
+        self.sheet.state().reset_revision.get() == revision
+    }
+
+    /// Starts one key-owned gesture in this installation.
+    ///
+    /// # Errors
+    /// Returns stale-instance, key/capability, contention, or overlapping-gesture errors.
+    ///
+    /// - Complexity: Checkpoint and key lookup costs.
+    ///
+    /// # Examples
+    /// See [`use_sheet`]; `sheet.cell("x").begin_gesture()?` groups subsequent submissions.
+    pub fn begin_gesture(&self) -> Result<(), BindingError> {
+        let state = self.sheet.state();
+        let result = if self.instance != state.instance.get() {
+            Err(BindingError::RetiredInstance)
+        } else {
+            state
+                .owner
+                .try_borrow_mut()
+                .map_err(|_| BindingError::ReentrantMutation)
+                .and_then(|mut owner| owner.begin_gesture(&self.key))
+        };
+        self.sheet.drain_outcomes();
+        result
+    }
+
+    /// Commits accepted previews once, preserving their actual transaction boundaries.
+    ///
+    /// Returns false when no preview was accepted.
+    ///
+    /// # Errors
+    /// Returns stale-instance, contention, or wrong-gesture-owner errors.
+    ///
+    /// - Complexity: Checkpoint, capture, and host callback costs.
+    ///
+    /// # Examples
+    /// See [`Self::begin_gesture`]; `bind.commit_gesture()?` ends its interaction.
+    pub fn commit_gesture(&self) -> Result<bool, BindingError> {
+        let state = self.sheet.state();
+        let result = if self.instance != state.instance.get() {
+            Err(BindingError::RetiredInstance)
+        } else {
+            state
+                .owner
+                .try_borrow_mut()
+                .map_err(|_| BindingError::ReentrantMutation)
+                .and_then(|mut owner| owner.finish_gesture(&self.key))
+        };
+        let result = result.map(|commit| {
+            if let Some(commit) = commit {
+                self.sheet.publish();
+                self.sheet.emit_change(
+                    commit.outcome,
+                    Some(ModelChange::Committed {
+                        transactions: commit.transactions,
+                        origin: UpdateOrigin::User,
+                    }),
+                );
+                true
+            } else {
+                false
+            }
+        });
+        self.sheet.drain_outcomes();
+        result
+    }
+
+    /// Restores the starting state and resets local drafts without consuming redo.
+    ///
+    /// Returns whether a gesture existed; either successful outcome resets drafts.
+    ///
+    /// # Errors
+    /// Returns stale-instance, contention, wrong-owner, or owned publication errors.
+    /// Publication failure retires the installation and notifies the host.
+    ///
+    /// - Complexity: Restore, publication, and host callback costs.
+    ///
+    /// # Examples
+    /// See [`Self::begin_gesture`]; `bind.cancel_gesture()?` discards previews.
+    pub fn cancel_gesture(&self) -> Result<bool, BindingError> {
+        let state = self.sheet.state();
+        let result = if self.instance != state.instance.get() {
+            Err(BindingError::RetiredInstance)
+        } else {
+            state
+                .owner
+                .try_borrow_mut()
+                .map_err(|_| BindingError::ReentrantMutation)
+                .and_then(|mut owner| owner.cancel_gesture(&self.key))
+        };
+        match &result {
+            Ok(_) => {
+                self.sheet.reset_drafts();
+                self.sheet.publish();
+                if matches!(result, Ok(true)) {
+                    self.sheet
+                        .emit_change(HostOutcome::Accepted, Some(ModelChange::GestureCancelled));
+                }
+            }
+            Err(BindingError::Publication(error)) => {
+                state.instance.set(next_instance());
+                self.sheet.publish();
+                self.sheet.emit(HostOutcome::Rejected(error.clone().into()));
+            }
+            _ => {}
+        }
+        self.sheet.drain_outcomes();
+        result
+    }
+
     /// Returns the accepted published view after checked instance and name lookup.
     ///
     /// # Errors
@@ -869,12 +1045,13 @@ impl CellBinding {
             self.report(HostRejection::Binding(BindingError::RetiredInstance));
             return;
         }
-        self.sheet.apply(
+        self.sheet.apply_from(
             &[CellEdit {
                 key: self.key.to_string(),
                 canonical,
             }],
             UpdateOrigin::User,
+            Some(&self.key),
         );
     }
 

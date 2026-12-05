@@ -1,6 +1,33 @@
 //! Tests public transaction, recovery, scalar-codec, and publication contracts.
 
 use super::*;
+
+/// Exposes key-owned previews without requiring a reactive UI host.
+#[test]
+fn owner_gesture_groups_bound_submissions_and_cancels_without_history() {
+    let built = crate::build_sheet("sheet s { cell x: i32 = 1; }", "gesture.adm2").unwrap();
+    let mut owner = SheetOwner::new(built, SheetOptions::default()).unwrap();
+    owner.begin_gesture("x").unwrap();
+    assert!(matches!(
+        owner.submit("x", "2".into()),
+        HostOutcome::Accepted
+    ));
+    assert_eq!(owner.views()[0].text, "2");
+    assert!(matches!(
+        owner.apply(&[edit("x", "9")], UpdateOrigin::User),
+        HostOutcome::Rejected(HostRejection::Binding(BindingError::GestureInProgress))
+    ));
+    assert!(owner.cancel_gesture("x").unwrap());
+    assert_eq!(owner.views()[0].text, "1");
+    owner.begin_gesture("x").unwrap();
+    assert!(matches!(
+        owner.submit("x", "3".into()),
+        HostOutcome::Accepted
+    ));
+    assert!(owner.commit_gesture("x").unwrap());
+    assert!(!owner.undo().unwrap());
+    assert_eq!(owner.views()[0].text, "3");
+}
 use crate::{BuildError, BuiltSheet, PreparedWrite, build_sheet};
 use adam_rs::Method;
 use std::{cell::Cell, rc::Rc};
@@ -42,6 +69,21 @@ fn recording_captures_effective_not_aspired_values() {
     owner.stop_recording();
     owner.apply(&[edit("limited", "9")], UpdateOrigin::User);
     assert_eq!(owner.recordings().len(), 1);
+}
+
+/// Starts a new installation at its current state, not an earlier preview checkpoint.
+#[test]
+fn installation_does_not_inherit_pending_gesture_or_pre_preview_history() {
+    let built = crate::build_sheet("sheet s { cell x: i32 = 1; }", "install.adm2").unwrap();
+    let mut owner = SheetOwner::new(built, SheetOptions { history: true }).unwrap();
+    owner.begin_gesture("x").unwrap();
+    owner.submit("x", "2".into());
+    owner.begin_installation();
+    assert!(!owner.cancel_gesture("x").unwrap());
+    assert!(!owner.undo().unwrap());
+    owner.submit("x", "3".into());
+    assert!(owner.undo().unwrap());
+    assert_eq!(owner.views()[0].text, "2");
 }
 
 /// Requires the complete captured group to satisfy a requirement at propagation.

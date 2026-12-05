@@ -3,6 +3,7 @@
 //! Use [`EditNumber`], [`EditText`], [`CheckBox`] and [`EditSlider`] inside
 //! [`crate::components::Theme`]. Controls report errors; hosts choose failure policy.
 use super::*;
+use crate::components::number::{CommitPolicy, GesturePhase};
 use crate::{
     components::{Checkbox, Input, Label, NumericEditor, NumericSlider},
     input::InputError,
@@ -62,7 +63,7 @@ fn use_control_id(bind: &CellBinding) -> String {
 /// Binds an exact localized numeric editor to a named numeric cell.
 ///
 /// Drafts and native composition remain owned by [`NumericEditor`]. Only
-/// complete user aspirations submit; synchronization and blur never write.
+/// complete user aspirations submit; synchronization never writes.
 ///
 /// - Complexity: Publication lookup plus numeric control transition costs.
 ///
@@ -76,8 +77,22 @@ pub fn EditNumber(
     #[props(default)] style: String,
     #[props(default)] locale: Option<String>,
     #[props(default = "1".into())] step: String,
+    #[props(default)] commit_policy: CommitPolicy,
+    #[props(default)] fraction_digits: Option<u8>,
 ) -> Element {
-    numeric(bind, label, class, style, locale, step, false)
+    numeric(
+        bind,
+        label,
+        class,
+        style,
+        NumericOptions {
+            locale,
+            step,
+            slider: false,
+            commit_policy,
+            fraction_digits,
+        },
+    )
 }
 
 /// Binds slider and exact numeric entry without clamping aspirations in the widget.
@@ -98,8 +113,31 @@ pub fn EditSlider(
     #[props(default)] style: String,
     #[props(default)] locale: Option<String>,
     #[props(default = "1".into())] step: String,
+    #[props(default)] commit_policy: CommitPolicy,
+    #[props(default)] fraction_digits: Option<u8>,
 ) -> Element {
-    numeric(bind, label, class, style, locale, step, true)
+    numeric(
+        bind,
+        label,
+        class,
+        style,
+        NumericOptions {
+            locale,
+            step,
+            slider: true,
+            commit_policy,
+            fraction_digits,
+        },
+    )
+}
+
+/// Carries model-independent numeric presentation and interaction options.
+struct NumericOptions {
+    locale: Option<String>,
+    step: String,
+    slider: bool,
+    commit_policy: CommitPolicy,
+    fraction_digits: Option<u8>,
 }
 
 /// Selects one checked numeric implementation and keys it by model installation.
@@ -110,10 +148,15 @@ fn numeric(
     label: String,
     class: String,
     style: String,
-    locale: Option<String>,
-    step: String,
-    slider: bool,
+    options: NumericOptions,
 ) -> Element {
+    let NumericOptions {
+        locale,
+        step,
+        slider,
+        commit_policy,
+        fraction_digits,
+    } = options;
     let label = bind.label(label);
     let view = match bind
         .view()
@@ -126,7 +169,7 @@ fn numeric(
     rsx! { for (bind, label, class, style, locale, step) in
         std::iter::once((bind, label, class, style, locale, step)) {
         NumericBinding { key: "{bind.identity()}", bind, label, class, style, locale, step,
-            slider, kind: view.number_kind.expect("checked numeric capability") }
+            slider, commit_policy, fraction_digits, kind: view.number_kind.expect("checked numeric capability") }
     } }
 }
 
@@ -140,6 +183,8 @@ fn NumericBinding(
     locale: Option<String>,
     step: String,
     slider: bool,
+    commit_policy: CommitPolicy,
+    fraction_digits: Option<u8>,
     kind: crate::input::NumberKind,
 ) -> Element {
     let id = use_control_id(&bind);
@@ -161,7 +206,27 @@ fn NumericBinding(
     let readonly = use_memo(move || view.read().as_ref().is_ok_and(|view| view.flags.readonly));
     let invalid = use_memo(move || view.read().as_ref().map_or(true, |view| view.flags.invalid));
     let errors = bind.clone();
+    let gestures = bind.clone();
+    let reset_revision = bind.reset_revision();
+    let on_gesture = EventHandler::new(move |phase| {
+        if !gestures.accepts_reset_revision(reset_revision) {
+            return;
+        }
+        let result = match phase {
+            GesturePhase::Begin => gestures.begin_gesture(),
+            GesturePhase::Commit => gestures.commit_gesture().map(|_| ()),
+            GesturePhase::Cancel => gestures.cancel_gesture().map(|_| ()),
+        };
+        if let Err(error) = result
+            && !matches!(error, BindingError::Publication(_))
+        {
+            gestures.report(HostRejection::Binding(error));
+        }
+    });
     let on_value = EventHandler::new(move |value: Option<String>| {
+        if !bind.accepts_reset_revision(reset_revision) {
+            return;
+        }
         if let Some(value) = value {
             bind.submit(value);
         }
@@ -171,10 +236,12 @@ fn NumericBinding(
     rsx! { div { class, style,
         if slider && !readonly() {
             NumericSlider { id, label, value, range, kind, step, disabled, readonly, invalid,
-                locale, optional: false, on_value, on_error }
+                locale, optional: false, on_value, on_error, commit_policy, fraction_digits,
+                reset_revision, on_gesture }
         } else {
             NumericEditor { id, label, value, range, kind, step, disabled, readonly, invalid,
-                locale, optional: false, on_value, on_error }
+                locale, optional: false, on_value, on_error, commit_policy, fraction_digits,
+                reset_revision, on_gesture }
         }
     } }
 }

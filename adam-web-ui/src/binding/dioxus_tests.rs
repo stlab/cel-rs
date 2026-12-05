@@ -6,6 +6,236 @@ use std::{
     rc::Rc,
 };
 
+/// Groups actual preview propagations and preserves redo through cancellation.
+#[test]
+fn gesture_has_one_history_step_and_preserves_host_groups() {
+    let (_dom, sheet, observed) = mounted(factory());
+    let bind = sheet.cell("x");
+    let identity = sheet.instance();
+    sheet.start_recording("s/v1".into(), &["x"]).unwrap();
+    bind.begin_gesture().unwrap();
+    assert_eq!(bind.begin_gesture(), Err(BindingError::GestureInProgress));
+    assert_eq!(
+        sheet.cell("result").begin_gesture(),
+        Err(BindingError::GestureInProgress)
+    );
+    for text in ["2", "3", "4"] {
+        bind.submit(text.into());
+        assert_eq!(bind.view().unwrap().text, text);
+        assert!(!sheet.can_undo().unwrap());
+        assert!(sheet.last_recording().is_none());
+    }
+    sheet.apply(
+        &[CellEdit {
+            key: "x".into(),
+            canonical: "9".into(),
+        }],
+        UpdateOrigin::Recovery,
+    );
+    assert_eq!(bind.view().unwrap().text, "4");
+    assert!(matches!(
+        observed.borrow().events.last().unwrap().0,
+        HostOutcome::Rejected(HostRejection::Binding(BindingError::GestureInProgress))
+    ));
+    assert!(bind.commit_gesture().unwrap());
+    assert!(sheet.last_recording().is_some());
+    assert!(!bind.commit_gesture().unwrap());
+    let events = observed.borrow();
+    let commits: Vec<_> = events
+        .events
+        .iter()
+        .filter_map(|(_, change, _)| match change {
+            Some(ModelChange::Committed { transactions, .. }) => Some(transactions),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        commits,
+        vec![&vec![
+            vec![CellEdit {
+                key: "x".into(),
+                canonical: "2".into()
+            }],
+            vec![CellEdit {
+                key: "x".into(),
+                canonical: "3".into()
+            }],
+            vec![CellEdit {
+                key: "x".into(),
+                canonical: "4".into()
+            }],
+        ]]
+    );
+    assert_eq!(
+        events
+            .events
+            .iter()
+            .filter(|(_, c, _)| matches!(c, Some(ModelChange::Preview)))
+            .count(),
+        3
+    );
+    assert_eq!(events.events.last().unwrap().2.as_ref().unwrap(), "4");
+    drop(events);
+    let reset = sheet.reset_revision();
+    assert!(sheet.undo().unwrap());
+    assert_eq!(bind.view().unwrap().text, "1");
+    assert!(sheet.reset_revision() > reset);
+    bind.begin_gesture().unwrap();
+    bind.submit("6".into());
+    assert!(bind.cancel_gesture().unwrap());
+    assert_eq!(bind.view().unwrap().text, "1");
+    assert!(sheet.can_redo().unwrap());
+    assert!(sheet.redo().unwrap());
+    assert_eq!(bind.view().unwrap().text, "4");
+    assert_eq!(sheet.instance(), identity);
+    bind.begin_gesture().unwrap();
+    bind.submit("7".into());
+    assert!(sheet.undo().unwrap());
+    assert_eq!(bind.view().unwrap().text, "1");
+    assert!(sheet.redo().unwrap());
+    assert_eq!(bind.view().unwrap().text, "4");
+}
+
+/// Keeps conversion rejections usable, but never restores a model after a mutating failure.
+#[test]
+fn gesture_rejections_preserve_owner_until_mutation_retires_it() {
+    let (_dom, sheet, observed) = mounted(factory());
+    let bind = sheet.cell("x");
+    bind.begin_gesture().unwrap();
+    bind.submit("not an integer".into());
+    assert_eq!(bind.view().unwrap().text, "1");
+    assert!(!sheet.can_undo().unwrap());
+    bind.submit("-2".into());
+    assert!(
+        !sheet
+            .cell("result")
+            .view()
+            .unwrap()
+            .flags
+            .requirements_valid
+    );
+    assert!(!bind.view().unwrap().flags.disabled);
+    bind.submit("2".into());
+    assert!(bind.commit_gesture().unwrap());
+    assert!(sheet.undo().unwrap());
+    assert_eq!(bind.view().unwrap().text, "1");
+    bind.begin_gesture().unwrap();
+    bind.submit("0".into());
+    assert!(matches!(
+        observed.borrow().events.last().unwrap().0,
+        HostOutcome::Fatal(_)
+    ));
+    assert_eq!(bind.cancel_gesture(), Err(BindingError::RetiredInstance));
+    assert_eq!(bind.commit_gesture(), Err(BindingError::RetiredInstance));
+    assert_eq!(sheet.undo(), Err(BindingError::RetiredInstance));
+}
+
+/// Preserves the owned cancellation diagnostic and retires before notifying the host.
+#[test]
+fn gesture_cancel_publication_failure_retires_without_recovery() {
+    let fail = Rc::new(Cell::new(false));
+    let should_fail = fail.clone();
+    let make: ModelFactory = Rc::new(move || {
+        let mut built = factory()()?;
+        let id = built.keys["x"];
+        let fail = should_fail.clone();
+        built.labels.cells.get_mut(&id).unwrap().capture = Box::new(move |parsed| {
+            if fail.get() {
+                Err(crate::input::InputError::UnsupportedEditor(
+                    "cancel capture failed".into(),
+                ))
+            } else {
+                Ok(parsed.read::<i32>(id).unwrap().to_string())
+            }
+        });
+        Ok(built)
+    });
+    let (_dom, sheet, observed) = mounted(make);
+    let bind = sheet.cell("x");
+    bind.begin_gesture().unwrap();
+    bind.submit("2".into());
+    observed.borrow_mut().events.clear();
+    fail.set(true);
+    assert_eq!(
+        bind.cancel_gesture(),
+        Err(BindingError::Publication(PublicationError::Input(
+            crate::input::InputError::UnsupportedEditor("cancel capture failed".into())
+        )))
+    );
+    assert_eq!(sheet.can_undo(), Err(BindingError::RetiredInstance));
+    assert_eq!(sheet.undo(), Err(BindingError::RetiredInstance));
+    let observed = observed.borrow();
+    assert_eq!(observed.events.len(), 1);
+    assert!(matches!(&observed.events[0], (
+        HostOutcome::Rejected(HostRejection::Input(crate::input::InputError::UnsupportedEditor(message))),
+        None, Err(BindingError::RetiredInstance)
+    ) if message == "cancel capture failed"));
+}
+
+/// Queues both navigation transitions before delivering a reentrant cancellation callback.
+#[test]
+fn cancelling_navigation_keeps_host_events_ahead_of_reentrant_commits() {
+    let (_dom, sheet, observed) = mounted(factory());
+    let bind = sheet.cell("x");
+    bind.submit("5".into());
+    bind.begin_gesture().unwrap();
+    bind.submit("7".into());
+    observed.borrow_mut().events.clear();
+    observed.borrow_mut().reenter = true;
+    assert!(sheet.undo().unwrap());
+    let observed = observed.borrow();
+    assert_eq!(observed.events.len(), 3);
+    assert!(matches!(
+        observed.events[0].1,
+        Some(ModelChange::GestureCancelled)
+    ));
+    assert!(matches!(
+        observed.events[1].1,
+        Some(ModelChange::Navigated(HistoryDirection::Undo))
+    ));
+    assert!(
+        matches!(&observed.events[2].1, Some(ModelChange::Committed { transactions, .. })
+        if transactions[0][0].canonical == "6")
+    );
+}
+
+/// Reports final recorder failure with the committed groups and keeps the accepted model live.
+#[test]
+fn gesture_recorder_failure_keeps_commit_and_ordered_groups() {
+    let captures = Rc::new(Cell::new(0));
+    let make: ModelFactory = Rc::new(move || {
+        let mut built = factory()()?;
+        let id = built.keys["x"];
+        let captures = captures.clone();
+        built.labels.cells.get_mut(&id).unwrap().capture = Box::new(move |parsed| {
+            captures.set(captures.get() + 1);
+            if captures.get() == 5 {
+                Err(crate::input::InputError::UnsupportedEditor(
+                    "capture failed".into(),
+                ))
+            } else {
+                Ok(parsed.read::<i32>(id).unwrap().to_string())
+            }
+        });
+        Ok(built)
+    });
+    let (_dom, sheet, observed) = mounted(make);
+    sheet.start_recording("s/v1".into(), &["result"]).unwrap();
+    let bind = sheet.cell("x");
+    bind.begin_gesture().unwrap();
+    bind.submit("2".into());
+    bind.submit("3".into());
+    assert!(sheet.last_recording().is_none());
+    assert!(bind.commit_gesture().unwrap());
+    assert!(matches!(observed.borrow().events.last().unwrap(),
+        (HostOutcome::RecordingFailed(_), Some(ModelChange::Committed { transactions, .. }), Ok(value))
+        if transactions.len() == 2 && value == "3"));
+    assert!(sheet.undo().unwrap());
+    assert_eq!(bind.view().unwrap().text, "1");
+    assert!(sheet.redo().unwrap());
+    assert_eq!(bind.view().unwrap().text, "3");
+}
+
 /// Retains callback-time observations without borrowing the model.
 #[derive(Default)]
 struct Observed {
