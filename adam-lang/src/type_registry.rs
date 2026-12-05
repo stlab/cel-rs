@@ -232,7 +232,7 @@ unsafe fn box_owned_impl<T: 'static>(value: cel_runtime::OwnedValue) -> Box<dyn 
 /// Calls `Sheet::add_conditional::<T>` from type-erased branch data.
 ///
 /// - Precondition: each `Box<dyn Any>` in `branches` holds a value of type `T`.
-fn add_conditional_impl<T: Any + PartialEq + 'static>(
+fn add_conditional_impl<T: Any + Clone + PartialEq + 'static>(
     sheet: &mut Sheet,
     source: MatchExpr,
     branches: Vec<(Box<dyn Any>, Vec<RelationshipId>)>,
@@ -254,7 +254,10 @@ fn add_conditional_impl<T: Any + PartialEq + 'static>(
 /// Adds one cell whose boxed value has the registration's exact concrete type.
 ///
 /// - Precondition: `value` contains `T`.
-fn add_cell_impl<T: Any + PartialEq + 'static>(sheet: &mut Sheet, value: Box<dyn Any>) -> CellId {
+fn add_cell_impl<T: Any + Clone + PartialEq + 'static>(
+    sheet: &mut Sheet,
+    value: Box<dyn Any>,
+) -> CellId {
     debug_assert!(value.is::<T>());
     let v = value
         .downcast::<T>()
@@ -266,7 +269,10 @@ fn add_cell_impl<T: Any + PartialEq + 'static>(sheet: &mut Sheet, value: Box<dyn
 /// `TypeEntry::add_source_fn`.
 ///
 /// - Precondition: `value` holds a `T` matching the registration that produced this fn pointer.
-fn add_source_impl<T: Any + PartialEq + 'static>(sheet: &mut Sheet, value: Box<dyn Any>) -> CellId {
+fn add_source_impl<T: Any + Clone + PartialEq + 'static>(
+    sheet: &mut Sheet,
+    value: Box<dyn Any>,
+) -> CellId {
     debug_assert!(value.is::<T>());
     let v = value
         .downcast::<T>()

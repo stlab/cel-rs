@@ -4,9 +4,9 @@ use adam_rs::{CellId, Error, Filter, MatchExpr, Method, Sheet};
 use std::any::TypeId;
 use std::collections::HashSet;
 
-/// Carries an owned scalar without imposing value-copy semantics.
-#[derive(Debug, PartialEq)]
-struct NonClone(i32);
+/// Carries an independently cloneable native scalar.
+#[derive(Clone, Debug, PartialEq)]
+struct NativeValue(i32);
 
 /// Reports no capture sources until a propagation has succeeded.
 #[test]
@@ -23,9 +23,9 @@ fn source_cells_are_empty_before_successful_propagation() {
 
 /// Includes unclaimed and self-referencing inputs once, excluding pure outputs.
 #[test]
-fn source_cells_include_shadowed_inputs_without_requiring_clone() {
+fn source_cells_include_shadowed_inputs() {
     let mut sheet = Sheet::new();
-    let host = sheet.add_source(NonClone(7));
+    let host = sheet.add_source(NativeValue(7));
     let input = sheet.add_cell(10_i32);
     let shadowed = sheet.add_cell(20_i32);
     let output = sheet.add_cell(0_i32);
@@ -52,7 +52,7 @@ fn source_cells_include_shadowed_inputs_without_requiring_clone() {
         HashSet::from([host, input, shadowed])
     );
     assert!(!sheet.is_source(shadowed));
-    assert_eq!(sheet.read::<NonClone>(host).unwrap().0, 7);
+    assert_eq!(sheet.read::<NativeValue>(host).unwrap().0, 7);
     assert_eq!(*sheet.source::<i32>(shadowed).unwrap(), 20);
     assert_eq!(*sheet.read::<i32>(shadowed).unwrap(), 100);
 }
@@ -467,48 +467,48 @@ fn source_cells_scope_replays_requested_result_in_any_write_order() {
 
 /// Returns freshly evaluated range bounds without copying their concrete carrier.
 #[test]
-fn range_bounds_need_not_be_clone() {
+fn range_bounds_are_fresh_native_values() {
     let mut sheet = Sheet::new();
-    let cell = sheet.add_cell(NonClone(1));
+    let cell = sheet.add_cell(NativeValue(1));
     sheet
         .add_filter(
             cell,
             Filter::range(
-                TypeId::of::<NonClone>(),
+                TypeId::of::<NativeValue>(),
                 vec![],
                 vec![],
                 |v, _| {
-                    Ok(Box::new(NonClone(
-                        v.downcast_ref::<NonClone>().unwrap().0.clamp(0, 10),
+                    Ok(Box::new(NativeValue(
+                        v.downcast_ref::<NativeValue>().unwrap().0.clamp(0, 10),
                     )))
                 },
-                |_| Some((Box::new(NonClone(0)), Box::new(NonClone(10)))),
+                |_| Some((Box::new(NativeValue(0)), Box::new(NativeValue(10)))),
             ),
         )
         .unwrap();
     assert_eq!(
-        sheet.filter_range::<NonClone>(cell),
-        Some((NonClone(0), NonClone(10)))
+        sheet.filter_range::<NativeValue>(cell),
+        Some((NativeValue(0), NativeValue(10)))
     );
 }
 
-/// Builds fresh conditional keys without requiring them to support copying.
+/// Builds fresh cloneable native conditional keys for each instance.
 #[test]
-fn conditional_factory_keys_need_not_be_clone() {
+fn conditional_factory_keys_are_fresh_native_values() {
     let mut builder = adam_rs::TemplateBuilder::new();
-    let flag = builder.parameter::<NonClone>("flag").unwrap();
+    let flag = builder.parameter::<NativeValue>("flag").unwrap();
     builder
-        .conditional_factory::<NonClone, _, _>(
+        .conditional_factory::<NativeValue, _, _>(
             &[flag],
             |ids| Ok(MatchExpr::cell(ids[0])),
-            || Ok(vec![vec![NonClone(1)]]),
+            || Ok(vec![vec![NativeValue(1)]]),
             vec![vec![]],
             vec![],
         )
         .unwrap();
     let template = builder.finish().unwrap();
     let mut sheet = Sheet::new();
-    let flag = sheet.add_cell(NonClone(1));
+    let flag = sheet.add_cell(NativeValue(1));
     let instance = template.instantiate(&mut sheet, &[("flag", flag)]).unwrap();
     sheet.propagate().unwrap();
     assert_eq!(instance.occurrences()[0].conditionals().len(), 1);

@@ -132,7 +132,7 @@ use std::rc::Rc;
 use slotmap::SlotMap;
 
 use crate::{
-    cell::{CellData, CellId, CellKind},
+    cell::{CellData, CellId, CellKind, clone_value},
     conditional::{Branch, ConditionalData, ConditionalId, MatchExpr, MatchSource},
     error::{Error, ErrorSite},
     filter::{Filter, FilterKind, FilterViolation},
@@ -155,6 +155,10 @@ use cached::{CachedPlan, PreparedPlan};
 /// [`Sheet::add_relationship`], write input values with [`Sheet::write`],
 /// then call [`Sheet::propagate`] to update derived cells. Propagation automatically
 /// reuses eligible prepared plans or plans again when necessary.
+///
+/// Cell values must clone to equal, independent values: mutating either copy
+/// must not change the other's represented value. Shared immutable data is allowed.
+/// This law applies to initial values, writes, filters, and method results.
 ///
 /// After a mutating operation returns an error, the sheet's state is unspecified.
 /// Do not inspect or reuse it; discard it and rebuild from host-owned inputs.
@@ -385,6 +389,9 @@ impl Sheet {
     /// The cell's `TypeId` is fixed at creation time; subsequent `write` and
     /// `read` calls that use a different type will return `Error::TypeMismatch`.
     ///
+    /// - Precondition: `T::clone` preserves equality and shares no mutable
+    ///   represented state with its source.
+    ///
     /// Each call increments the sheet's internal strength counter and sets bit 63
     /// of the result. This partitions the strength space: written/added cells always
     /// have higher strength than derived cells, ensuring stability across conditional
@@ -395,7 +402,16 @@ impl Sheet {
     ///
     /// # Examples
     /// See the [graph example](crate::sheet).
-    pub fn add_cell<T: Any + PartialEq + 'static>(&mut self, value: T) -> CellId {
+    ///
+    /// Values without `Clone` cannot be registered:
+    ///
+    /// ```compile_fail
+    /// use adam_rs::Sheet;
+    /// #[derive(PartialEq)]
+    /// struct NonClone;
+    /// Sheet::new().add_cell(NonClone);
+    /// ```
+    pub fn add_cell<T: Any + Clone + PartialEq + 'static>(&mut self, value: T) -> CellId {
         self.guard_schedule = None;
         self.invalidate_prepared_plans();
         self.next_strength += 1;
@@ -409,6 +425,7 @@ impl Sheet {
             changed: false,
             adj: Vec::new(),
             eq_fn: |a, b| a.downcast_ref::<T>() == b.downcast_ref::<T>(),
+            clone_fn: clone_value::<T>,
             filter: None,
             kind: CellKind::Cell,
             requirements: Vec::new(),
@@ -418,12 +435,14 @@ impl Sheet {
     /// Registers a cell that can never be claimed as any method's output — always a
     /// planner source, forever.
     ///
+    /// - Precondition: Values obey [`Sheet`]'s independent-clone law.
+    ///
     /// - Complexity: Amortized O(1), plus O(A) when invalidation releases the final
     ///   owners of prepared artifacts of total size A.
     ///
     /// # Examples
     /// See the [graph example](crate::sheet).
-    pub fn add_source<T: Any + PartialEq + 'static>(&mut self, value: T) -> CellId {
+    pub fn add_source<T: Any + Clone + PartialEq + 'static>(&mut self, value: T) -> CellId {
         let id = self.add_cell(value);
         self.cells[id].kind = CellKind::Source;
         id
@@ -659,7 +678,7 @@ impl Sheet {
     ///
     /// # Examples
     /// See the [graph example](crate::sheet).
-    pub fn add_conditional<T: Any + PartialEq + 'static>(
+    pub fn add_conditional<T: Any + Clone + PartialEq + 'static>(
         &mut self,
         source: MatchExpr,
         branches: Vec<(Vec<T>, Vec<RelationshipId>)>,

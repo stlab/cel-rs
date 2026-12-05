@@ -394,7 +394,7 @@ pub(crate) struct LeafAdapters {
 
 impl LeafAdapters {
     /// Selects monomorphized constructors without a fixed list of host types.
-    pub(crate) fn of<T: Any + PartialEq>() -> Self {
+    pub(crate) fn of<T: Any + Clone + PartialEq>() -> Self {
         Self {
             parameter: TemplateBuilder::parameter::<T>,
             cell: add_private::<T>,
@@ -407,7 +407,7 @@ impl LeafAdapters {
 /// # Errors
 /// Rejects duplicate names or native recipe errors; initializer errors occur later.
 /// - Complexity: Amortized O(l) name bytes, excluding later initializer costs.
-fn add_private<T: Any + PartialEq>(
+fn add_private<T: Any + Clone + PartialEq>(
     builder: &mut TemplateBuilder,
     name: &str,
     initial: Initializer,
