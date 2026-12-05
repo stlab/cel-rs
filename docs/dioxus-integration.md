@@ -72,8 +72,11 @@ anyhow = "1"
 
 Adjust the paths to your checkout. The library selects no renderer unless you
 enable one. To copy the example into your own binary, copy `sheet_binding.rs`
-and its `sheet_binding/loan.rs` helper together. For a web consumer with desktop
-enabled by default, pass `--no-default-features --features web`.
+and its `sheet_binding/loan.rs` helper together. Remove the example-only
+`#[cfg(test)]` module declaration, or copy and adapt `sheet_binding/tests.rs`,
+`sheet_binding/mounted.rs`, and their development dependencies before testing
+your binary. For a web consumer with desktop enabled by default, pass
+`--no-default-features --features web`.
 
 ## Compile inline source with provenance
 
@@ -190,7 +193,7 @@ rsx! {
 
 The button uses contributing requirements, not editor writability. It can act
 on a valid output cell. Activation rechecks validity and clones the latest
-argument after releasing model ownership.
+argument under one owner borrow, then releases it before invoking the action.
 
 `copy_summary` JSON-encodes that argument, sends JavaScript through
 `document::eval`, and receives an explicit success/error message around
