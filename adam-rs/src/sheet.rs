@@ -142,12 +142,14 @@ use crate::{
 };
 
 mod cached;
+mod checkpoint;
 mod dependency;
 mod prerequisites;
 
 #[cfg(test)]
 use cached::ReuseStats;
 use cached::{CachedPlan, PreparedPlan};
+pub use checkpoint::SheetCheckpoint;
 
 /// Owns a complete property model constraint graph.
 ///
@@ -176,12 +178,17 @@ use cached::{CachedPlan, PreparedPlan};
 /// assert_eq!(*sheet.read::<i32>(a).unwrap(), 3);
 /// ```
 pub struct Sheet {
+    /// Stable identity retained by checkpoints, independent of the sheet's address.
+    identity: Rc<()>,
+    /// Checked generation of the graph and its attached policies.
+    structure_revision: u64,
     pub(crate) cells: SlotMap<CellId, CellData>,
     pub(crate) relationships: SlotMap<RelationshipId, RelationshipData>,
     pub(crate) changed_cells: Vec<CellId>,
-    /// Monotonic counter incremented by both `add_cell` and `write`; cells added
+    /// Edit-recency counter incremented by both `add_cell` and `write`; cells added
     /// later and cells written later have strictly higher strength, making the
-    /// default method-selection direction deterministic.
+    /// default method-selection direction deterministic. Restore resets this
+    /// counter together with the captured priorities.
     next_strength: u64,
     /// The prepared snapshot from the last successful `propagate()` call, retained so the
     /// display-only accessors ([`Sheet::is_source`], [`Sheet::selected_method`],
@@ -209,9 +216,10 @@ pub struct Sheet {
     /// Requirements that evaluated `false` as of the last `propagate()` call, grouped
     /// by cell. Sparse: a cell with no entry had all its requirements hold.
     last_requirement_violations: HashMap<CellId, Vec<RequirementId>>,
-    /// Filter violations recorded against a derived value as of the last `propagate()`
-    /// call.
-    last_filter_violations: HashMap<CellId, FilterViolation>,
+    /// Filter violations recorded as of the last `propagate()` call.
+    /// Immutable shared diagnostics preserve non-cloneable typed error causes
+    /// and context when checkpoints outlive subsequent edits.
+    last_filter_violations: HashMap<CellId, Rc<FilterViolation>>,
     /// Reverse index of `filter_args`: for each cell, the live cells whose filter
     /// references it as one of its dynamic arguments. Built incrementally in
     /// `add_filter`; cells and filters are never removed once added, so this needs no
@@ -363,6 +371,8 @@ impl Sheet {
     /// See [`Sheet`]'s example.
     pub fn new() -> Self {
         Sheet {
+            identity: Rc::new(()),
+            structure_revision: 0,
             cells: SlotMap::with_key(),
             relationships: SlotMap::with_key(),
             changed_cells: Vec::new(),
@@ -1066,7 +1076,7 @@ impl Sheet {
     /// # Examples
     /// See the [graph example](crate::sheet).
     pub fn filter_violation(&self, id: CellId) -> Option<&FilterViolation> {
-        self.last_filter_violations.get(&id)
+        self.last_filter_violations.get(&id).map(Rc::as_ref)
     }
 
     /// Iterates cells whose filter is currently violated, as of the last full
@@ -4207,7 +4217,7 @@ mod tests {
         // 60 * 2 = 120, clamp(0, 100) => 100 != 120.
         assert_eq!(*sheet.read::<i32>(b).unwrap(), 120);
         assert!(matches!(
-            sheet.last_filter_violations.get(&b),
+            sheet.filter_violation(b),
             Some(FilterViolation::NotConformed)
         ));
     }
@@ -4240,7 +4250,7 @@ mod tests {
         // propagate() must not abort even though the filter errors.
         sheet.propagate().unwrap();
         assert!(matches!(
-            sheet.last_filter_violations.get(&b),
+            sheet.filter_violation(b),
             Some(FilterViolation::Failed(_))
         ));
     }

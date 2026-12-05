@@ -211,7 +211,7 @@ pub use error::{Error, ErrorSite};
 pub use filter::{Filter, FilterKind, FilterViolation};
 pub use relationship::{Method, RelationshipId};
 pub use requirement::{Requirement, RequirementId};
-pub use sheet::Sheet;
+pub use sheet::{Sheet, SheetCheckpoint};
 pub use template::{
     CellSlot, ConstructionSite, Instance, InstanceOccurrence, MethodOrigin, MethodRecipe,
     OccurrenceId, RelationshipSlot, SheetTemplate, TemplateBuilder, TemplateError, TemplateId,

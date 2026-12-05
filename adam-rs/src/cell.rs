@@ -69,10 +69,6 @@ pub(crate) struct CellData {
     /// cell's registered type. Captured at `add_cell` time from the concrete `T: PartialEq`.
     pub(crate) eq_fn: fn(&dyn Any, &dyn Any) -> bool,
     /// Clones a value of the cell's registered type into independent owned storage.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "retained for upcoming sheet checkpoints")
-    )]
     pub(crate) clone_fn: fn(&dyn Any) -> Box<dyn Any>,
     /// This cell's filter, if one is attached via `Sheet::add_filter`. At most one per
     /// cell.
