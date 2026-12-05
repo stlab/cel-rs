@@ -194,6 +194,55 @@ browser interaction, full workspace gates, final-head review, push, thread
 resolution, and CI. Earlier full-gate and CI results don't validate this repair.
 The user-explicit native rendered verification deferral remains unchanged.
 
+## Rejected delayed-slider review repair
+
+The next review found that a rejected slider could submit delayed geometry into
+another slider's same-cell gesture. Its release cleared local rejection even
+though upstream still held a pending value callback. Two mounted regressions
+hold the real upstream geometry future pending, deliver rejected admission and
+global release, then resume geometry. On unchanged `fd7e6ea` production code,
+both fail: the late value changes the finished owner's model from `20` to `65`,
+or adds three host notifications to the still-active owner's preview.
+
+Rejected participation now stays rejected for its callback lifetime. A failed
+Begin creates fresh participation and advances only that control's reset
+revision. The existing source epoch and keyed upstream-slider lifetime retire
+its pending work; old callbacks retain their rejected participation. This
+doesn't cancel the admitted owner or change its history. Admitted post-release
+clicks still commit through the preceding repair's ordered value path.
+The adjacent explanation retains
+[DioxusLabs/dioxus-components#363](https://github.com/DioxusLabs/dioxus-components/issues/363)
+and requires verified upstream pending-geometry cancellation before simplifying
+the workaround. No dependency or public API changes.
+
+Both regressions now pass. They assert unchanged model and host notifications,
+one uncontaminated committed transaction group, recorded values, a fresh
+admitted edit through the formerly rejected control, and two-step undo/redo.
+They exercise the rejected pointer as a distinct nonprimary touch while another
+pointer owns the cell. The fixture explicitly models independently delivered
+native capture and renderer transports; no production delays or timing guesses
+are introduced.
+
+Focused verification passed on this repair tree:
+
+- All 204 library, three integration, and 93 documentation tests in web/example
+  mode, including all 13 slider cases and both combined regressions.
+- All 11 calculator tests in each web/example and desktop mode.
+- All 24 numeric JavaScript tests.
+- Web/example and desktop all-target Clippy with `-D warnings`, warning-denied
+  package library rustdoc, formatting, and whitespace checks.
+
+The public-API gesture probe and calculator release-web bundles are rebuilt at
+`target/dx/gesture_probe/release/web/public` and
+`target/dx/sheet-binding/release/web/public`, using
+`--features web,example,dioxus/web`. Their generated entry points reference
+existing nonempty JavaScript and WebAssembly assets. The exact temporary
+`adam-web-ui/examples/gesture_probe.rs` source is removed after building.
+These builds don't establish rendered correctness. The controller still owns
+fresh browser checks, full workspace gates, final-head review, push, thread
+resolution, and CI. Earlier full-gate and CI results remain historical.
+The user-explicit native rendered verification deferral remains unchanged.
+
 ## Deferred and CI-only verification
 
 The user explicitly deferred native rendered verification. Native launch created

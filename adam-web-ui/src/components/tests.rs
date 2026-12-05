@@ -516,6 +516,11 @@ fn pointer(dom: &VirtualDom, id: ElementId, name: &'static str) {
 
 /// Dispatches a primary pointer at a viewport coordinate to the real upstream handler.
 fn pointer_at(dom: &VirtualDom, id: ElementId, name: &'static str, x: f64) {
+    pointer_at_id(dom, id, name, x, 1);
+}
+
+/// Dispatches a pointer, including a distinct nonprimary touch, to the upstream slider.
+fn pointer_at_id(dom: &VirtualDom, id: ElementId, name: &'static str, x: f64, pointer_id: i32) {
     let action = match name {
         "pointerdown" => Some("gesture_begin"),
         "pointerup" => Some("gesture_commit"),
@@ -527,11 +532,24 @@ fn pointer_at(dom: &VirtualDom, id: ElementId, name: &'static str, x: f64) {
     {
         numeric_slider_frame(token, action);
     }
+    pointer_event_at_id(dom, id, name, x, pointer_id);
+}
+
+/// Dispatches renderer pointer data independently of native-channel delivery.
+fn pointer_event_at_id(
+    dom: &VirtualDom,
+    id: ElementId,
+    name: &'static str,
+    x: f64,
+    pointer_id: i32,
+) {
     dioxus_html::set_event_converter(Box::new(dioxus_html::SerializedHtmlEventConverter));
     let mut data = serde_json::to_value(dioxus_html::SerializedMouseData::default()).unwrap();
     let serde_json::Value::Object(fields) = serde_json::json!({
-        "pointer_id":1, "width":1.0, "height":1.0, "pressure":0.0, "tangential_pressure":0.0,
-        "tilt_x":0, "tilt_y":0, "twist":0, "pointer_type":"mouse", "is_primary":true,
+        "pointer_id":pointer_id, "width":1.0, "height":1.0, "pressure":0.0, "tangential_pressure":0.0,
+        "tilt_x":0, "tilt_y":0, "twist":0,
+        "pointer_type":if pointer_id == 1 { "mouse" } else { "touch" },
+        "is_primary":pointer_id == 1,
         "client_x":x, "client_y":0.0, "button":0, "buttons":1,
     }) else {
         unreachable!("pointer fields form an object")
@@ -624,19 +642,24 @@ impl dioxus_html::HtmlEventConverter for SliderEventConverter {
 
 /// Delivers the document's pointer movement stream to the upstream primitive.
 fn pointer_frame(action: &str, x: f64) {
+    pointer_transport_frame(action, x, 1);
+    if action == "up" {
+        slider_source_frame("gesture_commit");
+    }
+}
+
+/// Delivers one identified pointer's global frame without a local wrapper event.
+fn pointer_transport_frame(action: &str, x: f64, pointer_id: i32) {
     POINTER_SOURCE.with(|slot| {
         let source = slot.borrow().as_ref().unwrap().clone();
         let mut source = source.borrow_mut();
         source
             .frames
-            .push_back(serde_json::json!([action, [1, x, 0.0]]));
+            .push_back(serde_json::json!([action, [pointer_id, x, 0.0]]));
         if let Some(waker) = source.waker.take() {
             waker.wake();
         }
     });
-    if action == "up" {
-        slider_source_frame("gesture_commit");
-    }
 }
 
 /// Routes the native slider listener's frame through the mounted numeric channel.
@@ -966,6 +989,146 @@ async fn mounted_slider_pending_geometry_cancel_and_reset_preserve_redo() {
         drop(dom);
         SLIDER_GEOMETRY.with(|geometry| geometry.borrow_mut().take());
     }
+}
+
+/// Keeps a rejected slider's resumed geometry out of a still-active owner's preview.
+#[tokio::test]
+async fn mounted_rejected_slider_geometry_cannot_contaminate_active_owner() {
+    rejected_slider_geometry(false).await;
+}
+
+/// Keeps a rejected slider's resumed geometry out of history after its owner commits.
+#[tokio::test]
+async fn mounted_rejected_slider_geometry_cannot_commit_after_owner_finishes() {
+    rejected_slider_geometry(true).await;
+}
+
+/// Exercises a rejected nonprimary pointer whose real upstream geometry outlives release.
+async fn rejected_slider_geometry(finish_owner: bool) {
+    use crate::binding::{BindingError, HostOutcome, HostRejection, ModelChange};
+    let gate = Rc::new(RefCell::new(Gate::default()));
+    SLIDER_GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(gate.clone()));
+    let observed = Rc::new(RefCell::new(Observed::default()));
+    let mut dom = VirtualDom::new(overlapping_slider_host);
+    dom.provide_root_context(observed.clone());
+    dom.provide_root_context(Rc::new(NodeDocument::default()) as Rc<dyn Document>);
+    let mutations = dom.rebuild_to_vec();
+    mount_slider(&dom, &mutations);
+    let groups: Vec<_> = mutations
+        .edits
+        .iter()
+        .filter_map(|mutation| match mutation {
+            Mutation::NewEventListener { name, id } if name == "resize" => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let tokens = SLIDER_TOKENS.with(|tokens| [tokens.borrow()[0], tokens.borrow()[1]]);
+    dioxus_html::set_event_converter(Box::new(SliderEventConverter));
+    dom.runtime().handle_event(
+        "mounted",
+        Event::new(
+            Rc::new(dioxus_html::PlatformEventData::new(Box::new(()))),
+            false,
+        ),
+        groups[1],
+    );
+    settle(&mut dom).await;
+    let sheet = observed.borrow().sheet.unwrap();
+    sheet
+        .start_recording("rejected-delay/v1".into(), &["x"])
+        .unwrap();
+    pointer_at(&dom, groups[0], "pointerdown", 20.0);
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "20");
+    assert!(!sheet.can_undo().unwrap());
+    gate.borrow_mut().held = true;
+    // Native capture and renderer geometry use independent asynchronous transports.
+    // Deliver admission after the upstream task has genuinely suspended.
+    pointer_event_at_id(&dom, groups[1], "pointerdown", 65.0, 2);
+    settle(&mut dom).await;
+    assert!(
+        !gate.borrow().wakers.is_empty(),
+        "rejected slider geometry did not suspend"
+    );
+    numeric_slider_frame(tokens[1], "gesture_begin");
+    settle(&mut dom).await;
+    assert!(
+        observed.borrow().outcomes.iter().any(|outcome| matches!(
+            outcome,
+            HostOutcome::Rejected(HostRejection::Binding(BindingError::GestureInProgress))
+        )),
+        "second slider wasn't rejected: {:?}",
+        observed.borrow().outcomes
+    );
+    pointer_transport_frame("up", 65.0, 2);
+    numeric_slider_frame(tokens[1], "gesture_commit");
+    settle(&mut dom).await;
+    if finish_owner {
+        pointer_transport_frame("up", 20.0, 1);
+        numeric_slider_frame(tokens[0], "gesture_commit");
+        settle(&mut dom).await;
+    }
+    let changes_before = observed.borrow().changes.len();
+    gate.borrow_mut().release();
+    settle(&mut dom).await;
+    assert_eq!(
+        sheet.cell("x").view().unwrap().text,
+        "20",
+        "rejected delayed value overwrote its admitted owner"
+    );
+    assert_eq!(
+        observed.borrow().changes.len(),
+        changes_before,
+        "rejected completion notified the host"
+    );
+    if !finish_owner {
+        assert!(!sheet.can_undo().unwrap());
+        assert!(sheet.last_recording().is_none());
+        pointer_transport_frame("up", 20.0, 1);
+        numeric_slider_frame(tokens[0], "gesture_commit");
+        settle(&mut dom).await;
+    }
+    {
+        let events = observed.borrow();
+        let commits: Vec<_> = events
+            .changes
+            .iter()
+            .filter_map(|change| match change {
+                ModelChange::Committed { transactions, .. } => Some(transactions),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(commits.len(), 1);
+        assert!(!commits[0].is_empty());
+        assert!(
+            commits[0]
+                .iter()
+                .flatten()
+                .all(|edit| edit.key == "x" && edit.canonical == "20")
+        );
+    }
+    assert_eq!(sheet.last_recording().unwrap().values[0].canonical, "20");
+    numeric_slider_frame(tokens[1], "gesture_begin");
+    numeric_slider_frame(tokens[1], "up");
+    numeric_slider_frame(tokens[1], "gesture_commit");
+    settle(&mut dom).await;
+    assert_eq!(
+        sheet.cell("x").view().unwrap().text,
+        "21",
+        "rejection poisoned the next admitted interaction"
+    );
+    assert_eq!(sheet.last_recording().unwrap().values[0].canonical, "21");
+    assert!(sheet.undo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "20");
+    assert!(sheet.undo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+    assert!(!sheet.can_undo().unwrap());
+    assert!(sheet.redo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "20");
+    assert!(sheet.redo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "21");
+    drop(dom);
+    SLIDER_GEOMETRY.with(|geometry| geometry.borrow_mut().take());
 }
 
 /// Cancels admission and reports a failed slider aspiration transport without blocking other cells.

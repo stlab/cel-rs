@@ -21,7 +21,7 @@ enum GestureAdmission {
     Rejected,
 }
 
-/// Gates one mounted control's values and terminal events by host admission.
+/// Gates one control lifetime's values and terminals, retaining rejection until reset.
 #[derive(Default)]
 struct NumericGesture {
     revision: u64,
@@ -37,7 +37,7 @@ impl NumericGesture {
         }
     }
 
-    /// Reserves a begin attempt or consumes an admitted terminal before host callbacks.
+    /// Reserves a begin attempt or consumes an admitted terminal without clearing rejection.
     fn forward(&mut self, revision: u64, phase: GesturePhase) -> bool {
         self.synchronize(revision);
         match phase {
@@ -48,9 +48,13 @@ impl NumericGesture {
                 self.admission = GestureAdmission::Rejected;
                 true
             }
-            GesturePhase::Commit | GesturePhase::Cancel => {
-                std::mem::take(&mut self.admission) == GestureAdmission::Admitted
+            GesturePhase::Commit | GesturePhase::Cancel
+                if self.admission == GestureAdmission::Admitted =>
+            {
+                self.admission = GestureAdmission::Idle;
+                true
             }
+            _ => false,
         }
     }
 
@@ -72,7 +76,7 @@ impl NumericGesture {
 mod gesture_tests {
     use super::*;
 
-    /// Suppresses rejected participants until their terminal without consuming another gesture.
+    /// Suppresses rejected participants past terminals until their control lifetime resets.
     #[test]
     fn rejection_suppresses_values_and_both_terminals() {
         for terminal in [GesturePhase::Commit, GesturePhase::Cancel] {
@@ -82,8 +86,10 @@ mod gesture_tests {
             assert!(!gesture.accepts_value(0));
             assert!(!gesture.forward(0, GesturePhase::Begin));
             assert!(!gesture.forward(0, terminal));
-            assert!(gesture.accepts_value(0));
+            assert!(!gesture.accepts_value(0));
             assert!(!gesture.forward(0, terminal));
+            assert!(!gesture.forward(0, GesturePhase::Begin));
+            assert!(gesture.accepts_value(1));
         }
     }
 
@@ -302,7 +308,12 @@ fn NumericBinding(
     let errors = bind.clone();
     let gestures = bind.clone();
     let reset_revision = bind.reset_revision();
-    let participation = use_hook(|| Rc::new(RefCell::new(NumericGesture::default())));
+    let mut current_participation =
+        use_signal(|| (0_u64, Rc::new(RefCell::new(NumericGesture::default()))));
+    let (rejection_revision, participation) = current_participation();
+    let control_revision = reset_revision
+        .checked_add(rejection_revision)
+        .expect("numeric reset revisions exhausted");
     let gesture_participation = participation.clone();
     let on_gesture = EventHandler::new(move |phase| {
         if !gestures.accepts_reset_revision(reset_revision)
@@ -322,6 +333,19 @@ fn NumericBinding(
             && gestures.accepts_reset_revision(reset_revision)
         {
             gesture_participation.borrow_mut().admit(reset_revision);
+        }
+        if result.is_err() && phase == GesturePhase::Begin {
+            // [knowledge] Pending upstream geometry can outlive a rejected pointer.
+            // https://github.com/DioxusLabs/dioxus-components/issues/363
+            // Keep old callbacks rejected and reset only this control's source and slider.
+            // Simplify the local reset after upstream exposes cancellation that retires pending
+            // geometry; verify both rejected-owner timings and admitted delayed clicks.
+            current_participation.set((
+                rejection_revision
+                    .checked_add(1)
+                    .expect("numeric rejection revisions exhausted"),
+                Rc::new(RefCell::new(NumericGesture::default())),
+            ));
         }
         if let Err(error) = result
             && !matches!(error, BindingError::Publication(_))
@@ -345,11 +369,11 @@ fn NumericBinding(
         if slider && !readonly() {
             NumericSlider { id, label, value, range, kind, step, disabled, readonly, invalid,
                 locale, optional: false, on_value, on_error, commit_policy, fraction_digits,
-                reset_revision, on_gesture }
+                reset_revision: control_revision, on_gesture }
         } else {
             NumericEditor { id, label, value, range, kind, step, disabled, readonly, invalid,
                 locale, optional: false, on_value, on_error, commit_policy, fraction_digits,
-                reset_revision, on_gesture }
+                reset_revision: control_revision, on_gesture }
         }
     } }
 }
