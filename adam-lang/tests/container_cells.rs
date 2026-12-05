@@ -151,7 +151,7 @@ impl Default for Effect {
 #[test]
 fn default_capabilities_reject_before_effects() {
     let mut types = TypeRegistry::new();
-    types.register::<Effect>("Effect");
+    types.register::<Effect>("Effect").unwrap();
     for kind in ["cell", "source"] {
         for ty in [
             "([Fn((i32,),i32)],Effect)",
@@ -174,9 +174,29 @@ fn default_capabilities_reject_before_effects() {
 #[test]
 fn default_availability_rejects_before_effects() {
     let mut types = TypeRegistry::new();
-    types.register::<Effect>("Effect");
-    types.register_no_default::<std::ops::RangeInclusive<i32>>("Bounds(i32)");
-    types.register_no_default::<std::ops::RangeInclusive<f64>>("Bounds(f64)");
+    types.register::<Effect>("Effect").unwrap();
+    types
+        .register_no_default::<std::ops::RangeInclusive<i32>>("Bounds(i32)")
+        .unwrap();
+    types
+        .register_no_default::<std::ops::RangeInclusive<f64>>("Bounds(f64)")
+        .unwrap();
+    for (argument, result) in [
+        (
+            cel_parser::ResolvedLeafType::leaf::<i32>("i32").unwrap(),
+            cel_parser::ResolvedLeafType::leaf::<std::ops::RangeInclusive<i32>>("Bounds(i32)")
+                .unwrap(),
+        ),
+        (
+            cel_parser::ResolvedLeafType::leaf::<f64>("f64").unwrap(),
+            cel_parser::ResolvedLeafType::leaf::<std::ops::RangeInclusive<f64>>("Bounds(f64)")
+                .unwrap(),
+        ),
+    ] {
+        types
+            .register_type_function("Bounds", &[argument.into()], result)
+            .unwrap();
+    }
     for kind in ["cell", "source"] {
         for (ty, diagnosis) in [
             (
@@ -413,7 +433,7 @@ fn tracked_rows(
 fn failing_multioutput_cleans_completed_compounds() {
     let log = Arc::new(OwnerLog::default());
     let mut types = TypeRegistry::new();
-    types.register_no_default::<Tracked>("Tracked");
+    types.register_no_default::<Tracked>("Tracked").unwrap();
     let mut ops = OpLookup::new();
     ops.push_scope(|name, body, arity, _| {
         if name != "checked" || arity != 1 {
@@ -494,7 +514,7 @@ fn failing_multioutput_cleans_completed_compounds() {
 fn failing_filter_cleans_candidates_and_preserves_aspiration() {
     let log = Arc::new(OwnerLog::default());
     let mut types = TypeRegistry::new();
-    types.register_no_default::<Tracked>("Tracked");
+    types.register_no_default::<Tracked>("Tracked").unwrap();
     let mut ops = OpLookup::new();
     ops.register_operation(cel_parser::OperationSignature {
         name: "conform",
@@ -564,7 +584,19 @@ fn failing_filter_cleans_candidates_and_preserves_aspiration() {
 #[test]
 fn registered_generic_leaves_and_missing_defaults() {
     let mut types = TypeRegistry::new();
-    types.register_no_default::<std::ops::RangeInclusive<i32>>("Bounds(i32)");
+    types
+        .register_no_default::<std::ops::RangeInclusive<i32>>("Bounds(i32)")
+        .unwrap();
+    types
+        .register_type_function(
+            "Bounds",
+            &[cel_parser::ResolvedLeafType::leaf::<i32>("i32")
+                .unwrap()
+                .into()],
+            cel_parser::ResolvedLeafType::leaf::<std::ops::RangeInclusive<i32>>("Bounds(i32)")
+                .unwrap(),
+        )
+        .unwrap();
     let mut parser = AdamParser::new(types, OpLookup::new());
     let mut sheet = parser
         .parse_str(
@@ -604,10 +636,21 @@ fn registered_aliases_preserve_generic_sheet_construction() {
     use std::ops::RangeInclusive;
 
     let mut types = TypeRegistry::new();
-    types.register_no_default::<RangeInclusive<i32>>("Bounds(i32)");
+    types
+        .register_no_default::<RangeInclusive<i32>>("Bounds(i32)")
+        .unwrap();
+    types
+        .register_type_function(
+            "Bounds",
+            &[cel_parser::ResolvedLeafType::leaf::<i32>("i32")
+                .unwrap()
+                .into()],
+            cel_parser::ResolvedLeafType::leaf::<RangeInclusive<i32>>("Bounds(i32)").unwrap(),
+        )
+        .unwrap();
     for add_alias in [false, true] {
         if add_alias {
-            types.register::<i32>("Integer");
+            types.register::<i32>("Integer").unwrap();
         }
         let mut parser = AdamParser::new(types.clone(), OpLookup::new());
         let mut sheet = parser
@@ -716,7 +759,7 @@ fn registered_callable_markers_keep_concrete_capabilities() {
     #[derive(Clone, Debug, PartialEq)]
     struct Marker;
     let mut types = TypeRegistry::new();
-    types.register_no_default::<Marker>("Marker");
+    types.register_no_default::<Marker>("Marker").unwrap();
     let mut ops = OpLookup::new();
     ops.register_function("successor", Marker).unwrap();
     ops.register_operation(cel_parser::OperationSignature {

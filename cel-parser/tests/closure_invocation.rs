@@ -433,7 +433,7 @@ fn unknown_callable_signature_fails_explicitly() {
     );
 }
 
-/// Syntax-only parsing preserves custom recursive annotations without any registry lookup.
+/// Preserves custom recursive annotations and reports each unresolved annotation leaf.
 #[test]
 fn ast_preserves_unresolved_annotations_and_static_body_walks() {
     use cel_parser::{AstContext, Expr, Parser, TypeExpr};
@@ -455,13 +455,18 @@ fn ast_preserves_unresolved_annotations_and_static_body_walks() {
         matches!(&elements[1], TypeExpr::Array { element, .. } if matches!(element.as_ref(), TypeExpr::Array { .. }))
     );
     let (_, diagnostics) = cel_parser::ty::check_expr(&expression, &|_| cel_parser::Ty::Any);
-    assert_eq!(diagnostics.len(), 2);
+    assert_eq!(diagnostics.len(), 3);
     assert!(
         diagnostics[0].message().contains("array"),
         "{}",
         diagnostics[0]
     );
-    assert!(diagnostics[1].message().contains("Unregistered"));
+    assert!(
+        diagnostics[1..]
+            .iter()
+            .all(|error| error.message().contains("Unregistered"))
+    );
+    assert_ne!(diagnostics[1].span().start(), diagnostics[2].span().start());
 }
 
 /// Invocation imposes no built-in finite limit on parameter count.

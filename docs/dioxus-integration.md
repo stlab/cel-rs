@@ -86,6 +86,11 @@ operand types, a result type, and an emitter over `DynSegment`. The four-operand
 estimate adapter groups its last two stack values before `op3`; no numeric value
 loses precision. Operations that can fail must use an `opNr` emitter.
 
+Register the application type with
+`types.register::<LoanEstimate>("LoanEstimate")?` and propagate registration
+conflicts. Type registration supplies semantic-checking metadata and cell
+storage support; it doesn't provide a UI codec.
+
 The example keeps the raw sheet text next to its source origin:
 
 ```rust

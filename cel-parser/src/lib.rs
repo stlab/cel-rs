@@ -173,11 +173,20 @@
 //!
 //! [`ty::check_expr_with_type_resolver`] takes the host's [`OpLookup`] as its fourth argument.
 //! It checks record fields against schemas and receiver operations against signatures without
-//! invoking emitters. Known custom leaves retain [`Ty::Registered`] descriptors; unrelated
+//! invoking emitters. Known custom leaves retain [`Ty::Registered`] semantic identities; unrelated
 //! known types never unify. Unknown constructors are diagnostic, while genuinely unresolved
 //! values and custom calls without metadata remain best-effort. Every child is still checked,
 //! and constructor/field/member labels never enter the value resolver. No integer-to-float
 //! coercion occurs. [`ty::check_expr`] remains the primitive convenience entry with an empty lookup.
+//!
+//! Use [`checking::CheckingBuilder`] to project retained registrations once and
+//! [`checking::CheckingEnvironment::from_description`] to import serializable, callback-free
+//! metadata. [`checking::check_expr_with_environment`] shares the same checker and separates
+//! definite errors from unavailable host facts. Its value resolver returns `Some(Ty::Any)` for
+//! a declared unresolved value and `None` for an absent declaration. Nominal lexical types
+//! come from the owning environment; aliases share identity within that environment, while
+//! independent imports do not. Callback-only scopes and legacy tuple registrations remain
+//! runtime APIs but cannot supply complete offline catalogs.
 //!
 //! ```rust
 //! use cel_parser::{AstContext, OpLookup, OperationSignature, Parser, ResolvedLeafType, Ty};
@@ -342,10 +351,12 @@ pub mod registered_ops;
 pub use registered_ops::{
     OperationEmitter, OperationSignature, RecordEmitter, RecordField, RecordSchema,
 };
+pub mod checking;
 pub mod parser_context;
 pub mod trivia;
 pub mod ty;
 pub mod type_expr;
+pub mod type_functions;
 
 pub use ast::{AstContext, ClosureParam, Expr, ExprSpan, Literal, LogicalOp, RecordInit};
 pub use error::{
@@ -361,7 +372,7 @@ pub use proc_macro2::LineColumn;
 pub use trivia::Comment;
 pub use ty::Ty;
 pub use type_expr::{
-    ResolvedArrayType, ResolvedLeafType, ResolvedType, TypeExpr, TypeResolver,
+    ResolvedArrayType, ResolvedLeafType, ResolvedType, TypeExpr, TypeIdentity, TypeResolver,
     builtin_type_resolver, resolve_builtin_named_type,
 };
 

@@ -15,7 +15,8 @@ use cel_euclid::{Angle, Point2D, Rect, Size2D, Transform2D};
 /// - Complexity: O(s²) in the number of installed signatures.
 fn parser() -> AdamParser {
     let mut types = TypeRegistry::new();
-    cel_euclid::register_adam_types(&mut types);
+    cel_euclid::register_adam_types(&mut types)
+        .expect("bundled geometry type names do not conflict");
     let mut lookup = cel_parser::OpLookup::new();
     cel_std::install(&mut lookup);
     cel_euclid::install(&mut lookup);

@@ -1,0 +1,14 @@
+sheet application_metadata {
+    cell default_widget: Widget;
+    cell widget_alias: WidgetAlias = widget(1);
+    cell other: Other = Other { value: 2 };
+    cell handle_value: Handle(i32) = handle(3);
+    cell bounded: i32 = widget(1).value() filter 0..=10
+        require { widget(bounded).value() == bounded, valid; };
+    out alias_value := widget_alias.value();
+    out compound := nested(([widget(1)], (1,), |x: Widget| x));
+    conditional widget(0).value() {
+        0 => {}
+        _ => {}
+    }
+}

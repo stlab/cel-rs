@@ -35,6 +35,19 @@
     "configuration": {
       "title": "adam-lang",
       "properties": {
+        "adam-lang.environment": {
+          "type": ["object", "null"],
+          "default": null,
+          "scope": "resource",
+          "required": ["path", "application", "revision"],
+          "additionalProperties": false,
+          "properties": {
+            "path": { "type": "string", "minLength": 1, "description": "Workspace-relative path to saved UTF-8 checking metadata. The target must remain inside the workspace." },
+            "application": { "type": "string", "minLength": 1, "description": "Expected application identity, compared exactly." },
+            "revision": { "type": "string", "minLength": 1, "description": "Expected application-owned checking-contract revision, compared exactly." }
+          },
+          "description": "Whole application checking environment. Null uses bundled libraries with incomplete warnings for unavailable application facts. Configured metadata requires a single project folder; the editor never runs an exporter."
+        },
         "adam-lang.modules": {
           "type": "object",
           "default": {},

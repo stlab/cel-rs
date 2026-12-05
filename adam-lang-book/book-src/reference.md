@@ -184,14 +184,52 @@ A host registers additional Rust types under Adam names with
 [`TypeRegistry::register_no_default`](../adam_lang/type_registry/struct.TypeRegistry.html#method.register_no_default)
 (without one). A type without a default requires an initializer; a bare `: T` declaration
 fails at parse time. Registration happens in the host before parsing, not in sheet source.
+Both methods return `Result`; propagate or handle registration errors. A plain alias
+and a zero-operand type function share a source name, so registering different
+nominal results under that name fails in either order. Matching identities are allowed.
 
 Record syntax requires a separate `OpLookup::register_record` schema, and dot
-operations require host implementations (optionally with registered operation
-signatures). The host passes its lookup as the third argument to
-`check_sheet(&sheet, &registry, &lookup)` so static checking sees the same
-metadata as execution. Known custom annotations and results retain complete
-leaf descriptors and do not unify with unrelated types; truly unresolved values
-and custom calls without metadata remain best-effort, with all children checked.
+operations require host implementations. Register persistent operation signatures
+for callback-free static checking; callback-only lookup scopes cause explicit
+metadata-projection errors. Pass the lookup to
+`check_sheet(&sheet, &registry, &lookup)` to project the host's registrations.
+This entry point treats the metadata as complete: missing types, values, and
+operations produce definite diagnostics. Known custom annotations and results
+retain their nominal identities and do not unify with unrelated types.
+
+Declare finite nominal type applications with `TypeRegistry::register_type_function`.
+Each overload selects a result by constructor name and ordered, recursive argument
+identities, not diagnostic names. Aliases select the same overload; unregistered
+applications and wrong arities are errors. Type-function registration does not
+grant Adam cell-storage eligibility.
+Repeated registrations for the same key and result merge descriptor facts.
+Every retained occurrence of a nominal type uses the union of its registered
+clone, equality, and debug capabilities and its lexicographically least diagnostic
+name. Nested operands contribute the same facts as results. Runtime resolution,
+checking projection, and imported metadata preserve these facts.
+
+Export the whole checking environment with `export_checking_metadata` after host
+registration. The artifact requires `schemaVersion: 2`,
+`checkerContract: "cel-adam-checking/2"`, and required
+`environment: { cel: ..., cellTypes: [...] }` fields. The inner CEL description
+contains explicit `typeFunctions` signatures. `cellTypes` contains sorted,
+unique catalog-local IDs of leaves actually registered in `TypeRegistry`.
+Operation signatures and type-function results do not register Adam cell types.
+Import rejects older artifacts rather than inferring signatures or membership.
+Regenerate the artifact and update its application revision when registrations change.
+
+Adam checking APIs take `AdamCheckingEnvironment`; use `environment.cel()` for
+CEL expression checking and native `HostTypeBinding` creation. Native bindings
+belong to that exact inner catalog, including after import.
+Unregistered ranges remain valid temporary values, including range filters, but
+stored leaves in arrays, tuples, and callable signatures require Adam registration.
+Membership does not grant default construction or equality capabilities.
+
+For integrations with partial metadata, use `check_sheet_with_environment` with
+`MetadataAvailability::Unavailable`. Known semantic errors remain in the report's
+`diagnostics`; missing application facts produce `incomplete` findings.
+Retain both lists: an incomplete report does not establish that the sheet is
+valid. Neither entry point invokes application callbacks during checking.
 
 Record fields are required exactly once and match their types exactly: no
 implicit integer-to-float conversion. Unknown constructors and

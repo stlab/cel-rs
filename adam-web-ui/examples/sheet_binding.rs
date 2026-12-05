@@ -84,7 +84,7 @@ fn decode_finite(text: &str) -> Result<f64, InputError> {
 /// - Complexity: Source compilation plus retained compiled metadata.
 fn demo_factory() -> anyhow::Result<ModelFactory> {
     let mut types = TypeRegistry::new();
-    types.register::<LoanEstimate>("LoanEstimate");
+    types.register::<LoanEstimate>("LoanEstimate")?;
     let mut lookup = OpLookup::new();
     let float = ResolvedLeafType::new("f64", ValueType::leaf::<f64>());
     let uint = ResolvedLeafType::new("u32", ValueType::leaf::<u32>());

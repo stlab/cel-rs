@@ -33,7 +33,7 @@ fn registered_record_and_member_example() {
     let sample = ResolvedLeafType::new("Sample", ValueType::leaf::<Sample>());
     let scalar = ResolvedLeafType::new("f64", ValueType::leaf::<f64>());
     let mut registry = TypeRegistry::new();
-    registry.register::<Sample>("Sample");
+    registry.register::<Sample>("Sample").unwrap();
     let mut lookup = OpLookup::new();
     lookup
         .register_record(RecordSchema {

@@ -29,7 +29,8 @@ Implementation is committed on `worktree-issue-311`.
 
 ## Verification
 
-The following checks passed during implementation and integration:
+The following checks passed before the main integration, at `0667818`.
+They are historical results, not validation of the merged tree:
 
 | Check | Result |
 | --- | --- |
@@ -61,6 +62,33 @@ slider lifetime to the interaction-reset revision. A failing mounted regression
 now covers the actual pointer transport, value callback, owner, and history.
 Scoped source review and real browser drag/Escape/move/release verification
 passed. The temporary browser harness was removed.
+
+## Main integration, 2026-12-05
+
+Merged `origin/main` at `8aa1e09` without rewriting the approved implementation.
+The merge retains upstream semantic checking, explicit storage membership, and
+the updated Scout module-checking memory. The calculator and integration guide
+retain the loan, checkpoint, history, and typed-action redesign. Its application
+type registration now propagates the upstream fallible registration result.
+
+The auto-merged registry adapters and native template builders retain the
+`Clone` bounds needed for independent checkpoints. Commits `abaf662` and
+`0667818`, including the slider interaction-reset repair, remain ancestors.
+
+Targeted post-merge verification passed:
+
+- Library and integration tests for `adam-lang`, `adam-rs`, and `adam-web-ui`
+  with default features disabled.
+- All 11 calculator tests in each of web/example and desktop feature modes.
+- All 90 `adam-lang` doctests.
+- All-target downstream checks for `adam-lsp`, `begin`, and `ez-adam`.
+- All-target Clippy for the three integration packages with `adam-web-ui/web`
+  and `-D warnings`.
+- `cargo fmt --all` and whitespace/conflict checks.
+
+The controller must rerun the full workspace gates before opening the PR.
+This integration did not rerun rendered UI verification, JavaScript suites,
+workspace rustdoc, or sanitizers. No push or PR creation occurred.
 
 ## Deferred and CI-only verification
 

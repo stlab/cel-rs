@@ -6,6 +6,165 @@ use lsp_server::{Connection, Message, Notification, Request};
 use serde_json::json;
 use std::time::Duration;
 
+/// Publishes definite local guard errors alongside syntax and unavailable-metadata warnings.
+#[test]
+fn independent_guard_cycles_survive_incomplete_source_checking() {
+    use adam_lsp::diagnostics::diagnostics_for_source;
+    use lsp_types::DiagnosticSeverity;
+    for (source, syntax_error) in [
+        (
+            "sheet app { cell a: i32 filter _ + a; } sheet other { cell x broken; }",
+            true,
+        ),
+        (
+            "sheet app { cell a: i32 filter _ + a + missing(); } sheet other {}",
+            false,
+        ),
+    ] {
+        let diagnostics = diagnostics_for_source(source);
+        let cycle = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.message.contains("cycle"))
+            .expect("independently known local guard cycle");
+        assert_eq!(cycle.severity, Some(DiagnosticSeverity::ERROR));
+        let start = source.find("a:").unwrap() as u32;
+        assert_eq!(cycle.range.start, lsp_types::Position::new(0, start));
+        assert_eq!(cycle.range.end, lsp_types::Position::new(0, start + 1));
+        assert_eq!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("expected `:`")),
+            syntax_error
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.severity == Some(DiagnosticSeverity::WARNING)
+                    && d.message.contains("incomplete")),
+            "{diagnostics:?}"
+        );
+    }
+}
+
+/// Bounds repeated invalid-DAG diagnostics and selects deterministic real source/use labels.
+#[test]
+fn shared_invalid_components_retain_representative_editor_labels() {
+    let mut modules = ModuleSet::new();
+    modules
+        .insert_source(
+            "constraints".parse().unwrap(),
+            "file:///constraints.adm2",
+            "sheet bad() { cell p: i32 filter _ + p; }",
+        )
+        .unwrap();
+    let mut source =
+        String::from("use constraints::bad;\nsheet level0() { relationship bad(); }\n");
+    for depth in 1..=30 {
+        source.push_str(&format!(
+            "sheet level{depth}() {{ relationship level{}(); relationship level{}(); }}\n",
+            depth - 1,
+            depth - 1,
+        ));
+    }
+    modules
+        .insert_source("app".parse().unwrap(), "file:///app.adm2", &source)
+        .unwrap();
+    let first = diagnostics_for_module(&"app".parse().unwrap(), &modules);
+    let second = diagnostics_for_module(&"app".parse().unwrap(), &modules);
+    assert_eq!(first, second);
+    assert_eq!(first.len(), 1, "{first:?}");
+    let cycle = &first[0];
+    assert!(cycle.message.contains("cycle"));
+    assert!(
+        cycle.labels[0]
+            .location
+            .as_ref()
+            .is_some_and(|location| location.source.file_name() == "file:///constraints.adm2")
+    );
+    assert!(
+        cycle
+            .labels
+            .iter()
+            .any(|label| label.label.contains("guard"))
+    );
+    assert_eq!(
+        cycle
+            .labels
+            .iter()
+            .filter(|label| label.label == "component use")
+            .count(),
+        31
+    );
+    for (index, label) in cycle.labels.iter().enumerate() {
+        assert!(!cycle.labels[..index].contains(label));
+    }
+}
+
+/// Reports an inherited boundary guard cycle once rather than once per wrapper/use.
+#[test]
+fn shared_boundary_cycles_are_not_rediagnosed_in_every_parent() {
+    let mut source = String::from(
+        "sheet level0(a: i32, b: i32) { conditional a { 0 => { relationship { a := b; b := a; } } } }\n",
+    );
+    for depth in 1..=30 {
+        source.push_str(&format!(
+            "sheet level{depth}(a: i32, b: i32) {{ relationship level{}(a:a,b:b); relationship level{}(a:a,b:b); }}\n",
+            depth - 1, depth - 1,
+        ));
+    }
+    source.push_str("sheet wrong { out result: i32 := true; }");
+    let mut modules = ModuleSet::new();
+    modules
+        .insert_source("app".parse().unwrap(), "file:///app.adm2", &source)
+        .unwrap();
+    let errors = diagnostics_for_module(&"app".parse().unwrap(), &modules);
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|error| error.message.contains("cycle"))
+            .count(),
+        1
+    );
+    assert!(errors.iter().any(|error| error.message.contains("type")));
+}
+
+/// Reports imported guard cycles with both definition and invocation ownership.
+#[test]
+fn configured_imported_guard_cycles_are_reported_without_execution() {
+    for definition in [
+        "sheet loop(a: i32, b: i32) { conditional a { 0 => { relationship { a := b; b := a; } } } }",
+        "sheet loop(a: i32, b: i32) { cell private: i32 filter _ + a; relationship { a := private; } }",
+    ] {
+        let mut modules = ModuleSet::new();
+        modules
+            .insert_source(
+                "constraints".parse().unwrap(),
+                "file:///constraints.adm2",
+                definition,
+            )
+            .unwrap();
+        modules.insert_source("app".parse().unwrap(), "file:///app.adm2",
+        "use constraints::loop; sheet app { cell x: i32; cell y: i32; relationship loop(a: x, b: y); }").unwrap();
+        let errors = diagnostics_for_module(&"app".parse().unwrap(), &modules);
+        let cycle = errors
+            .iter()
+            .find(|e| e.message.contains("cycle"))
+            .expect("imported cycle");
+        assert!(cycle.labels.iter().any(|label| {
+            label
+                .location
+                .as_ref()
+                .is_some_and(|site| site.source.file_name() == "file:///constraints.adm2")
+        }));
+        assert!(cycle.labels.iter().any(|label| {
+            label
+                .location
+                .as_ref()
+                .is_some_and(|site| site.source.file_name() == "file:///app.adm2")
+        }));
+    }
+}
+
 /// Checks explicit modules with the editor's installed operation libraries.
 #[test]
 fn module_diagnostics_check_bindings_branches_imports_and_libraries() {
@@ -80,7 +239,15 @@ fn unregistered_document_supports_module_syntax() {
             "contentChanges":[{"text":"use missing::helper; sheet app {}"}]}),
     );
     let result = published(&client);
-    assert_eq!(result.diagnostics.len(), 1, "{result:?}");
+    assert_eq!(
+        result
+            .diagnostics
+            .iter()
+            .filter(|d| !d.message.contains("incomplete checking"))
+            .count(),
+        1,
+        "{result:?}"
+    );
     assert!(
         result.diagnostics[0].message.contains("missing"),
         "{result:?}"
@@ -344,7 +511,7 @@ fn transport_malformed_definition_preserves_independent_errors_and_recovers() {
     notify(
         &client,
         "workspace/didChangeConfiguration",
-        json!({"settings":{"moduleSources":records}}),
+        json!({"settings":{"moduleSources":records,"checkingEnvironment":null}}),
     );
     let baseline = publications(&client);
     let independent_messages: Vec<_> = baseline["file:///unrelated.adm2"]
@@ -472,7 +639,14 @@ fn transport_incomplete_refresh_retains_owners_until_explicit_removal() {
             failed["file:///app.adm2"]
                 .diagnostics
                 .iter()
-                .all(|d| d.source.as_deref() == Some("adam-lang configuration")),
+                .any(|d| d.source.as_deref() == Some("adam-lang configuration")),
+            "{settings}: {failed:?}"
+        );
+        assert!(
+            failed["file:///app.adm2"]
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("type mismatch")),
             "{settings}: {failed:?}"
         );
         assert!(
@@ -482,7 +656,7 @@ fn transport_incomplete_refresh_retains_owners_until_explicit_removal() {
         notify(
             &client,
             "workspace/didChangeConfiguration",
-            json!({"settings":{"moduleSources":records}}),
+            json!({"settings":{"moduleSources":records,"checkingEnvironment":null}}),
         );
         let recovered = publications(&client);
         assert!(recovered["file:///app.adm2"].diagnostics.iter().any(|d| {
@@ -496,7 +670,7 @@ fn transport_incomplete_refresh_retains_owners_until_explicit_removal() {
     notify(
         &client,
         "workspace/didChangeConfiguration",
-        json!({"settings":{"moduleSources":[]}}),
+        json!({"settings":{"moduleSources":[],"checkingEnvironment":null}}),
     );
     let removed = publications(&client);
     assert!(removed["file:///lib.adm2"].diagnostics.is_empty());
@@ -509,7 +683,7 @@ fn transport_incomplete_refresh_retains_owners_until_explicit_removal() {
     notify(
         &client,
         "workspace/didChangeConfiguration",
-        json!({"settings":{"moduleSources":records}}),
+        json!({"settings":{"moduleSources":records,"checkingEnvironment":null}}),
     );
     let restored = publications(&client);
     assert!(
@@ -571,7 +745,7 @@ fn transport_close_failures_recovery_and_removal_are_consistent() {
     notify(
         &client,
         "workspace/didChangeConfiguration",
-        json!({"settings":{"moduleSourcesError":"read denied"}}),
+        json!({"settings":{"moduleSourcesError":"read denied","checkingEnvironment":null}}),
     );
     let failed = publications(&client);
     expect_owners(&failed, &["file:///app.adm2", "file:///lib.adm2"]);
@@ -583,7 +757,7 @@ fn transport_close_failures_recovery_and_removal_are_consistent() {
     notify(
         &client,
         "workspace/didChangeConfiguration",
-        json!({"settings":{"moduleSources":records}}),
+        json!({"settings":{"moduleSources":records,"checkingEnvironment":null}}),
     );
     let recovered = publications(&client);
     expect_owners(&recovered, &["file:///app.adm2", "file:///lib.adm2"]);
@@ -591,7 +765,7 @@ fn transport_close_failures_recovery_and_removal_are_consistent() {
     notify(
         &client,
         "workspace/didChangeConfiguration",
-        json!({"settings":{"moduleSources":[]}}),
+        json!({"settings":{"moduleSources":[],"checkingEnvironment":null}}),
     );
     let cleared = publications(&client);
     expect_owners(&cleared, &["file:///app.adm2", "file:///lib.adm2"]);
@@ -609,7 +783,7 @@ fn transport_close_failures_recovery_and_removal_are_consistent() {
     notify(
         &client,
         "workspace/didChangeConfiguration",
-        json!({"settings":{"moduleSources":42}}),
+        json!({"settings":{"moduleSources":42,"checkingEnvironment":null}}),
     );
     assert!(
         publications(&client)["file:///standalone.adm2"].diagnostics[0]
@@ -619,7 +793,7 @@ fn transport_close_failures_recovery_and_removal_are_consistent() {
     notify(
         &client,
         "workspace/didChangeConfiguration",
-        json!({"settings":{"moduleSources":[]}}),
+        json!({"settings":{"moduleSources":[],"checkingEnvironment":null}}),
     );
     assert!(
         publications(&client)["file:///standalone.adm2"]
@@ -689,7 +863,7 @@ fn transport_republishes_dependents_on_definition_change_and_configuration_refre
     notify(
         &client,
         "workspace/didChangeConfiguration",
-        json!({"settings":{"moduleSources":records}}),
+        json!({"settings":{"moduleSources":records,"checkingEnvironment":null}}),
     );
     let publications = [published(&client), published(&client)];
     assert!(

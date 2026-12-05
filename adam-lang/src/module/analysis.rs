@@ -14,53 +14,6 @@ use crate::{
     type_registry::TypeShape,
 };
 
-/// Checks every registered definition using its declaring module and real source owner.
-///
-/// `module` must identify a registered module; checking includes unused definitions in
-/// other registered modules, so the same collection has the same semantic validity for
-/// every valid selection. Checks all authored directions before source specialization,
-/// including inactive branches. No initializer, default, method, filter, requirement,
-/// or match expression executes. Whole-graph planning and guard independence remain
-/// construction-time checks; this operation does not require isolated solvability.
-/// Checks default availability for every output's backing cell, even with a writer;
-/// initialized ordinary cells and sources do not require a default.
-///
-/// Returns diagnostics for unknown selection, names, complete types, bodies, bindings,
-/// branch eligibility and source-specialized empty relationships. Labels own genuine
-/// sources independently of `modules`.
-///
-/// - Complexity: O(n² + s) bookkeeping plus CEL compilation, registry resolution
-///   and native preflight, where n is authored syntax and s is body edges in
-///   distinct (definition, source-parameter-mask) specializations.
-///
-/// # Examples
-/// ```
-/// use adam_lang::{ModulePath, ModuleSet, TypeRegistry, check_module};
-/// let path: ModulePath = "example".parse()?;
-/// let mut modules = ModuleSet::new();
-/// modules.insert_source(path.clone(), "example.adm2",
-///     "sheet copy(a: i32, b: i32) { relationship { a := b; b := a; } }")?;
-/// assert!(check_module(&path, &modules, &TypeRegistry::new(),
-///     &cel_parser::OpLookup::new()).is_empty());
-/// # Ok::<(), adam_lang::ModuleDiagnostic>(())
-/// ```
-pub fn check_module(
-    module: &ModulePath,
-    modules: &ModuleSet,
-    types: &TypeRegistry,
-    lookup: &OpLookup,
-) -> Vec<ModuleDiagnostic> {
-    if !modules.indices.contains_key(module) {
-        return vec![crate::composition::diagnostic(format!(
-            "unknown requested module `{module}`"
-        ))];
-    }
-    match analyze(modules, types, lookup) {
-        Ok(_) => Vec::new(),
-        Err(errors) => errors,
-    }
-}
-
 /// Distinguishes bound formals from allocating local declarations.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -460,55 +413,69 @@ fn first_invalid_method(edges: &[(&[usize], &[usize])]) -> Option<usize> {
     Some(lower - 1)
 }
 
+/// Locates a rejected native relationship at its first invalid authored prefix.
+///
+/// The native validator remains authoritative; this error-only pass adds
+/// binding/declaration labels without constructing methods or another graph.
+/// Only native equal/nested output-set rejections receive collision labels.
+/// - Precondition: `edges` correspond to `relationship` and fail native validation.
+/// - Complexity: O(m²e log m) error-only native validation and O(me) label work.
+pub(super) fn relationship_error<'a>(
+    owner: &SourceId,
+    relationship: &ast::RelationshipDecl,
+    edges: &[(&[usize], &[usize])],
+    message: &str,
+    cell: impl Fn(usize) -> (&'a str, &'a SourceLabel),
+) -> ModuleDiagnostic {
+    let Some(index) = first_invalid_method(edges) else {
+        return failure(message, label(owner, relationship.span, "relationship"));
+    };
+    let mut error = failure(
+        format!("invalid relationship methods/outputs: {message}"),
+        label(owner, relationship.bindings[index].span, "method"),
+    );
+    let claimed: HashSet<_> = edges[index].1.iter().collect();
+    for (prior, &method) in edges[..index].iter().enumerate() {
+        let collision = matches!(
+            adam_rs::template::check_relationship_edges(&[method, edges[index]]),
+            Err("relationship output sets are equal or nested")
+        );
+        error.labels.push(label(
+            owner,
+            relationship.bindings[prior].span,
+            if collision {
+                "collides with this earlier method"
+            } else {
+                "earlier method declared here"
+            },
+        ));
+        if collision {
+            for &id in method.1.iter().filter(|id| claimed.contains(id)) {
+                let (name, declaration) = cell(id);
+                let mut site = declaration.clone();
+                site.label = format!("output cell `{name}` is claimed more than once");
+                error.labels.push(site);
+            }
+        }
+    }
+    error
+}
+
 impl<'a> Checker<'a, '_> {
-    /// Locates a rejected native relationship at its first invalid authored prefix.
+    /// Adds shared authored provenance to a rejected relationship.
     ///
-    /// The native validator remains authoritative; this error-only pass adds
-    /// binding/declaration labels without constructing methods or another graph.
-    /// Only native equal/nested output-set rejections receive collision labels.
-    /// - Precondition: `edges` correspond to `relationship` and fail native validation.
-    /// - Complexity: O(m²e log m) error-only native validation and O(me) label work.
+    /// - Precondition: The corresponding edge list fails native validation.
+    /// - Complexity: The shared error-only structural validation and labeling cost.
     fn relationship_error(
         &self,
         relationship: &ast::RelationshipDecl,
         edges: &[(&[usize], &[usize])],
         message: &str,
     ) -> ModuleDiagnostic {
-        let Some(index) = first_invalid_method(edges) else {
-            return failure(
-                message,
-                label(self.owner, relationship.span, "relationship"),
-            );
-        };
-        let mut error = failure(
-            format!("invalid relationship methods/outputs: {message}"),
-            label(self.owner, relationship.bindings[index].span, "method"),
-        );
-        let claimed: HashSet<_> = edges[index].1.iter().collect();
-        for (prior, &method) in edges[..index].iter().enumerate() {
-            let collision = matches!(
-                adam_rs::template::check_relationship_edges(&[method, edges[index]]),
-                Err("relationship output sets are equal or nested")
-            );
-            error.labels.push(label(
-                self.owner,
-                relationship.bindings[prior].span,
-                if collision {
-                    "collides with this earlier method"
-                } else {
-                    "earlier method declared here"
-                },
-            ));
-            if collision {
-                for &id in method.1.iter().filter(|id| claimed.contains(id)) {
-                    let cell = &self.definitions[self.id].cells[id];
-                    let mut site = cell.label.clone();
-                    site.label = format!("output cell `{}` is claimed more than once", cell.name);
-                    error.labels.push(site);
-                }
-            }
-        }
-        error
+        relationship_error(self.owner, relationship, edges, message, |id| {
+            let cell = &self.definitions[self.id].cells[id];
+            (cell.name, &cell.label)
+        })
     }
 
     /// Appends a local item and returns its stable ordinal.
@@ -1248,7 +1215,7 @@ impl Checked<'_> {
                 match &item.body {
                     Body::Relationship { methods } => {
                         let survives = definition.items[methods.clone()].iter().any(|method| {
-                            matches!(&method.body, Body::Method { outputs, .. } if outputs.iter().all(|cell| !sources[*cell]))
+                            matches!(&method.body, Body::Method { outputs, .. } if adam_rs::template::method_survives_sources(outputs, |cell| sources[*cell]))
                         });
                         if !survives {
                             errors.push(ModuleDiagnostic {

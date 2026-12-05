@@ -8,7 +8,7 @@ use cel_euclid::{Point2D, Rect, Size2D, register_adam_types};
 #[test]
 fn registered_geometry_closure_uses_adam_type_environment() {
     let mut registry = adam_lang::TypeRegistry::new();
-    register_adam_types(&mut registry);
+    register_adam_types(&mut registry).unwrap();
     let mut lookup = cel_parser::OpLookup::new();
     cel_std::install(&mut lookup);
     cel_euclid::install(&mut lookup);

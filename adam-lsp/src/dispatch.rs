@@ -48,8 +48,9 @@ pub fn run() -> anyhow::Result<()> {
 
 /// Performs initialization, then publishes source/module diagnostics until shutdown.
 ///
-/// Reads the caller-owned `moduleSources` wire snapshot described in the
-/// [crate documentation](crate), and accepts complete configuration replacements.
+/// Reads the caller-owned source/environment snapshot described in the
+/// [crate documentation](crate). Initialization alone permits absent choices;
+/// refreshes replace both choices under one session environment.
 ///
 /// Exposed separately from [`run`] so tests can drive an in-memory [`Connection::memory`] pair
 /// instead of real stdio.

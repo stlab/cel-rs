@@ -33,10 +33,14 @@ dependencies = [
  "adam-rs",
  "annotate-snippets",
  "anyhow",
+ "cel-euclid",
  "cel-parser",
  "cel-runtime",
+ "cel-std",
  "indexmap",
  "proc-macro2",
+ "serde",
+ "serde_json",
  "syn 3.0.10",
 ]
 
@@ -89,6 +93,7 @@ dependencies = [
  "anyhow",
  "cel-euclid",
  "cel-parser",
+ "cel-runtime",
  "cel-std",
  "lsp-server",
  "lsp-types",
@@ -641,6 +646,8 @@ dependencies = [
  "pretty",
  "proc-macro2",
  "quote",
+ "serde",
+ "serde_json",
  "syn 3.0.10",
 ]
 

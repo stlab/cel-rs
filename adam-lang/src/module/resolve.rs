@@ -220,7 +220,7 @@ fn uses(sheet: &ast::Sheet) -> Vec<&ast::RelationshipUse> {
 /// # Errors
 /// Returns the complete actual-use cycle's invocation chain.
 /// - Complexity: O(d + u) time and space in definitions and use edges.
-fn postorder(edges: &[Vec<Edge>]) -> Result<Vec<usize>, ModuleDiagnostic> {
+pub(super) fn postorder(edges: &[Vec<Edge>]) -> Result<Vec<usize>, ModuleDiagnostic> {
     let mut colors = vec![0u8; edges.len()];
     let mut order = Vec::with_capacity(edges.len());
     let mut stack = Vec::new();

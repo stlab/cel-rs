@@ -185,7 +185,8 @@ pub fn op_lookup() -> cel_parser::OpLookup {
 /// ```
 pub fn type_registry() -> TypeRegistry {
     let mut types = TypeRegistry::new();
-    cel_euclid::register_adam_types(&mut types);
+    cel_euclid::register_adam_types(&mut types)
+        .expect("bundled geometry type names do not conflict");
     types
 }
 

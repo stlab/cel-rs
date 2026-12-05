@@ -1273,6 +1273,13 @@ pub struct TypedTemplate {
     metadata: Rc<Metadata>,
 }
 
+/// Retains one native definition's callback-free structure and complete source-owned shapes.
+pub(crate) struct NativeCheckingDefinition {
+    pub structure: adam_rs::template::structure::DefinitionStructure,
+    pub cells: Vec<(TypeShape, SourceLabel)>,
+    pub label: SourceLabel,
+}
+
 impl Clone for TypedTemplate {
     /// Shares immutable recipes and metadata without copying any live execution state.
     fn clone(&self) -> Self {
@@ -1284,6 +1291,48 @@ impl Clone for TypedTemplate {
 }
 
 impl TypedTemplate {
+    /// Projects each native definition once without invoking a factory or emitter.
+    ///
+    /// - Complexity: Native structure projection plus O(n + e) metadata declarations
+    ///   and child edges, and copied complete shapes and labels.
+    pub(crate) fn checking_definitions(&self) -> Vec<NativeCheckingDefinition> {
+        let mut metadata = HashMap::new();
+        let mut pending = vec![self.metadata.as_ref()];
+        while let Some(node) = pending.pop() {
+            if metadata.insert(node.id.clone(), node).is_some() {
+                continue;
+            }
+            pending.extend(node.children.iter().map(Rc::as_ref));
+        }
+        self.native
+            .structure()
+            .definitions
+            .into_iter()
+            .map(|structure| {
+                let metadata = metadata[&structure.id];
+                let cells = structure
+                    .cells
+                    .iter()
+                    .map(|cell| {
+                        (
+                            metadata.cells[&cell.slot].clone(),
+                            metadata
+                                .cell_labels
+                                .get(&cell.slot)
+                                .unwrap_or(&metadata.label)
+                                .clone(),
+                        )
+                    })
+                    .collect();
+                NativeCheckingDefinition {
+                    structure,
+                    cells,
+                    label: metadata.label.clone(),
+                }
+            })
+            .collect()
+    }
+
     /// Appends genuine source owners while visiting each immutable definition only once.
     ///
     /// - Precondition: `sources` already contains every identity in `seen_sources`.
