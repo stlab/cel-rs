@@ -3,12 +3,12 @@ import * as vscode from 'vscode';
 import { LanguageClient, LanguageClientOptions, ServerOptions } from 'vscode-languageclient/node';
 import { resolveServerPath } from './serverPath';
 import {
-  createModuleSourceRefresh,
+  createSnapshotRefresh,
   createModuleSourceHandlers,
   errorMessage,
   ModuleSourceLoader,
-  ModuleSourceSnapshot,
 } from './moduleSources';
+import { EnvironmentLoader, loadSessionSnapshot, SessionSnapshot, snapshotErrors } from './environment';
 
 /** Retains the active activation's close boundary, including pending initial source IO. */
 let closeActivation: (() => Promise<void> | undefined) | undefined;
@@ -58,22 +58,35 @@ export async function activate(context: Pick<vscode.ExtensionContext, 'subscript
   const serverOptions: ServerOptions = { command: serverPath };
   /** Captures the current explicit mapping; URI conversion and IO stay in this tooling adapter. */
   const sourceOptions = () => ({
-    modules: vscode.workspace.getConfiguration('adam-lang').get<unknown>('modules', {}),
+    modules: vscode.workspace.getConfiguration('adam-lang', vscode.workspace.workspaceFolders?.[0]?.uri).get<unknown>('modules', {}),
     workspaceRoot: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
     toUri: (file: string) => vscode.Uri.file(file).toString(),
     realPath: (file: string) => fs.promises.realpath(file),
     readText: async (file: string) => new TextDecoder('utf-8', { fatal: true }).decode(await vscode.workspace.fs.readFile(vscode.Uri.file(file))),
   });
   const sources = new ModuleSourceLoader(sourceOptions);
-  /** Loads one current snapshot and retains its canonical event dependencies across failures. */
-  const load = () => sources.load();
+  const environment = new EnvironmentLoader(() => ({
+    ...sourceOptions(),
+    environments: vscode.workspace.workspaceFolders?.length ?
+      vscode.workspace.workspaceFolders.map((folder) =>
+        vscode.workspace.getConfiguration('adam-lang', folder.uri).get<unknown>('environment', null)) :
+      [vscode.workspace.getConfiguration('adam-lang').get<unknown>('environment', null)],
+  }));
+  /** Loads both current choices and retains their canonical dependencies across failures. */
+  const load = () => loadSessionSnapshot(sources, environment);
   /** Reports source/configuration/transport errors in VS Code's visible error channel. */
   const report = (message: string) => { void vscode.window.showErrorMessage(`adam-lang: ${message}`); };
   const lifetime = new AbortController();
   let stopClient: (() => Promise<void>) | undefined;
   // Initialization and refresh share exactly the same loader and wire schema.
-  let initial: ModuleSourceSnapshot = { moduleSources: [] };
-  let refresh = createModuleSourceRefresh(load, async (snapshot) => { initial = snapshot; }, report);
+  let initial: SessionSnapshot = { moduleSources: [], checkingEnvironment: null };
+  /** Creates both failure channels if an unexpected adapter failure escapes the typed loaders. */
+  const failureSnapshot = (message: string): SessionSnapshot => ({
+    moduleSourcesError: message, checkingEnvironmentError: message,
+  });
+  let refresh = createSnapshotRefresh(load, async (snapshot) => {
+    initial = snapshot;
+  }, report, failureSnapshot, snapshotErrors);
   /** Cancels future activation effects and releases any constructed client. */
   const close = () => {
     lifetime.abort();
@@ -97,9 +110,9 @@ export async function activate(context: Pick<vscode.ExtensionContext, 'subscript
   /** Stops the constructed client only after its startup attempt has settled. */
   const stop = () => languageClient.stop();
   stopClient = () => started.then(stop, stop);
-  refresh = createModuleSourceRefresh(load, async (snapshot) => {
+  refresh = createSnapshotRefresh(load, async (snapshot) => {
     await languageClient.sendNotification('workspace/didChangeConfiguration', { settings: snapshot });
-  }, report);
+  }, report, failureSnapshot, snapshotErrors);
   try {
     await started;
     if (lifetime.signal.aborted) {
@@ -109,7 +122,7 @@ export async function activate(context: Pick<vscode.ExtensionContext, 'subscript
     // Close the startup race between the initial disk snapshot and event registration.
     /** Schedules one complete refresh and reports transport failure without an unhandled rejection. */
     const requestRefresh = () => { void refresh().catch((error: unknown) => report(errorMessage(error))); };
-    const handlers = createModuleSourceHandlers(sources, requestRefresh);
+    const handlers = createModuleSourceHandlers(sources, requestRefresh, environment);
     /** Selects mapped dependencies or resolution recovery; watching never discovers modules. */
     const sourceChanged = (uri: vscode.Uri) => handlers.sourceChanged(uri.toString());
     const watcher = vscode.workspace.createFileSystemWatcher('**/*');
@@ -119,7 +132,8 @@ export async function activate(context: Pick<vscode.ExtensionContext, 'subscript
       watcher.onDidChange(sourceChanged),
       watcher.onDidDelete(sourceChanged),
       vscode.workspace.onDidChangeConfiguration((event) =>
-        handlers.configurationChanged(event.affectsConfiguration('adam-lang.modules'))),
+        handlers.configurationChanged(event.affectsConfiguration('adam-lang.modules'),
+          event.affectsConfiguration('adam-lang.environment'))),
       vscode.workspace.onDidChangeWorkspaceFolders(requestRefresh),
       vscode.workspace.onDidSaveTextDocument((document) => sourceChanged(document.uri)),
     );

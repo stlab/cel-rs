@@ -107,7 +107,7 @@ use std::{io::Write, rc::Rc};
 The example's `Badge(u32)` is an application scalar with default `7`. It has
 three separate registrations:
 
-1. `types.register::<Badge>("Badge")` makes the Rust type available to Adam.
+1. `types.register::<Badge>("Badge")?` makes the Rust type available to Adam.
 2. `lookup.register_operation(OperationSignature { ... })` registers the typed
    `badge.badge_number()` operation. Its emitter uses
    `segment.op1(|badge: Badge| badge.0)` with a `Badge` operand and `u32` result.

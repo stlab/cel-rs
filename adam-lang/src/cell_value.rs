@@ -65,16 +65,27 @@ impl CellValue {
     /// # Errors
     /// Returns a diagnostic for missing cloning or equality.
     pub(crate) fn validate(ty: &ValueType) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            ty.can_clone_for_argument(),
-            "Adam cell clone capability unavailable for `{}`",
-            ty.type_name()
-        );
-        anyhow::ensure!(
-            ty.can_compare(),
-            "Adam cell equality capability unavailable for `{}`",
-            ty.type_name()
-        );
+        validate_cell_capabilities(ty.can_clone_for_argument(), ty.can_compare()).map_err(
+            |capability| {
+                anyhow::anyhow!(
+                    "Adam cell {capability} capability unavailable for `{}`",
+                    ty.type_name()
+                )
+            },
+        )
+    }
+}
+
+/// Rejects cell storage types without cloning or value equality.
+pub(crate) fn validate_cell_capabilities(
+    cloneable: bool,
+    comparable: bool,
+) -> Result<(), &'static str> {
+    if !cloneable {
+        Err("clone")
+    } else if !comparable {
+        Err("equality")
+    } else {
         Ok(())
     }
 }

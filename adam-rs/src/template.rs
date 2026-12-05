@@ -50,6 +50,7 @@ mod builder;
 mod error;
 mod instantiate;
 mod provenance;
+pub mod structure;
 
 use std::any::TypeId;
 use std::collections::{HashMap, HashSet};
@@ -193,6 +194,7 @@ type PolicyFactory = dyn Fn(&mut Sheet, CellId, &[CellId]) -> Result<(), Templat
 struct PolicyRecipe {
     cell: CellSlot,
     inputs: Vec<CellSlot>,
+    is_filter: bool,
     make: Box<PolicyFactory>,
 }
 
@@ -207,6 +209,8 @@ type ConditionalFactory = dyn Fn(
 /// Retains declared match inputs and a type-erased native conditional constructor.
 struct ConditionalRecipe {
     inputs: Vec<CellSlot>,
+    branches: Vec<Vec<RelationshipSlot>>,
+    default: Vec<RelationshipSlot>,
     make: Box<ConditionalFactory>,
 }
 
@@ -339,6 +343,20 @@ pub fn check_relationship_edges<C: Eq + std::hash::Hash>(
         outputs.push(output_set);
     }
     Ok(())
+}
+
+/// Returns whether a complete method survives fixed-source specialization.
+///
+/// A method survives only when none of its outputs is fixed; partial methods
+/// are never retained.
+/// - Complexity: O(o) source queries for o outputs, excluding query costs.
+///
+/// # Examples
+/// ```
+/// assert!(!adam_rs::template::method_survives_sources(&[0, 1], |id| *id == 1));
+/// ```
+pub fn method_survives_sources<C>(outputs: &[C], is_source: impl Fn(&C) -> bool) -> bool {
+    !outputs.iter().any(is_source)
 }
 
 impl SheetTemplate {

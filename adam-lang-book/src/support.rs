@@ -24,6 +24,7 @@ pub fn parser() -> AdamParser {
     cel_std::install(&mut lookup);
     cel_euclid::install(&mut lookup);
     let mut types = TypeRegistry::new();
-    cel_euclid::register_adam_types(&mut types);
+    cel_euclid::register_adam_types(&mut types)
+        .expect("bundled geometry type names do not conflict");
     AdamParser::new(types, lookup)
 }

@@ -1273,7 +1273,7 @@ struct Host(i32);
 #[test]
 fn registered_host_leaf_methods_survive_template_owner_drop() {
     let mut types = TypeRegistry::new();
-    types.register::<Host>("Host");
+    types.register::<Host>("Host").unwrap();
     let shape = TypeShape::Named(TypeId::of::<Host>());
     let mut builder = CompositionBuilder::new(types.clone());
     let input = builder.parameter("input", shape.clone()).unwrap();
@@ -1442,7 +1442,7 @@ fn canonical_defaults_range_filters_and_compound_conditionals() {
 #[test]
 fn requirement_rejects_an_unregistered_bool_result_without_panicking() {
     let mut types = TypeRegistry::new();
-    types.register::<Host>("bool");
+    types.register::<Host>("bool").unwrap();
     let mut builder = CompositionBuilder::new(types);
     let cell = builder.cell("x", int(), zero).unwrap();
     assert!(
@@ -1793,7 +1793,7 @@ fn multi_output_source_specialization_retains_authored_method_indices() {
 #[test]
 fn registered_host_leaf_compounds_keep_canonical_capabilities() {
     let mut types = TypeRegistry::new();
-    types.register::<Host>("Host");
+    types.register::<Host>("Host").unwrap();
     let mut builder = CompositionBuilder::new(types);
     let shape = TypeShape::Array(Box::new(TypeShape::Named(TypeId::of::<Host>())));
     let private = builder

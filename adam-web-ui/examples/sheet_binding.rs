@@ -83,7 +83,7 @@ fn decode_badge(text: &str) -> Result<Badge, adam_web_ui::input::InputError> {
 /// - Complexity: Module compilation cost plus retained compiled source size.
 fn demo_factory() -> anyhow::Result<ModelFactory> {
     let mut types = TypeRegistry::new();
-    types.register::<Badge>("Badge");
+    types.register::<Badge>("Badge").unwrap();
     let mut lookup = OpLookup::new();
     lookup.register_operation(OperationSignature {
         name: "badge_number",

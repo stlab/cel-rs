@@ -1,8 +1,9 @@
 //! Adapts caller-owned module snapshots and open-document overlays to LSP diagnostics.
 //!
-//! The transport supplies `moduleSources: [{path, uri, text}]` at initialization and
-//! in `workspace/didChangeConfiguration.settings`. Paths select registered modules;
-//! URIs identify source owners. This module performs no filesystem IO or discovery.
+//! The transport supplies `moduleSources: [{path, uri, text}]` and a checking
+//! environment choice in `workspace/didChangeConfiguration.settings`; initialization
+//! alone permits absent choices. Paths select registered modules; URIs identify
+//! source owners. This module performs no filesystem IO or discovery.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -12,7 +13,11 @@ use lsp_types::{
 };
 use serde_json::Value;
 
-use crate::diagnostics::{diagnostics_for_module, diagnostics_for_source, source_range};
+use crate::diagnostics::{
+    module_findings, module_with_environment, recovered_with_environment, source_range,
+    source_with_environment,
+};
+use crate::environment::{CheckingEnvironmentState, validate_choices};
 
 /// Owns one validated wire record; paths and absolute URIs are unique in its snapshot.
 struct ModuleSource {
@@ -29,25 +34,22 @@ struct ModuleSource {
 pub(crate) struct ModuleSources {
     sources: Vec<ModuleSource>,
     error: Option<String>,
+    /// Supplies the same effective catalog to every registered and open source.
+    environment: CheckingEnvironmentState,
 }
 
 impl ModuleSources {
     /// Creates a source host from optional initialization options.
     ///
     /// Only initialization permits an absent snapshot; subsequent configuration
-    /// refreshes must explicitly supply `moduleSources` or `moduleSourcesError`.
+    /// refreshes must explicitly supply source and environment choices.
     /// Invalid supplied snapshots retain a visible configuration error.
     /// - Complexity: expected O(n + b) time and space for n records and b
-    ///   combined path, URI and source bytes, plus module-path validation.
+    ///   combined path, URI and source bytes, plus module-path validation and
+    ///   environment import/projection costs.
     pub(crate) fn from_initialization(options: &Value) -> Self {
         let mut sources = Self::default();
-        if !options.is_null()
-            && (!options.is_object()
-                || options.get("moduleSources").is_some()
-                || options.get("moduleSourcesError").is_some())
-        {
-            sources.configure(options);
-        }
+        sources.configure_snapshot(options, true);
         sources
     }
 
@@ -55,17 +57,44 @@ impl ModuleSources {
     ///
     /// Requires an explicit `moduleSources` array, including for removal. A
     /// `moduleSourcesError` string reports a caller-side configuration/read failure.
-    /// Missing/incomplete refresh data retains ownership and reports an error.
+    /// Both source and environment choices are required. Missing/incomplete
+    /// refresh data retains ownership and reports an error.
     /// - Complexity: expected O(n + b) time and space for n records and b
-    ///   combined path, URI and source bytes, plus module-path validation.
+    ///   combined path, URI and source bytes, plus module-path validation and
+    ///   environment import/replacement costs.
     pub(crate) fn configure(&mut self, options: &Value) {
+        self.configure_snapshot(options, false);
+    }
+
+    /// Validates both choices before replacing sources and their effective environment.
+    ///
+    /// Rejected snapshots retain URI ownership and visibly block stale certification.
+    /// - Complexity: source parsing and environment import costs.
+    fn configure_snapshot(&mut self, options: &Value, initialization: bool) {
+        if let Err(error) = validate_choices(options, initialization) {
+            self.environment = CheckingEnvironmentState::failed(error);
+            return;
+        }
+        if initialization
+            && options.get("moduleSources").is_none()
+            && options.get("moduleSourcesError").is_none()
+        {
+            self.environment = CheckingEnvironmentState::from_options(options);
+            return;
+        }
+        let environment = CheckingEnvironmentState::from_options(options);
         match parse_sources(options) {
             Ok(sources) => {
-                self.sources = sources;
+                if initialization || environment.error.is_none() {
+                    self.sources = sources;
+                } else {
+                    refresh_owned_revisions(&mut self.sources, sources);
+                }
                 self.error = None;
             }
             Err(error) => self.error = Some(error),
         }
+        self.environment = environment;
     }
 
     /// Rechecks the snapshot with URI overlays and every unregistered open source.
@@ -98,7 +127,21 @@ impl ModuleSources {
         }
         for (uri, text) in documents {
             if !self.sources.iter().any(|source| source.uri.as_str() == uri) {
-                output.insert(uri.clone(), diagnostics_for_source(text));
+                output.insert(
+                    uri.clone(),
+                    source_with_environment(text, &self.environment),
+                );
+            }
+        }
+        if let Some(error) = &self.environment.error {
+            for diagnostics in output.values_mut() {
+                diagnostics.push(configuration_diagnostic(error));
+                diagnostics.push(Diagnostic {
+                    severity: Some(DiagnosticSeverity::WARNING),
+                    source: Some("adam-lang".into()),
+                    message: "incomplete checking: application metadata is unavailable; correct the configuration or regenerate the artifact.".into(),
+                    ..Default::default()
+                });
             }
         }
         output
@@ -130,16 +173,37 @@ impl ModuleSources {
             let text = documents.get(source.uri.as_str()).unwrap_or(&source.text);
             match modules.insert_source(source.path.clone(), source.uri.as_str(), text) {
                 Ok(()) => inserted.push(source),
-                Err(error) => errors.push(error),
+                Err(error) => {
+                    let report =
+                        recovered_with_environment(source.uri.as_str(), text, &self.environment);
+                    if !report.diagnostics.iter().any(|finding| {
+                        finding.message == error.message
+                            && finding.labels.len() == error.labels.len()
+                            && finding.labels.iter().zip(&error.labels).all(|(a, b)| {
+                                a.location.as_ref().map(|l| l.span)
+                                    == b.location.as_ref().map(|l| l.span)
+                            })
+                    }) {
+                        errors.push(error);
+                    }
+                    errors.extend(module_findings(report));
+                }
             }
         }
         if let Some(first) = inserted.first() {
-            errors.extend(diagnostics_for_module(&first.path, &modules));
+            errors.extend(module_with_environment(
+                &first.path,
+                &modules,
+                &self.environment,
+            ));
         }
         for error in &errors {
             append_module_diagnostic(&mut output, error);
         }
-        if !errors.is_empty() {
+        if errors
+            .iter()
+            .any(|error| !error.message.starts_with("incomplete checking:"))
+        {
             for source in inserted {
                 output.entry(source.uri.as_str().to_owned()).or_default().push(Diagnostic {
                     range: Range::default(),
@@ -151,6 +215,24 @@ impl ModuleSources {
             }
         }
         output
+    }
+}
+
+/// Updates saved text only for unchanged module-path/URI owners during metadata failure.
+///
+/// New or removed ownership waits for a valid complete environment choice.
+/// - Complexity: expected O(n + b) time and O(n) auxiliary space for n source
+///   records and b module-path/URI bytes, plus destruction of replaced text.
+fn refresh_owned_revisions(current: &mut [ModuleSource], mut incoming: Vec<ModuleSource>) {
+    let mut revisions: HashMap<_, _> = incoming
+        .iter_mut()
+        .map(|source| ((&source.path, source.uri.as_str()), &mut source.text))
+        .collect();
+    // Transfer current revisions without cloning paths, URIs or source text.
+    for source in current {
+        if let Some(text) = revisions.remove(&(&source.path, source.uri.as_str())) {
+            source.text = std::mem::take(text);
+        }
     }
 }
 
@@ -373,7 +455,11 @@ fn append_module_diagnostic(
         }
         diagnostics.push(Diagnostic {
             range: primary.map(|(_, l)| l.range).unwrap_or_default(),
-            severity: Some(DiagnosticSeverity::ERROR),
+            severity: Some(if error.message.starts_with("incomplete checking:") {
+                DiagnosticSeverity::WARNING
+            } else {
+                DiagnosticSeverity::ERROR
+            }),
             source: Some("adam-lang".into()),
             message: message.clone(),
             related_information: Some(
@@ -405,6 +491,78 @@ mod tests {
     use cel_parser::SourceSpan;
     use lsp_types::Position;
     use serde_json::json;
+
+    /// Preserves metadata classification and definite errors for registered source overlays.
+    #[test]
+    fn recovery_metadata_classification_matches_clean_registered_sources() {
+        use cel_parser::checking::MetadataAvailability;
+
+        for availability in [
+            MetadataAvailability::Unavailable,
+            MetadataAvailability::Complete,
+        ] {
+            let mut registry = ModuleSources::from_initialization(&json!({"moduleSources":[
+                {"path":"app","uri":"file:///app.adm2","text":"sheet app {}"}
+            ]}));
+            registry.environment.availability = availability;
+            for (text, recovered) in [
+                ("sheet app { cell x: Missing; cell z: i32 = true; }", false),
+                (
+                    "sheet app { cell x: Missing; cell z: i32 = true; } sheet other {}",
+                    false,
+                ),
+                (
+                    "sheet app { cell x: Missing; cell z: i32 = true; cell y malformed; } sheet other {}",
+                    true,
+                ),
+                (
+                    "use absent::thing; sheet app { cell x: Missing; cell z: i32 = true; cell y malformed; }",
+                    true,
+                ),
+            ] {
+                let documents = HashMap::from([("file:///app.adm2".into(), text.into())]);
+                let output = registry.diagnostics(&documents);
+                let findings = &output["file:///app.adm2"];
+                let missing = findings
+                    .iter()
+                    .find(|d| d.message.contains("Missing"))
+                    .expect("unknown application type finding");
+                let unavailable = availability == MetadataAvailability::Unavailable;
+                assert_eq!(
+                    missing.severity,
+                    Some(if unavailable {
+                        DiagnosticSeverity::WARNING
+                    } else {
+                        DiagnosticSeverity::ERROR
+                    }),
+                    "{text}: {findings:?}"
+                );
+                assert_eq!(
+                    missing.message.starts_with("incomplete checking:"),
+                    unavailable
+                );
+                assert!(
+                    findings.iter().any(|d| d.message.contains("type mismatch")
+                        && d.severity == Some(DiagnosticSeverity::ERROR)),
+                    "{findings:?}"
+                );
+                if recovered {
+                    assert!(
+                        findings.iter().any(|d| d.message.contains("expected `:`")
+                            && d.severity == Some(DiagnosticSeverity::ERROR)),
+                        "{findings:?}"
+                    );
+                    assert!(
+                        findings.iter().any(|d| d
+                            .message
+                            .starts_with("incomplete checking: source installation failed;")
+                            && d.severity == Some(DiagnosticSeverity::WARNING)),
+                        "{findings:?}"
+                    );
+                }
+            }
+        }
+    }
 
     /// Only initialization permits absent module options, preserving the source-only host.
     #[test]
@@ -459,14 +617,14 @@ mod tests {
     #[test]
     fn independent_resolution_and_signature_errors_do_not_clear_body_errors() {
         let mut registry = ModuleSources::default();
-        registry.configure(&json!({"moduleSources":[
+        registry.configure(&json!({"checkingEnvironment":null,"moduleSources":[
             {"path":"unresolved","uri":"file:///unresolved","text":"use missing::thing; sheet app {}"},
             {"path":"signature","uri":"file:///signature","text":"sheet bad(a: UnknownType) {}"},
             {"path":"body","uri":"file:///body","text":"sheet bad { cell x: i32 = true; }"},
             {"path":"good","uri":"file:///good","text":"sheet good {}"}
         ]}));
         let output = registry.diagnostics(&HashMap::new());
-        for uri in ["file:///unresolved", "file:///signature", "file:///body"] {
+        for uri in ["file:///unresolved", "file:///body"] {
             assert!(
                 output[uri]
                     .iter()
@@ -474,12 +632,17 @@ mod tests {
                 "{output:?}"
             );
         }
+        assert!(
+            output["file:///signature"]
+                .iter()
+                .any(|d| d.message.contains("incomplete") && d.message.contains("UnknownType"))
+        );
         assert!(output["file:///good"].is_empty(), "{output:?}");
     }
 
     /// Supplies a real registered definition and importer for snapshot contracts.
     fn snapshot() -> Value {
-        json!({"moduleSources":[
+        json!({"checkingEnvironment":null,"moduleSources":[
             {"path":"lib","uri":"file:///lib.adm2","text":"sheet pair(a: f64) {}"},
             {"path":"app","uri":"file:///app.adm2","text":"use lib::pair; sheet app { cell x: f64; relationship pair(a: x); }"}
         ]})
@@ -488,7 +651,7 @@ mod tests {
     /// Malformed wire data stays an observable runtime error, including duplicate owners.
     #[test]
     fn invalid_wire_never_becomes_source_only_success() {
-        for options in [
+        for mut options in [
             json!(42),
             json!({"moduleSources":null}),
             json!({"moduleSources":[{}]}),
@@ -499,6 +662,9 @@ mod tests {
             json!({"moduleSources":[{"path":"ok","uri":"file:///x","text":""},{"path":"other","uri":"file:///x","text":""}]}),
             json!({"moduleSourcesError":"read denied"}),
         ] {
+            if let Some(fields) = options.as_object_mut() {
+                fields.insert("checkingEnvironment".into(), Value::Null);
+            }
             let mut registry = ModuleSources::default();
             registry.configure(&options);
             let documents = HashMap::from([("file:///open.adm2".into(), "sheet good {}".into())]);
@@ -532,7 +698,7 @@ mod tests {
             ["file:///app.adm2", "file:///lib.adm2"]
         );
         assert!(closed.values().all(Vec::is_empty));
-        registry.configure(&json!({"moduleSourcesError":"deleted"}));
+        registry.configure(&json!({"checkingEnvironment":null,"moduleSourcesError":"deleted"}));
         assert!(
             registry
                 .diagnostics(&documents)
@@ -546,7 +712,7 @@ mod tests {
             ["file:///app.adm2", "file:///lib.adm2"]
         );
         assert!(recovered.values().all(Vec::is_empty));
-        registry.configure(&json!({"moduleSources":[]}));
+        registry.configure(&json!({"checkingEnvironment":null,"moduleSources":[]}));
         assert!(registry.diagnostics(&documents).is_empty());
     }
 
@@ -571,6 +737,62 @@ mod tests {
                 .flat_map(|d| d.related_information.iter().flatten())
                 .all(|r| r.location.uri.as_str() == "file:///lib.adm2")
         );
+    }
+
+    /// Checks rejected source overlays under their real owner without hiding other documents.
+    #[test]
+    fn rejected_source_bodies_retain_independent_errors() {
+        for availability in [
+            cel_parser::checking::MetadataAvailability::Complete,
+            cel_parser::checking::MetadataAvailability::Unavailable,
+        ] {
+            let mut registry = ModuleSources::default();
+            registry.configure(&snapshot());
+            registry.environment.availability = availability;
+            let text = "use absent::thing; sheet app { cell x: i32 = true; cell y malformed; cell z malformed; }";
+            let documents = HashMap::from([
+                ("file:///app.adm2".into(), text.into()),
+                (
+                    "file:///independent.adm2".into(),
+                    "sheet independent { cell x: i32 = false; }".into(),
+                ),
+            ]);
+            let output = registry.diagnostics(&documents);
+            let findings = &output["file:///app.adm2"];
+            assert_eq!(
+                findings
+                    .iter()
+                    .filter(|d| d.message.contains("expected `:`"))
+                    .count(),
+                2,
+                "{findings:?}"
+            );
+            let mismatch = findings
+                .iter()
+                .find(|d| d.message.contains("type mismatch"))
+                .expect("rejected source body mismatch");
+            let start = text.find("true").unwrap() as u32;
+            assert_eq!(
+                mismatch.range,
+                Range::new(Position::new(0, start), Position::new(0, start + 4))
+            );
+            assert!(
+                findings.iter().any(|d| d.message.contains("incomplete")
+                    && d.severity == Some(DiagnosticSeverity::WARNING)),
+                "{findings:?}"
+            );
+            assert!(
+                findings
+                    .iter()
+                    .flat_map(|d| d.related_information.iter().flatten())
+                    .all(|r| r.location.uri.as_str() == "file:///app.adm2")
+            );
+            assert!(
+                output["file:///independent.adm2"]
+                    .iter()
+                    .any(|d| d.message.contains("type mismatch"))
+            );
+        }
     }
 
     /// Source-free native context is not discarded or assigned a fabricated location.

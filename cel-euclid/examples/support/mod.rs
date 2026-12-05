@@ -31,7 +31,7 @@ impl InputBoundary {
     /// See [`InputBoundary`].
     pub fn new() -> Result<Self> {
         let mut types = adam_lang::TypeRegistry::new();
-        cel_euclid::register_adam_types(&mut types);
+        cel_euclid::register_adam_types(&mut types).unwrap();
         let mut lookup = cel_parser::OpLookup::new();
         cel_std::install(&mut lookup);
         cel_euclid::install(&mut lookup);

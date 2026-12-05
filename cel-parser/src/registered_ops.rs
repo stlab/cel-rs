@@ -100,10 +100,10 @@ pub(crate) struct RegisteredFunction {
 /// Holds permanent registrations independently of transient parser scopes.
 #[derive(Default)]
 pub(crate) struct RegisteredOps {
-    operations: Vec<OperationSignature>,
-    functions: Vec<RegisteredFunction>,
+    pub(crate) operations: Vec<OperationSignature>,
+    pub(crate) functions: Vec<RegisteredFunction>,
     marker_names: Vec<(TypeId, &'static str)>,
-    records: Vec<RecordSchema>,
+    pub(crate) records: Vec<RecordSchema>,
 }
 
 /// Compares concrete recursive identities without treating diagnostic names as identity.
@@ -126,28 +126,6 @@ fn matches_type(expected: &ResolvedType, actual: &ValueType) -> bool {
 }
 
 impl OpLookup {
-    /// Returns the concrete marker emitted by a bare registered function name.
-    ///
-    /// - Complexity: O(f) for f registered functions.
-    pub(crate) fn registered_function_type(&self, name: &str) -> Option<&ResolvedLeafType> {
-        self.registered
-            .functions
-            .iter()
-            .find(|function| function.name == name)
-            .map(|function| &function.marker)
-    }
-
-    /// Returns the callable name selected by executable dispatch for a concrete marker.
-    ///
-    /// - Complexity: O(f) for f registered functions.
-    pub(crate) fn registered_function_name(&self, marker: TypeId) -> Option<&'static str> {
-        self.registered
-            .functions
-            .iter()
-            .find(|function| function.marker.type_id() == marker)
-            .map(|function| function.name)
-    }
-
     /// Validates required named fields and emits one record from their original stack order.
     ///
     /// Field descriptors must match exactly, including recursive array identities. Validation
@@ -624,14 +602,17 @@ mod tests {
         let mut lookup = OpLookup::new();
         lookup.register_function("marker", 17u8).unwrap();
         assert!(lookup.register_function("other", 18u8).is_err());
-        assert_eq!(
-            lookup.registered_function_name(TypeId::of::<u8>()),
-            Some("marker")
+        let expr = crate::Parser::<crate::AstContext>::new(OpLookup::new())
+            .parse_str_ast("marker")
+            .unwrap();
+        let (ty, diagnostics) = crate::ty::check_expr_with_type_resolver(
+            &expr,
+            &|_| crate::Ty::Any,
+            crate::builtin_type_resolver().as_ref(),
+            &lookup,
         );
-        assert_eq!(
-            lookup.registered_function_type("marker").unwrap().type_id(),
-            TypeId::of::<u8>()
-        );
+        assert_eq!(ty, crate::Ty::U8);
+        assert!(diagnostics.is_empty());
         let mut segment = DynSegment::new::<()>();
         assert!(
             lookup

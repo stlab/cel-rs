@@ -34,7 +34,7 @@ fn root(name: &str) -> ParsedSheet {
             .unwrap();
     }
     let mut types = TypeRegistry::new();
-    cel_euclid::register_adam_types(&mut types);
+    cel_euclid::register_adam_types(&mut types).unwrap();
     let mut lookup = cel_parser::OpLookup::new();
     cel_std::install(&mut lookup);
     cel_euclid::install(&mut lookup);

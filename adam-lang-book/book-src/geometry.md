@@ -4,7 +4,7 @@ The book, `adam-web-ui`, and `adam-lsp` explicitly install `cel-std` operations,
 `cel-euclid` operations, and the seven geometry cell types. A standalone
 `adam-lang` host still chooses its own libraries; Adam has no mandatory geometry
 dependency. Enable `cel-euclid`'s `adam` Cargo feature, call
-`cel_euclid::register_adam_types(&mut types)` and
+`cel_euclid::register_adam_types(&mut types)?` and
 `cel_euclid::install(&mut lookup)`, and construct `AdamParser::new(types, lookup)`.
 Pass the same registry and lookup to `adam_lang::check_sheet` for editor checking.
 The checker uses exact record/member metadata where types are known, visits

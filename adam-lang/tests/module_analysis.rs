@@ -4,6 +4,96 @@ use adam_lang::{ModuleCompiler, ModulePath, ModuleSet, TypeRegistry, check_modul
 use cel_parser::OpLookup;
 use std::cell::Cell;
 
+/// Checks native nonempty doubling DAGs without expanding occurrences or invoking factories.
+#[test]
+fn native_nonempty_doubling_dags_use_reusable_summaries() {
+    use adam_lang::{CompositionBuilder, type_registry::TypeShape};
+    use std::any::TypeId;
+    use std::rc::Rc;
+    for formal_only in [false, true] {
+        let calls = Rc::new(Cell::new(0));
+        let types = TypeRegistry::new();
+        let shape = TypeShape::Named(TypeId::of::<i32>());
+        let mut builder = CompositionBuilder::new(types.clone());
+        let (inputs, outputs) = if formal_only {
+            let a = builder.parameter("a", shape.clone()).unwrap();
+            let b = builder.parameter("b", shape.clone()).unwrap();
+            (vec![a], vec![b])
+        } else {
+            let count = calls.clone();
+            let p = builder
+                .cell("private", shape.clone(), move || {
+                    count.set(count.get() + 1);
+                    let mut segment = cel_runtime::DynSegment::new::<()>();
+                    segment.op0(|| 0i32);
+                    Ok(segment)
+                })
+                .unwrap();
+            (vec![], vec![p])
+        };
+        let count = calls.clone();
+        let method = builder
+            .method(&inputs, &outputs, move || {
+                count.set(count.get() + 1);
+                let mut segment = cel_runtime::DynSegment::new::<()>();
+                if formal_only {
+                    segment.push_arg::<i32>(0);
+                } else {
+                    segment.op0(|| 0i32);
+                }
+                Ok(segment)
+            })
+            .unwrap();
+        builder.relationship(vec![method]).unwrap();
+        let mut template = builder.finish().unwrap();
+        for _ in 0..30 {
+            let mut builder = CompositionBuilder::new(types.clone());
+            let bindings = if formal_only {
+                let a = builder.parameter("a", shape.clone()).unwrap();
+                let b = builder.parameter("b", shape.clone()).unwrap();
+                vec![("a", a), ("b", b)]
+            } else {
+                vec![]
+            };
+            builder.include(&template, &bindings).unwrap();
+            builder.include(&template, &bindings).unwrap();
+            template = builder.finish().unwrap();
+        }
+        let path: ModulePath = "native".parse().unwrap();
+        let mut modules = ModuleSet::new();
+        modules
+            .insert_template(path.clone(), "part", template)
+            .unwrap();
+        calls.set(0);
+        let errors = check_module(&path, &modules, &types, &OpLookup::new());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(calls.get(), 0);
+    }
+}
+
+/// Rejects native aliases before they can require a nonidentity summary specialization.
+#[test]
+fn native_component_bindings_reject_aliases() {
+    use adam_lang::{CompositionBuilder, type_registry::TypeShape};
+    use std::any::TypeId;
+    let types = TypeRegistry::new();
+    let shape = TypeShape::Named(TypeId::of::<i32>());
+    let mut child = CompositionBuilder::new(types.clone());
+    child.parameter("a", shape.clone()).unwrap();
+    child.parameter("b", shape.clone()).unwrap();
+    let child = child.finish().unwrap();
+    let mut parent = CompositionBuilder::new(types);
+    let x = parent.parameter("x", shape.clone()).unwrap();
+    let y = parent.parameter("y", shape).unwrap();
+    let error = parent
+        .include(&child, &[("a", x.clone()), ("b", x.clone())])
+        .err()
+        .expect("aliased actual rejected");
+    assert!(error.message.contains("aliased"), "{error:?}");
+    parent.include(&child, &[("a", x), ("b", y)]).unwrap();
+    parent.finish().unwrap();
+}
+
 /// Checks and compiles a compact, representable native DAG without expanding live occurrences.
 #[test]
 fn native_empty_dag_checks_and_compiles_without_instantiation() {
@@ -170,7 +260,7 @@ fn module_analysis_never_executes_host_code() {
         }
     }
     let mut types = TypeRegistry::new();
-    types.register::<Host>("Host");
+    types.register::<Host>("Host").unwrap();
     /// Registers counted, correctly typed host operations without evaluating them.
     fn operations() -> OpLookup {
         let mut lookup = OpLookup::new();
@@ -217,10 +307,19 @@ fn module_analysis_never_executes_host_code() {
             .insert_source(path.clone(), "host.adm2", &body)
             .unwrap();
         let errors = check_module(&path, &modules, &types, &lookup);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.contains("callback-only scope")),
+            "{errors:?}"
+        );
         if body.contains("a := true") {
-            assert!(!errors.is_empty());
-        } else {
-            assert!(errors.is_empty(), "{errors:?}");
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.message.contains("type mismatch")),
+                "{errors:?}"
+            );
         }
         CALLS.with(|count| assert_eq!(count.get(), 0));
         DEFAULTS.with(|count| assert_eq!(count.get(), 0));
@@ -239,7 +338,7 @@ fn module_analysis_never_executes_host_code() {
     CALLS.with(|count| assert_eq!(count.get(), 1));
     let _ = Host::default();
     DEFAULTS.with(|count| assert_eq!(count.get(), 1));
-    types.register_no_default::<Host>("Host");
+    types.register_no_default::<Host>("Host").unwrap();
     for (body, valid) in [
         ("cell value: Host;", false),
         ("cell values: [Host];", true),
@@ -263,7 +362,12 @@ fn module_analysis_never_executes_host_code() {
             )
             .unwrap();
         let errors = check_module(&path, &modules, &types, &lookup);
-        assert_eq!(errors.is_empty(), valid, "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.contains("callback-only scope")),
+            "{errors:?}"
+        );
         if !valid {
             assert!(
                 errors

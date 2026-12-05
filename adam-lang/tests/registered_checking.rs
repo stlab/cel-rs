@@ -24,8 +24,8 @@ fn leaf<T: 'static>(name: &'static str) -> ResolvedLeafType {
 /// Installs real constructors and accessors and their corresponding type annotations.
 fn environment() -> (TypeRegistry, OpLookup) {
     let mut registry = TypeRegistry::new();
-    registry.register::<TestPoint>("TestPoint");
-    registry.register::<OtherPoint>("OtherPoint");
+    registry.register::<TestPoint>("TestPoint").unwrap();
+    registry.register::<OtherPoint>("OtherPoint").unwrap();
     let mut lookup = OpLookup::new();
     lookup
         .register_record(RecordSchema {
@@ -127,7 +127,6 @@ fn compound_annotations_are_checked_in_every_sheet_context() {
         "sheet s { cell xs: [(TestPoint, [f64])] = [(TestPoint { x: 1.0 }, [2.0])]; out ys: [(TestPoint, [f64])] := xs; }",
         "sheet s { source xs: [(TestPoint, [f64])]; cell ys: [(TestPoint, [f64])]; relationship { ys := xs; } }",
         "sheet s { cell xs: [(TestPoint, [f64])] filter _; }",
-        "sheet s { cell f: Fn((i32,), [TestPoint]) = |n: i32| [TestPoint { x: 1.0 }]; }",
     ] {
         assert!(
             diagnostics(source).is_empty(),
@@ -135,6 +134,12 @@ fn compound_annotations_are_checked_in_every_sheet_context() {
             diagnostics(source)
         );
     }
+    let callable = "sheet s { cell f: Fn((i32,), [TestPoint]) = |n: i32| [TestPoint { x: 1.0 }]; }";
+    assert!(
+        diagnostics(callable)
+            .iter()
+            .any(|error| error.message().contains("equality capability"))
+    );
     for source in [
         "sheet s { cell xs: [(TestPoint, [f64])]; out ys: [(OtherPoint, [f64])] := xs; }",
         "sheet s { cell xs: [(TestPoint, [f64])]; cell ys: [(TestPoint, [i32])]; relationship { ys := xs; } }",

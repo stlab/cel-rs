@@ -7,6 +7,7 @@
 use std::any::TypeId;
 use std::borrow::Cow;
 
+use crate::checking::{CheckingBuilder, CheckingEnvironment, NominalLeaf};
 use crate::op_table::{builtin_operand_types, cast_source_types};
 use crate::type_expr::{BuiltinTypeResolver, ResolvedType, TypeExpr, TypeResolver};
 use crate::{Expr, ExprSpan, Literal, OpLookup, ParseError, ResolvedLeafType};
@@ -57,10 +58,12 @@ pub enum Ty {
     Tuple(Vec<Ty>),
     /// A callable with complete parameter and result types.
     Callable(Vec<Ty>, Box<Ty>),
-    /// A known leaf, retaining its concrete identity and complete runtime descriptor.
-    /// Registered function markers are callable only through their registered identity;
-    /// other leaves, including builtin ranges and foreign values, are not callable.
-    Registered(ResolvedLeafType),
+    /// A known leaf, retaining data-only nominal identity, name, and capabilities.
+    ///
+    /// Registered function markers resolve calls through their registered identity,
+    /// without falling back to ordinary call operators. Other leaves are callable
+    /// through a matching registered `()` signature with the callee as operand zero.
+    Registered(NominalLeaf),
     /// Anything not statically known: an unannotated cell, an
     /// unresolved identifier, or a call without available metadata.
     /// Unifies silently with every other `Ty`, in both directions.
@@ -68,20 +71,24 @@ pub enum Ty {
 }
 
 impl Ty {
-    /// Preserves a resolved leaf descriptor, using primitive and recursive array variants.
+    /// Copies a resolved leaf's semantic facts, using primitive variants where applicable.
     ///
-    /// - Complexity: O(d + l) in descriptor depth d and leaf display-name length l.
+    /// Host leaves retain a data-only binding identity, not the executable descriptor.
+    /// Runtime-oriented checker entry points rebind these leaves to their projected catalog.
+    /// Offline lexical resolvers instead use [`CheckingEnvironment::resolve_type`].
+    ///
+    /// - Complexity: O(l) in leaf display-name length l.
     ///
     /// # Examples
     /// ```
     /// use cel_parser::{ResolvedLeafType, Ty};
     /// use cel_runtime::ValueType;
     /// let leaf = ResolvedLeafType::new("custom", ValueType::leaf::<()>());
-    /// assert_eq!(Ty::from_leaf(&leaf), Ty::Registered(leaf));
+    /// assert_eq!(Ty::from_leaf(&leaf).name(), "custom");
     /// ```
     pub fn from_leaf(leaf: &ResolvedLeafType) -> Self {
         match Self::from_type_id(leaf.type_id()) {
-            Ty::Any | Ty::Array(_) => Ty::Registered(leaf.clone()),
+            Ty::Any | Ty::Array(_) => Ty::Registered(NominalLeaf::from_host(leaf)),
             primitive => primitive,
         }
     }
@@ -125,7 +132,7 @@ impl Ty {
     ///
     /// - Precondition: T describes an opaque host leaf, not erased whole-value ownership.
     fn known_leaf<T: 'static>(name: &'static str) -> Ty {
-        Ty::Registered(ResolvedLeafType::new(
+        Ty::from_leaf(&ResolvedLeafType::new(
             name,
             cel_runtime::ValueType::leaf::<T>(),
         ))
@@ -134,7 +141,7 @@ impl Ty {
     /// Returns whether this type contains an unresolved leaf.
     ///
     /// - Complexity: O(n) in recursive type nodes.
-    fn contains_any(&self) -> bool {
+    pub(crate) fn contains_any(&self) -> bool {
         match self {
             Ty::Any => true,
             Ty::Array(element) => element.contains_any(),
@@ -203,8 +210,8 @@ impl Ty {
         }
     }
 
-    /// Returns this type's `TypeId`, or `None` for [`Ty::Any`] and nonempty tuples (whose
-    /// storage needs a complete shape), and arrays, whose elements also need a complete shape.
+    /// Returns a primitive or transient host `TypeId`, or `None` for catalog-owned leaves,
+    /// [`Ty::Any`], nonempty tuples, and arrays.
     ///
     /// # Examples
     ///
@@ -238,7 +245,7 @@ impl Ty {
             Ty::Bool => TypeId::of::<bool>(),
             Ty::String => TypeId::of::<String>(),
             Ty::Array(_) => return None,
-            Ty::Registered(leaf) => leaf.type_id(),
+            Ty::Registered(leaf) => return leaf.type_id(),
             Ty::Tuple(elements) if elements.is_empty() => TypeId::of::<()>(),
             Ty::Tuple(_) => return None,
             Ty::Callable(..) => TypeId::of::<cel_runtime::DynClosure>(),
@@ -365,7 +372,7 @@ impl Ty {
     /// Returns `true` if `self` and `other` have compatible recursive shapes.
     /// `Ty::Any` unifying silently with everything (in both directions and at every nesting level) is the
     /// load-bearing property that lets unresolved inputs produce zero false-positive diagnostics.
-    /// Registered leaves unify only when their complete descriptors agree, regardless of aliases.
+    /// Registered leaves unify only when their owned nominal identities agree, regardless of aliases.
     ///
     /// - Complexity: O(n) time and O(d) stack space for n recursive nodes at depth d.
     ///
@@ -391,9 +398,7 @@ impl Ty {
                     && lhs.iter().zip(rhs).all(|(a, b)| a.unifies_with(b))
                     && lr.unifies_with(rr)
             }
-            (Ty::Registered(lhs), Ty::Registered(rhs)) => {
-                lhs.element_type().same_shape(rhs.element_type())
-            }
+            (Ty::Registered(lhs), Ty::Registered(rhs)) => lhs == rhs,
             (lhs, rhs) => lhs == rhs,
         }
     }
@@ -438,11 +443,7 @@ impl Ty {
                     Box::new(lr.unify(rr)?),
                 ))
             }
-            (Ty::Registered(lhs), Ty::Registered(rhs))
-                if lhs.element_type().same_shape(rhs.element_type()) =>
-            {
-                Some(self.clone())
-            }
+            (Ty::Registered(lhs), Ty::Registered(rhs)) if lhs == rhs => Some(self.clone()),
             (this, other) if this == other => Some(this.clone()),
             _ => None,
         }
@@ -496,8 +497,12 @@ pub fn check_expr(expr: &Expr, resolve_ident: &dyn Fn(&str) -> Ty) -> (Ty, Vec<P
 /// exactly, without numeric coercion. Invalid constructors/operations infer as [`Ty::Any`] to
 /// avoid cascading errors. Custom calls without signatures remain best-effort.
 ///
-/// - Complexity: O(n + Σ(f² + s · a · d)), for n expression nodes, f schema fields per
-///   constructor, s overloads and a operands per operation, and descriptor nesting depth d,
+/// Projects the retained registrations once, then borrows that catalog throughout checking.
+/// Opaque runtime scopes remain executable through runtime lookup; this checker never probes
+/// them and retains its best-effort policy for undeclared values and operations.
+///
+/// - Complexity: Catalog projection plus O(n + Σ(f² + s · a · t)), for n expression nodes,
+///   f schema fields per constructor, s overloads, a operands, and compared type-shape size t,
 ///   plus resolver and type-unification costs.
 ///
 /// # Examples
@@ -525,20 +530,106 @@ pub fn check_expr_with_type_resolver(
     resolve_type: &dyn TypeResolver,
     lookup: &OpLookup,
 ) -> (Ty, Vec<ParseError>) {
+    let mut builder = CheckingBuilder::new();
+    if let Err(error) = builder.project_lookup(lookup) {
+        return (
+            Ty::Any,
+            vec![ParseError::new(error.to_string(), expr.span().start)],
+        );
+    }
+    let (environment, bindings) = match builder.finish_with_bindings() {
+        Ok(projected) => projected,
+        Err(error) => {
+            return (
+                Ty::Any,
+                vec![ParseError::new(error.to_string(), expr.span().start)],
+            );
+        }
+    };
+    let resolve = |name: &str| {
+        let ty = resolve_ident(name);
+        Some(if ty == Ty::Any {
+            environment
+                .registered_function_type(name)
+                .or_else(|| matching_registered_type(name, &[], &environment))
+                .unwrap_or(Ty::Any)
+        } else {
+            crate::checking::bind(ty, &bindings, &environment)
+        })
+    };
+    let annotation = |ty: &TypeExpr| {
+        crate::checking::resolve_partial_annotation(ty, &|ty| {
+            ty.resolve(resolve_type).map(|resolved| {
+                crate::checking::bind(
+                    resolved_type_to_element_ty(&resolved),
+                    &bindings,
+                    &environment,
+                )
+            })
+        })
+    };
+    let (ty, diagnostics) = check_semantic_expr(expr, &resolve, &annotation, &environment);
+    let runtime_ids = bindings
+        .iter()
+        .map(|(host, local)| (*local, *host))
+        .collect();
+    (
+        crate::checking::unbind(ty, &runtime_ids, &environment),
+        diagnostics
+            .into_iter()
+            .filter(|error| !crate::checking::legacy_ignored(error))
+            .collect(),
+    )
+}
+
+/// Checks one expression recursively against borrowed semantic contracts.
+///
+/// Function markers dispatch only to their named operation. Other calls try
+/// registered `()` signatures with the callee first, then structural callable
+/// parameters. Annotation findings retain independently known shapes.
+///
+/// - Complexity: Matches [`check_expr_with_type_resolver`], excluding projection.
+pub(crate) fn check_semantic_expr(
+    expr: &Expr,
+    resolve_ident: &dyn Fn(&str) -> Option<Ty>,
+    resolve_type: &dyn Fn(&TypeExpr) -> (Ty, Vec<ParseError>),
+    lookup: &CheckingEnvironment,
+) -> (Ty, Vec<ParseError>) {
     match expr {
-        Expr::Literal { value, .. } => (Ty::from_literal(value), Vec::new()),
-        Expr::Ident { name, .. } => {
+        Expr::Literal { value, .. } => {
+            let ty = match value {
+                Literal::Char(_) => lookup
+                    .resolve_type("char")
+                    .expect("validated char identity"),
+                Literal::ByteStr(_) => lookup
+                    .resolve_type("byte string")
+                    .expect("validated byte string identity"),
+                Literal::CStr(_) => lookup
+                    .resolve_type("C string")
+                    .expect("validated C string identity"),
+                _ => Ty::from_literal(value),
+            };
+            (ty, Vec::new())
+        }
+        Expr::Ident { name, span } => {
             let ty = resolve_ident(name);
-            let ty = if ty == Ty::Any {
+            let ty = if ty.is_none() {
                 lookup
                     .registered_function_type(name)
-                    .map(Ty::from_leaf)
                     .or_else(|| matching_registered_type(name, &[], lookup))
-                    .unwrap_or(ty)
             } else {
                 ty
             };
-            (ty, Vec::new())
+            match ty {
+                Some(ty) => (ty, Vec::new()),
+                None => (
+                    Ty::Any,
+                    vec![crate::checking::optional_missing(
+                        format!("unknown name `{name}`"),
+                        *span,
+                    )],
+                ),
+            }
         }
         Expr::Struct {
             name,
@@ -550,19 +641,16 @@ pub fn check_expr_with_type_resolver(
             let schema = lookup.record_schema(name);
             let mut seen = std::collections::HashSet::new();
             for field in fields {
-                let (actual, child_diags) = check_expr_with_type_resolver(
-                    &field.value,
-                    resolve_ident,
-                    resolve_type,
-                    lookup,
-                );
-                let valid = child_diags.is_empty();
+                let (actual, child_diags) =
+                    check_semantic_expr(&field.value, resolve_ident, resolve_type, lookup);
+                let valid = child_diags.iter().all(crate::checking::is_missing);
                 diagnostics.extend(child_diags);
                 let Some(schema) = schema else { continue };
                 let error = if !seen.insert(field.name.as_str()) {
                     Some(format!("duplicate field `{}`", field.name))
-                } else if let Some(expected) = schema.fields.iter().find(|f| f.name == field.name) {
-                    let expected = resolved_type_to_element_ty(&expected.ty);
+                } else if let Some((_, expected)) =
+                    schema.fields.iter().find(|(name, _)| *name == field.name)
+                {
                     (valid && !expected.unifies_with(&actual)).then(|| {
                         format!(
                             "field `{}` expects `{}`, found `{}`",
@@ -583,26 +671,25 @@ pub fn check_expr_with_type_resolver(
                 }
             }
             if let Some(schema) = schema {
-                for field in &schema.fields {
-                    if !seen.contains(field.name) {
+                for (field, _) in &schema.fields {
+                    if !seen.contains(field.as_str()) {
                         diagnostics.push(ParseError::new_range(
-                            format!("missing field `{}` for `{name}`", field.name),
+                            format!("missing field `{field}` for `{name}`"),
                             name_span.start,
                             name_span.end,
                         ));
                     }
                 }
-                let ty = if diagnostics.is_empty() {
-                    Ty::from_leaf(&schema.ty)
+                let ty = if diagnostics.iter().all(crate::checking::is_missing) {
+                    schema.ty.clone()
                 } else {
                     Ty::Any
                 };
                 (ty, diagnostics)
             } else {
-                diagnostics.push(ParseError::new_range(
+                diagnostics.push(crate::checking::missing(
                     format!("unknown record type `{name}`"),
-                    name_span.start,
-                    name_span.end,
+                    *name_span,
                 ));
                 (Ty::Any, diagnostics)
             }
@@ -617,19 +704,29 @@ pub fn check_expr_with_type_resolver(
         }
         Expr::Apply { callee, args, span } => {
             let (callee_ty, mut diagnostics) =
-                check_expr_with_type_resolver(callee, resolve_ident, resolve_type, lookup);
-            let mut types = Vec::with_capacity(args.len());
+                check_semantic_expr(callee, resolve_ident, resolve_type, lookup);
+            let mut types = Vec::with_capacity(args.len() + 1);
+            types.push(callee_ty);
             for arg in args {
-                let (ty, errors) =
-                    check_expr_with_type_resolver(arg, resolve_ident, resolve_type, lookup);
+                let (ty, errors) = check_semantic_expr(arg, resolve_ident, resolve_type, lookup);
                 types.push(ty);
                 diagnostics.extend(errors);
             }
+            let callee_ty = &types[0];
+            if let Some(name) = lookup.registered_function_name(callee_ty) {
+                let ty =
+                    registered_operation_ty(name, &types[1..], *span, lookup, &mut diagnostics);
+                return (ty.unwrap_or(Ty::Any), diagnostics);
+            }
+            if let Some(ty) = matching_registered_type("()", &types, lookup) {
+                return (ty, diagnostics);
+            }
+            let callee_ty = std::mem::replace(&mut types[0], Ty::Any);
             if let Ty::Callable(parameters, result) = callee_ty {
-                if parameters.len() == types.len()
+                if parameters.len() == args.len()
                     && parameters
                         .iter()
-                        .zip(&types)
+                        .zip(&types[1..])
                         .all(|(a, b)| a.unifies_with(b))
                 {
                     return (*result, diagnostics);
@@ -639,27 +736,12 @@ pub fn check_expr_with_type_resolver(
                     span.start,
                     span.end,
                 ));
-            } else {
-                let function_name = callee_ty
-                    .type_id()
-                    .and_then(|id| lookup.registered_function_name(id))
-                    .or_else(|| match (&callee_ty, callee.as_ref()) {
-                        (Ty::Any, Expr::Ident { name, .. }) => Some(name.as_str()),
-                        _ => None,
-                    });
-                if let Some(name) = function_name
-                    && let Some(ty) =
-                        registered_operation_ty(name, &types, *span, lookup, &mut diagnostics)
-                {
-                    return (ty, diagnostics);
-                }
-                if function_name.is_none() && callee_ty != Ty::Any {
-                    diagnostics.push(ParseError::new_range(
-                        "value is not callable",
-                        span.start,
-                        span.end,
-                    ));
-                }
+            } else if callee_ty != Ty::Any {
+                diagnostics.push(ParseError::new_range(
+                    "value is not callable",
+                    span.start,
+                    span.end,
+                ));
             }
             (Ty::Any, diagnostics)
         }
@@ -675,8 +757,8 @@ pub fn check_expr_with_type_resolver(
             let types: Vec<_> = operands
                 .map(|expr| {
                     let (ty, child_diags) =
-                        check_expr_with_type_resolver(expr, resolve_ident, resolve_type, lookup);
-                    let valid = child_diags.is_empty();
+                        check_semantic_expr(expr, resolve_ident, resolve_type, lookup);
+                    let valid = child_diags.iter().all(crate::checking::is_missing);
                     diagnostics.extend(child_diags);
                     if valid { ty } else { Ty::Any }
                 })
@@ -691,7 +773,7 @@ pub fn check_expr_with_type_resolver(
                 .iter()
                 .map(|element| {
                     let (ty, errors) =
-                        check_expr_with_type_resolver(element, resolve_ident, resolve_type, lookup);
+                        check_semantic_expr(element, resolve_ident, resolve_type, lookup);
                     diagnostics.extend(errors);
                     ty
                 })
@@ -714,7 +796,7 @@ pub fn check_expr_with_type_resolver(
         ),
         Expr::TupleIndex { base, index, span } => {
             let (ty, mut diagnostics) =
-                check_expr_with_type_resolver(base, resolve_ident, resolve_type, lookup);
+                check_semantic_expr(base, resolve_ident, resolve_type, lookup);
             if let Ty::Tuple(elements) = ty {
                 if let Some(element) = elements.get(*index) {
                     return (element.clone(), diagnostics);
@@ -745,7 +827,7 @@ pub fn check_expr_with_type_resolver(
             span,
         } => {
             let (condition, mut diagnostics) =
-                check_expr_with_type_resolver(cond, resolve_ident, resolve_type, lookup);
+                check_semantic_expr(cond, resolve_ident, resolve_type, lookup);
             if !condition.unifies_with(&Ty::Bool) {
                 diagnostics.push(ParseError::new_range(
                     "if condition must be bool",
@@ -754,13 +836,11 @@ pub fn check_expr_with_type_resolver(
                 ));
             }
             let (then_ty, errors) =
-                check_expr_with_type_resolver(then_branch, resolve_ident, resolve_type, lookup);
+                check_semantic_expr(then_branch, resolve_ident, resolve_type, lookup);
             diagnostics.extend(errors);
             let (else_ty, errors) = else_branch
                 .as_ref()
-                .map(|branch| {
-                    check_expr_with_type_resolver(branch, resolve_ident, resolve_type, lookup)
-                })
+                .map(|branch| check_semantic_expr(branch, resolve_ident, resolve_type, lookup))
                 .unwrap_or((Ty::Tuple(vec![]), vec![]));
             diagnostics.extend(errors);
             let ty = then_ty.unify(&else_ty).unwrap_or_else(|| {
@@ -777,24 +857,20 @@ pub fn check_expr_with_type_resolver(
             let mut annotation_errors = crate::ast::closure_parameter_diagnostics(params);
             let parameters: Vec<_> = params
                 .iter()
-                .map(|p| match p.type_expr.resolve(resolve_type) {
-                    Ok(resolved) => resolved_type_to_element_ty(&resolved),
-                    Err(error) => {
-                        annotation_errors.push(error);
-                        Ty::Any
-                    }
+                .map(|p| {
+                    let (resolved, errors) = resolve_type(&p.type_expr);
+                    annotation_errors.extend(errors);
+                    resolved
                 })
                 .collect();
-            let resolve_with_params = |name: &str| -> Ty {
-                if let Some(index) = params.iter().position(|p| p.name == name) {
-                    parameters[index].clone()
-                } else {
-                    // Noncapturing bodies can use registered library metadata, not outer bindings.
-                    Ty::Any
-                }
+            let resolve_with_params = |name: &str| -> Option<Ty> {
+                params
+                    .iter()
+                    .position(|p| p.name == name)
+                    .map(|index| parameters[index].clone())
             };
             let (result, mut diagnostics) =
-                check_expr_with_type_resolver(body, &resolve_with_params, resolve_type, lookup);
+                check_semantic_expr(body, &resolve_with_params, resolve_type, lookup);
             diagnostics.extend(annotation_errors);
             (Ty::Callable(parameters, Box::new(result)), diagnostics)
         }
@@ -824,16 +900,16 @@ fn check_array(
     elements: &[Expr],
     type_annotation: Option<&TypeExpr>,
     annotation_span: Option<ExprSpan>,
-    resolve_ident: &dyn Fn(&str) -> Ty,
-    resolve_type: &dyn TypeResolver,
-    lookup: &OpLookup,
+    resolve_ident: &dyn Fn(&str) -> Option<Ty>,
+    resolve_type: &dyn Fn(&TypeExpr) -> (Ty, Vec<ParseError>),
+    lookup: &CheckingEnvironment,
 ) -> (Ty, Vec<ParseError>) {
     let mut diagnostics = Vec::new();
     let element_tys: Vec<Ty> = elements
         .iter()
         .map(|element| {
             let (ty, element_diags) =
-                check_expr_with_type_resolver(element, resolve_ident, resolve_type, lookup);
+                check_semantic_expr(element, resolve_ident, resolve_type, lookup);
             diagnostics.extend(element_diags);
             ty
         })
@@ -863,8 +939,7 @@ fn check_array(
     let (resolved_annotation, declared_ty, mut annotation_diags) =
         check_array_annotation(type_annotation, annotation_span, resolve_type);
     diagnostics.append(&mut annotation_diags);
-    let (Some(ResolvedType::Array { element: _ }), Ty::Array(declared_element_ty)) =
-        (&resolved_annotation, &declared_ty)
+    let (Some(Ty::Array(_)), Ty::Array(declared_element_ty)) = (&resolved_annotation, &declared_ty)
     else {
         return (Ty::Array(Box::new(Ty::Any)), diagnostics);
     };
@@ -886,51 +961,34 @@ fn check_array(
     (declared_ty, diagnostics)
 }
 
-/// Resolves one array annotation to both its recursive descriptor tree and its best-effort `Ty`.
+/// Resolves an array annotation, retaining partial element shapes and all findings.
 ///
-/// # Errors
-///
-/// Returns one diagnostic when the annotation names an unknown type, does not name a complete
-/// array type.
+/// Adds a definite diagnostic if the annotation is known not to name an array.
 ///
 /// - Complexity: O(n) in the annotation tree plus resolver and descriptor-copying costs.
 fn check_array_annotation(
     type_annotation: &TypeExpr,
     annotation_span: Option<ExprSpan>,
-    resolve_type: &dyn TypeResolver,
-) -> (Option<ResolvedType>, Ty, Vec<ParseError>) {
-    let resolved = match type_annotation.resolve(resolve_type) {
-        Ok(resolved) => resolved,
-        Err(err) => return (None, Ty::Array(Box::new(Ty::Any)), vec![err]),
-    };
-    match resolved_type_to_array_ty(
-        &resolved,
-        annotation_span.unwrap_or_else(|| type_annotation.span()),
-    ) {
-        Ok(array_ty) => (Some(resolved), array_ty, Vec::new()),
-        Err(err) => (Some(resolved), Ty::Array(Box::new(Ty::Any)), vec![err]),
+    resolve_type: &dyn Fn(&TypeExpr) -> (Ty, Vec<ParseError>),
+) -> (Option<Ty>, Ty, Vec<ParseError>) {
+    let (resolved, mut diagnostics) = resolve_type(type_annotation);
+    if resolved == Ty::Any {
+        return (None, Ty::Array(Box::new(Ty::Any)), diagnostics);
     }
-}
-
-/// Converts a resolved array annotation, rejecting non-array types.
-///
-/// - Complexity: O(d) in descriptor nesting depth.
-///
-/// # Errors
-/// Returns an error for non-array annotations.
-fn resolved_type_to_array_ty(resolved: &ResolvedType, span: ExprSpan) -> crate::Result<Ty> {
-    match resolved {
-        ResolvedType::Array { element } => {
-            Ok(Ty::Array(Box::new(resolved_type_to_element_ty(element))))
-        }
-        other => Err(ParseError::new_range(
+    if matches!(resolved, Ty::Array(_)) {
+        (Some(resolved.clone()), resolved, diagnostics)
+    } else {
+        let span = annotation_span.unwrap_or_else(|| type_annotation.span());
+        let error = ParseError::new_range(
             format!(
                 "array annotations must name a complete array type, found `{}`",
-                other.display_name()
+                resolved.name()
             ),
             span.start,
             span.end,
-        )),
+        );
+        diagnostics.push(error);
+        (Some(resolved), Ty::Array(Box::new(Ty::Any)), diagnostics)
     }
 }
 
@@ -961,40 +1019,38 @@ fn resolved_type_to_element_ty(resolved: &ResolvedType) -> Ty {
 /// Invalid operand expressions retain their diagnostics without a cascading operator mismatch.
 /// An operator neither metadata source recognizes can't be checked and infers as `Ty::Any`.
 ///
-/// - Complexity: O(s · a · d) for s registered and built-in signatures, a operands and
-///   descriptor depth d, plus the cost of checking each operand (see [`check_expr`]).
+/// - Complexity: O(s · a · t) for s registered and built-in signatures, a operands and
+///   compared type-shape size t, plus the cost of checking each operand (see [`check_expr`]).
 fn check_op(
     name: &str,
     operands: &[Expr],
     span: ExprSpan,
-    resolve_ident: &dyn Fn(&str) -> Ty,
-    resolve_type: &dyn TypeResolver,
-    lookup: &OpLookup,
+    resolve_ident: &dyn Fn(&str) -> Option<Ty>,
+    resolve_type: &dyn Fn(&TypeExpr) -> (Ty, Vec<ParseError>),
+    lookup: &CheckingEnvironment,
 ) -> (Ty, Vec<ParseError>) {
     let mut diagnostics = Vec::new();
     let operand_tys: Vec<Ty> = operands
         .iter()
         .map(|operand| {
             let (ty, operand_diags) =
-                check_expr_with_type_resolver(operand, resolve_ident, resolve_type, lookup);
+                check_semantic_expr(operand, resolve_ident, resolve_type, lookup);
             diagnostics.extend(operand_diags);
             ty
         })
         .collect();
-    if !diagnostics.is_empty() {
+    if diagnostics
+        .iter()
+        .any(|error| !crate::checking::is_missing(error))
+    {
         return (Ty::Any, diagnostics);
     }
     if let Some(ty) = matching_registered_type(name, &operand_tys, lookup) {
         return (ty, diagnostics);
     }
     if name == "range_full" && operand_tys.is_empty() {
-        let builtin = crate::op_table::builtin_generic_type_0("RangeFull")
-            .expect("builtin full range descriptor");
         return (
-            Ty::from_leaf(&ResolvedLeafType::new(
-                builtin.type_name,
-                (builtin.value_type)(),
-            )),
+            lookup.resolve_type("RangeFull").unwrap_or(Ty::Any),
             diagnostics,
         );
     }
@@ -1010,11 +1066,14 @@ fn check_op(
         let ty = if operand_tys.iter().any(Ty::contains_any) {
             Ty::Any
         } else {
-            result_ty_for_op(name, &operand_tys[0])
+            result_ty_for_op(name, &operand_tys[0], lookup)
         };
         return (ty, diagnostics);
     }
-    if let Some(ty) = registered_operation_ty(name, &operand_tys, span, lookup, &mut diagnostics) {
+    if (signatures.is_empty() || lookup.operation_signatures(name).next().is_some())
+        && let Some(ty) =
+            registered_operation_ty(name, &operand_tys, span, lookup, &mut diagnostics)
+    {
         return (ty, diagnostics);
     }
     if !signatures.is_empty() {
@@ -1037,15 +1096,21 @@ fn check_op(
 /// Returns `None` only when no metadata exists. Checks known operands exactly; unresolved
 /// operands keep the result unknown. A mismatch produces one diagnostic and an unknown result.
 ///
-/// - Complexity: O(s · a · d) for s signatures, a operands and descriptor depth d.
+/// - Complexity: O(s · a · t) for s signatures, a operands and compared type-shape size t.
 fn registered_operation_ty(
     name: &str,
     operands: &[Ty],
     span: ExprSpan,
-    lookup: &OpLookup,
+    lookup: &CheckingEnvironment,
     diagnostics: &mut Vec<ParseError>,
 ) -> Option<Ty> {
-    lookup.operation_signatures(name).next()?;
+    if lookup.operation_signatures(name).next().is_none() {
+        diagnostics.push(crate::checking::optional_missing(
+            format!("unknown operation `{name}`"),
+            span,
+        ));
+        return None;
+    }
     if let Some(ty) = matching_registered_type(name, operands, lookup) {
         return Some(ty);
     }
@@ -1062,29 +1127,31 @@ fn registered_operation_ty(
 ///
 /// Returns `None` when no signature accepts the known operand constraints.
 ///
-/// - Complexity: O(s · a · d) for s signatures, a operands and descriptor depth d.
-fn matching_registered_type(name: &str, operands: &[Ty], lookup: &OpLookup) -> Option<Ty> {
+/// - Complexity: O(s · a · t) for s signatures, a operands and compared type-shape size t.
+fn matching_registered_type(
+    name: &str,
+    operands: &[Ty],
+    lookup: &CheckingEnvironment,
+) -> Option<Ty> {
     let signature = lookup.operation_signatures(name).find(|signature| {
         signature.operands.len() == operands.len()
             && signature
                 .operands
                 .iter()
                 .zip(operands)
-                .all(|(expected, actual)| {
-                    resolved_type_to_element_ty(expected).unifies_with(actual)
-                })
+                .all(|(expected, actual)| expected.unifies_with(actual))
     })?;
     Some(if operands.iter().any(Ty::contains_any) {
         Ty::Any
     } else {
-        resolved_type_to_element_ty(&signature.result)
+        signature.result.clone()
     })
 }
 
 /// Returns the result type of a matched built-in operator application: `Ty::Bool` for the
 /// comparison operators, the concrete range descriptor for range constructors, or the
 /// matched LHS type for arithmetic, bitwise, shifts, unary negation and logical not.
-fn result_ty_for_op(name: &str, operand_ty: &Ty) -> Ty {
+fn result_ty_for_op(name: &str, operand_ty: &Ty, lookup: &CheckingEnvironment) -> Ty {
     let range = match name {
         "range" => Some("Range"),
         "range_inclusive" => Some("RangeInclusive"),
@@ -1094,12 +1161,9 @@ fn result_ty_for_op(name: &str, operand_ty: &Ty) -> Ty {
         _ => None,
     };
     if let Some(range) = range {
-        let builtin = crate::op_table::builtin_generic_type(range, &operand_ty.name())
-            .expect("matched builtin range endpoint has a concrete descriptor");
-        return Ty::from_leaf(&ResolvedLeafType::new(
-            builtin.type_name,
-            (builtin.value_type)(),
-        ));
+        return lookup
+            .resolve_type(&format!("{range}({})", operand_ty.name()))
+            .unwrap_or(Ty::Any);
     }
     match name {
         "==" | "!=" | "<" | "<=" | ">" | ">=" => Ty::Bool,
@@ -1120,17 +1184,15 @@ fn check_cast(
     expr: &Expr,
     type_name: &str,
     span: ExprSpan,
-    resolve_ident: &dyn Fn(&str) -> Ty,
-    resolve_type: &dyn TypeResolver,
-    lookup: &OpLookup,
+    resolve_ident: &dyn Fn(&str) -> Option<Ty>,
+    resolve_type: &dyn Fn(&TypeExpr) -> (Ty, Vec<ParseError>),
+    lookup: &CheckingEnvironment,
 ) -> (Ty, Vec<ParseError>) {
-    let (expr_ty, mut diagnostics) =
-        check_expr_with_type_resolver(expr, resolve_ident, resolve_type, lookup);
-    let Some(target_ty) = Ty::from_name(type_name) else {
-        diagnostics.push(ParseError::new_range(
+    let (expr_ty, mut diagnostics) = check_semantic_expr(expr, resolve_ident, resolve_type, lookup);
+    let Some(target_ty) = lookup.resolve_type(type_name) else {
+        diagnostics.push(crate::checking::missing(
             format!("unknown type `{type_name}`"),
-            span.start,
-            span.end,
+            span,
         ));
         return (Ty::Any, diagnostics);
     };
@@ -1157,14 +1219,12 @@ fn check_logical(
     lhs: &Expr,
     rhs: &Expr,
     span: ExprSpan,
-    resolve_ident: &dyn Fn(&str) -> Ty,
-    resolve_type: &dyn TypeResolver,
-    lookup: &OpLookup,
+    resolve_ident: &dyn Fn(&str) -> Option<Ty>,
+    resolve_type: &dyn Fn(&TypeExpr) -> (Ty, Vec<ParseError>),
+    lookup: &CheckingEnvironment,
 ) -> (Ty, Vec<ParseError>) {
-    let (lhs_ty, mut diagnostics) =
-        check_expr_with_type_resolver(lhs, resolve_ident, resolve_type, lookup);
-    let (rhs_ty, rhs_diags) =
-        check_expr_with_type_resolver(rhs, resolve_ident, resolve_type, lookup);
+    let (lhs_ty, mut diagnostics) = check_semantic_expr(lhs, resolve_ident, resolve_type, lookup);
+    let (rhs_ty, rhs_diags) = check_semantic_expr(rhs, resolve_ident, resolve_type, lookup);
     diagnostics.extend(rhs_diags);
     for (side, ty) in [("left", lhs_ty), ("right", rhs_ty)] {
         if !ty.unifies_with(&Ty::Bool) {
@@ -1189,7 +1249,9 @@ mod tests {
     #[test]
     fn diagnostic_names_borrow_leaves_and_preserve_nested_syntax() {
         assert!(matches!(Ty::I32.name(), Cow::Borrowed("i32")));
-        let alias = Ty::Registered(crate::ResolvedLeafType::leaf::<i32>("Alias").unwrap());
+        let alias = Ty::Registered(NominalLeaf::from_host(
+            &crate::ResolvedLeafType::leaf::<i32>("Alias").unwrap(),
+        ));
         assert!(matches!(alias.name(), Cow::Borrowed("Alias")));
         let callable = Ty::Callable(
             vec![Ty::Array(Box::new(alias))],
@@ -2046,7 +2108,7 @@ mod tests {
         );
         assert_eq!(
             ty,
-            Ty::Array(Box::new(Ty::Registered(crate::ResolvedLeafType::new(
+            Ty::Array(Box::new(Ty::from_leaf(&crate::ResolvedLeafType::new(
                 "Custom",
                 cel_runtime::ValueType::leaf::<Custom>()
             ))))
@@ -2078,8 +2140,8 @@ mod tests {
 
         assert_eq!(
             ty,
-            Ty::Array(Box::new(Ty::Array(Box::new(Ty::Registered(
-                custom_ab_resolver()[1].1.clone()
+            Ty::Array(Box::new(Ty::Array(Box::new(Ty::from_leaf(
+                &custom_ab_resolver()[1].1
             )))))
         );
         assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
@@ -2108,8 +2170,8 @@ mod tests {
 
         assert_eq!(
             ty,
-            Ty::Array(Box::new(Ty::Array(Box::new(Ty::Registered(
-                custom_ab_resolver()[0].1.clone()
+            Ty::Array(Box::new(Ty::Array(Box::new(Ty::from_leaf(
+                &custom_ab_resolver()[0].1
             )))))
         );
         assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");

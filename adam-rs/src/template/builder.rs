@@ -384,6 +384,7 @@ impl TemplateBuilder {
         self.add_policy(
             cell,
             inputs,
+            true,
             Box::new(move |sheet, target, ids| {
                 let filter = make(target, ids).map_err(|source| TemplateError::Factory {
                     source,
@@ -442,6 +443,7 @@ impl TemplateBuilder {
         self.add_policy(
             cell,
             inputs,
+            false,
             Box::new(move |sheet, target, ids| {
                 let requirement = make(ids).map_err(|source| TemplateError::Factory {
                     source,
@@ -470,6 +472,7 @@ impl TemplateBuilder {
         &mut self,
         cell: &CellSlot,
         inputs: &[CellSlot],
+        is_filter: bool,
         make: Box<super::PolicyFactory>,
     ) -> Result<(), TemplateError> {
         self.check_private(cell)?;
@@ -483,6 +486,7 @@ impl TemplateBuilder {
         self.recipe.items.push(Item::Policy(PolicyRecipe {
             cell: cell.clone(),
             inputs: inputs.to_vec(),
+            is_filter,
             make,
         }));
         self.recipe.relationship_only = false;
@@ -598,6 +602,8 @@ impl TemplateBuilder {
             .map_err(|_| TemplateError::Capacity)?;
         self.recipe.items.push(Item::Conditional(ConditionalRecipe {
             inputs: inputs.to_vec(),
+            branches: branches.clone(),
+            default: default.clone(),
             make: Box::new(move |sheet, ids, groups, relationships| {
                 let source =
                     make(ids).map_err(|source| TemplateError::ConditionalFactory { source })?;
