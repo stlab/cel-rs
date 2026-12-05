@@ -10,7 +10,101 @@ use crate::{
 };
 use ::dioxus::prelude::*;
 use dioxus_primitives::checkbox::CheckboxState;
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
+
+/// Distinguishes ordinary edits from admitted and rejected gesture participants.
+#[derive(Default, PartialEq)]
+enum GestureAdmission {
+    #[default]
+    Idle,
+    Admitted,
+    Rejected,
+}
+
+/// Gates one mounted control's values and terminal events by host admission.
+#[derive(Default)]
+struct NumericGesture {
+    revision: u64,
+    admission: GestureAdmission,
+}
+
+impl NumericGesture {
+    /// Discards participation when the host resets local interactions.
+    fn synchronize(&mut self, revision: u64) {
+        if self.revision != revision {
+            self.revision = revision;
+            self.admission = GestureAdmission::Idle;
+        }
+    }
+
+    /// Reserves a begin attempt or consumes an admitted terminal before host callbacks.
+    fn forward(&mut self, revision: u64, phase: GesturePhase) -> bool {
+        self.synchronize(revision);
+        match phase {
+            GesturePhase::Begin => {
+                if self.admission != GestureAdmission::Idle {
+                    return false;
+                }
+                self.admission = GestureAdmission::Rejected;
+                true
+            }
+            GesturePhase::Commit | GesturePhase::Cancel => {
+                std::mem::take(&mut self.admission) == GestureAdmission::Admitted
+            }
+        }
+    }
+
+    /// Admits the pending interaction only within its original reset revision.
+    fn admit(&mut self, revision: u64) {
+        if self.revision == revision && self.admission == GestureAdmission::Rejected {
+            self.admission = GestureAdmission::Admitted;
+        }
+    }
+
+    /// Accepts ordinary edits and admitted previews, but suppresses rejected previews.
+    fn accepts_value(&mut self, revision: u64) -> bool {
+        self.synchronize(revision);
+        self.admission != GestureAdmission::Rejected
+    }
+}
+
+#[cfg(test)]
+mod gesture_tests {
+    use super::*;
+
+    /// Suppresses rejected participants until their terminal without consuming another gesture.
+    #[test]
+    fn rejection_suppresses_values_and_both_terminals() {
+        for terminal in [GesturePhase::Commit, GesturePhase::Cancel] {
+            let mut gesture = NumericGesture::default();
+            assert!(gesture.accepts_value(0));
+            assert!(gesture.forward(0, GesturePhase::Begin));
+            assert!(!gesture.accepts_value(0));
+            assert!(!gesture.forward(0, GesturePhase::Begin));
+            assert!(!gesture.forward(0, terminal));
+            assert!(gesture.accepts_value(0));
+            assert!(!gesture.forward(0, terminal));
+        }
+    }
+
+    /// Consumes admitted terminals once and rejects admission replies from an older revision.
+    #[test]
+    fn admission_is_once_only_and_reset_scoped() {
+        let mut gesture = NumericGesture::default();
+        assert!(gesture.forward(1, GesturePhase::Begin));
+        gesture.admit(1);
+        assert!(gesture.accepts_value(1));
+        assert!(gesture.forward(1, GesturePhase::Commit));
+        assert!(!gesture.forward(1, GesturePhase::Cancel));
+        assert!(gesture.forward(1, GesturePhase::Begin));
+        assert!(gesture.accepts_value(2));
+        gesture.admit(1);
+        assert!(!gesture.forward(2, GesturePhase::Commit));
+        assert!(gesture.forward(2, GesturePhase::Begin));
+        gesture.admit(2);
+        assert!(gesture.forward(2, GesturePhase::Cancel));
+    }
+}
 
 /// Selects an editor capability without consulting a cell's source direction.
 #[derive(Clone, Copy, PartialEq)]
@@ -208,8 +302,14 @@ fn NumericBinding(
     let errors = bind.clone();
     let gestures = bind.clone();
     let reset_revision = bind.reset_revision();
+    let participation = use_hook(|| Rc::new(RefCell::new(NumericGesture::default())));
+    let gesture_participation = participation.clone();
     let on_gesture = EventHandler::new(move |phase| {
-        if !gestures.accepts_reset_revision(reset_revision) {
+        if !gestures.accepts_reset_revision(reset_revision)
+            || !gesture_participation
+                .borrow_mut()
+                .forward(reset_revision, phase)
+        {
             return;
         }
         let result = match phase {
@@ -217,6 +317,12 @@ fn NumericBinding(
             GesturePhase::Commit => gestures.commit_gesture().map(|_| ()),
             GesturePhase::Cancel => gestures.cancel_gesture().map(|_| ()),
         };
+        if result.is_ok()
+            && phase == GesturePhase::Begin
+            && gestures.accepts_reset_revision(reset_revision)
+        {
+            gesture_participation.borrow_mut().admit(reset_revision);
+        }
         if let Err(error) = result
             && !matches!(error, BindingError::Publication(_))
         {
@@ -224,7 +330,9 @@ fn NumericBinding(
         }
     });
     let on_value = EventHandler::new(move |value: Option<String>| {
-        if !bind.accepts_reset_revision(reset_revision) {
+        if !bind.accepts_reset_revision(reset_revision)
+            || !participation.borrow_mut().accepts_value(reset_revision)
+        {
             return;
         }
         if let Some(value) = value {

@@ -54,7 +54,7 @@ pub enum DraftEvent {
     Focus,
     /// Commits according to policy and restores the latest model display.
     Blur,
-    /// Submits a complete dirty draft unless composing.
+    /// Submits a complete dirty draft unless composing; invalid text reports and reverts.
     Commit,
     /// Discards local text without submitting.
     Cancel,
@@ -499,7 +499,8 @@ impl NumberDraft {
             return DraftEffect::None;
         }
         self.dirty = false;
-        match normalize_draft(&self.text, self.origin.as_ref().unwrap_or(locale), kind) {
+        let effect = match normalize_draft(&self.text, self.origin.as_ref().unwrap_or(locale), kind)
+        {
             Ok(NormalizedDraft::Complete(canonical)) => {
                 self.local = false;
                 self.submitted = Some(canonical.clone());
@@ -509,7 +510,11 @@ impl NumberDraft {
                 DraftEffect::Report(InputError::Lexical(self.text.clone()))
             }
             Err(error) => DraftEffect::Report(error),
+        };
+        if matches!(effect, DraftEffect::Report(_)) {
+            self.reduce(DraftEvent::Cancel, locale, kind);
         }
+        effect
     }
 }
 

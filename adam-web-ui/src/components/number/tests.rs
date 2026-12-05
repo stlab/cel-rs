@@ -1,6 +1,62 @@
 use super::*;
 use crate::input::{InputError, NumberKind};
 
+/// Restores authoritative text after invalid Enter and reports the original draft once.
+#[test]
+fn invalid_explicit_commit_restores_display_before_repeated_enter_and_blur() {
+    let locale = locale("en-US");
+    let kind = NumberKind::F64;
+    let mut draft = NumberDraft::default();
+    draft.set_commit_policy(CommitPolicy::OnCommit);
+    draft.reduce(
+        DraftEvent::ModelUpdate {
+            canonical: "7".into(),
+            disabled: false,
+            readonly: false,
+            generation: 1,
+        },
+        &locale,
+        kind,
+    );
+    draft.reduce(
+        DraftEvent::Formatted {
+            text: "7.00".into(),
+            generation: 1,
+            revision: draft.revision(),
+        },
+        &locale,
+        kind,
+    );
+    draft.reduce(DraftEvent::Focus, &locale, kind);
+    draft.reduce(DraftEvent::Input("-".into()), &locale, kind);
+    let old_revision = draft.revision();
+    assert_eq!(
+        draft.reduce(DraftEvent::Commit, &locale, kind),
+        DraftEffect::Report(InputError::Lexical("-".into()))
+    );
+    assert_eq!(draft.text(), "7.00");
+    assert!(!draft.is_dirty());
+    draft.reduce(
+        DraftEvent::Formatted {
+            text: "stale".into(),
+            generation: 1,
+            revision: old_revision,
+        },
+        &locale,
+        kind,
+    );
+    assert_eq!(draft.text(), "7.00");
+    assert_eq!(
+        draft.reduce(DraftEvent::Commit, &locale, kind),
+        DraftEffect::None
+    );
+    assert_eq!(
+        draft.reduce(DraftEvent::Blur, &locale, kind),
+        DraftEffect::None
+    );
+    assert_eq!(draft.text(), "7.00");
+}
+
 /// Commits dirty input once, never untouched rounded display or cancelled text.
 #[test]
 fn commit_policy_submits_once_on_enter_then_blur() {

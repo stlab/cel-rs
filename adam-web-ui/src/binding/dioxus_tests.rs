@@ -14,11 +14,19 @@ fn gesture_has_one_history_step_and_preserves_host_groups() {
     let identity = sheet.instance();
     sheet.start_recording("s/v1".into(), &["x"]).unwrap();
     bind.begin_gesture().unwrap();
-    assert_eq!(bind.begin_gesture(), Err(BindingError::GestureInProgress));
+    let before_rejection = observed.borrow().events.len();
+    let competing = sheet.cell("x");
+    assert_eq!(
+        competing.begin_gesture(),
+        Err(BindingError::GestureInProgress)
+    );
     assert_eq!(
         sheet.cell("result").begin_gesture(),
         Err(BindingError::GestureInProgress)
     );
+    assert_eq!(observed.borrow().events.len(), before_rejection);
+    assert!(!sheet.can_undo().unwrap());
+    assert!(sheet.last_recording().is_none());
     for text in ["2", "3", "4"] {
         bind.submit(text.into());
         assert_eq!(bind.view().unwrap().text, text);
