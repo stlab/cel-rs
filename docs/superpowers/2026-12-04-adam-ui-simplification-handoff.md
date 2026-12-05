@@ -2,7 +2,7 @@
 
 This handoff records the approved graph extraction, sheet-state APIs, binding
 redesign, and loan calculator for contributors continuing verification.
-Implementation is committed on `worktree-issue-311`; nothing has been pushed.
+Implementation is committed on `worktree-issue-311`.
 
 ## Implemented
 
@@ -29,11 +29,11 @@ Implementation is committed on `worktree-issue-311`; nothing has been pushed.
 
 ## Verification
 
-The following checks passed before final review:
+The following checks passed during implementation and integration:
 
 | Check | Result |
 | --- | --- |
-| Workspace build, tests, and explicit doctests | Passed; 4,230 passing test executions, including the repeated doctest run. |
+| Workspace build, tests, and explicit doctests | Passed, including a separate explicit doctest run. |
 | All five contributor Clippy configurations | Passed with `-D warnings`. |
 | Workspace library rustdoc | Passed with `RUSTDOCFLAGS="-D warnings"`. |
 | Calculator example in web/example and desktop feature modes | 11 tests passed in each mode; focused Clippy passed. |
@@ -44,29 +44,34 @@ The following checks passed before final review:
 | Begin rendered web checks | Graph replacement, Fit, zoom, and physical background panning passed; screenshot and DOM inspected. |
 | Calculator rendered web checks | Initial values, both editing directions, rate/term priorities, invalid states, history, and actual clipboard success/permission denial passed. |
 | Repeated-key gesture in the rendered calculator | Three increments formed one undo step; Escape restored the starting state without discarding redo. |
+| Physical bound-slider interaction | Drag previews added no history; release committed one entry. Escape restored the starting value and preserved redo despite subsequent pointer movement and release. Redo and subsequent keyboard editing passed. |
 
 Builds emitted only the permitted existing `block v0.1.6`
 future-incompatibility notice.
 
-## Incomplete verification
+## Review and slider repair
 
-Task-scoped calculator review and whole-branch review remain pending at this
-handoff revision. Record their findings and resolution before claiming the
-implementation ready.
+Task-scoped and whole-branch reviews found no outstanding code defects. The
+calculator review's two guide corrections are committed.
 
-Native launch created an on-screen calculator window, but macOS denied
-Accessibility access (`-25211`) and window capture. Native pixels, controls,
-and clipboard success/failure remain unverified. Run these interactions on a
-host with the required permissions; a successful launch isn't rendered
-verification.
+The physical-slider gate exposed a cancellation defect after the initial
+review: restoring the checkpoint left the upstream drag alive, allowing its
+value callback to reopen a gesture and discard redo. Commit `abaf662` keys the
+slider lifetime to the interaction-reset revision. A failing mounted regression
+now covers the actual pointer transport, value callback, owner, and history.
+Scoped source review and real browser drag/Escape/move/release verification
+passed. The temporary browser harness was removed.
 
-The calculator has no slider. Physical slider drag/release/cancel wasn't
-exercised in a browser; mounted tests cover the actual slider value path,
-gesture ownership, transaction grouping, and cancellation.
+## Deferred and CI-only verification
+
+The user explicitly deferred native rendered verification. Native launch created
+an on-screen calculator window, but macOS denied Accessibility access (`-25211`)
+and window capture. Native pixels, controls, and clipboard success/failure remain
+unverified. A successful launch isn't rendered verification.
 
 LeakSanitizer rejects the macOS target as unsupported. Linux CI must run the
-existing sanitizer job. The extracted graph package inherits the former
-Dioxus-package exclusion under
+existing sanitizer job after the authorized push. The extracted graph package
+inherits the former Dioxus-package exclusion under
 [DioxusLabs/dioxus#6190](https://github.com/DioxusLabs/dioxus/issues/6190);
 core coverage isn't excluded.
 
