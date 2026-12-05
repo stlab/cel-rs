@@ -21,6 +21,12 @@ thread_local! {
     static POINTER_SOURCE: RefCell<Option<Rc<RefCell<SourceQueue>>>> = const { RefCell::new(None) };
     /// Associates the mounted first slider with its element-local native receiver.
     static SLIDER_SOURCE: RefCell<Option<usize>> = const { RefCell::new(None) };
+    /// Associates mounted slider targets with their capture-phase native receivers.
+    static SLIDER_TARGETS: RefCell<HashMap<ElementId, usize>> = RefCell::default();
+    /// Retains fixture source order across keyed slider remounts.
+    static SLIDER_TOKENS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// Gates real upstream geometry futures independently of pointer transport.
+    static SLIDER_GEOMETRY: RefCell<Option<Rc<RefCell<Gate>>>> = const { RefCell::new(None) };
 }
 
 /// Models the renderer's ordered JSON eval transport, including display/reset delivery.
@@ -85,6 +91,10 @@ impl Evaluator for SourceReply {
                 source.value = message["value"].as_str().unwrap().into();
             }
             Some("display") => {}
+            Some("slider") if message["epoch"].as_str() == Some(&source.epoch) => {
+                source.push("slider", message["value"].as_str().unwrap());
+            }
+            Some("slider") => {}
             _ => return Err(EvalError::Unsupported),
         }
         Ok(())
@@ -506,8 +516,16 @@ fn pointer(dom: &VirtualDom, id: ElementId, name: &'static str) {
 
 /// Dispatches a primary pointer at a viewport coordinate to the real upstream handler.
 fn pointer_at(dom: &VirtualDom, id: ElementId, name: &'static str, x: f64) {
-    if name == "pointerdown" {
-        slider_source_frame("gesture_begin");
+    let action = match name {
+        "pointerdown" => Some("gesture_begin"),
+        "pointerup" => Some("gesture_commit"),
+        "pointercancel" | "lostpointercapture" => Some("escape"),
+        _ => None,
+    };
+    if let Some(action) = action
+        && let Some(token) = SLIDER_TARGETS.with(|targets| targets.borrow().get(&id).copied())
+    {
+        numeric_slider_frame(token, action);
     }
     dioxus_html::set_event_converter(Box::new(dioxus_html::SerializedHtmlEventConverter));
     let mut data = serde_json::to_value(dioxus_html::SerializedMouseData::default()).unwrap();
@@ -531,7 +549,7 @@ fn pointer_at(dom: &VirtualDom, id: ElementId, name: &'static str, x: f64) {
 }
 
 /// Supplies a fixed viewport rectangle without replacing slider behavior.
-struct SliderBacking;
+struct SliderBacking(Option<Rc<RefCell<Gate>>>);
 
 impl dioxus_html::RenderedElementBacking for SliderBacking {
     /// Exposes the renderer backing for downcasts.
@@ -549,7 +567,19 @@ impl dioxus_html::RenderedElementBacking for SliderBacking {
                 >,
         >,
     > {
-        Box::pin(async {
+        let gate = self.0.clone();
+        Box::pin(async move {
+            std::future::poll_fn(|cx| {
+                if let Some(gate) = &gate {
+                    let mut gate = gate.borrow_mut();
+                    if gate.held {
+                        gate.wakers.push(cx.waker().clone());
+                        return Poll::Pending;
+                    }
+                }
+                Poll::Ready(())
+            })
+            .await;
             Ok(dioxus_html::geometry::PixelsRect::from_size(
                 dioxus_html::geometry::PixelsSize::new(100.0, 10.0),
             ))
@@ -573,7 +603,9 @@ macro_rules! serialized_conversions {
 impl dioxus_html::HtmlEventConverter for SliderEventConverter {
     /// Supplies geometry to the upstream movement hook.
     fn convert_mounted_data(&self, _: &dioxus_html::PlatformEventData) -> MountedData {
-        MountedData::new(SliderBacking)
+        MountedData::new(SliderBacking(
+            SLIDER_GEOMETRY.with(|gate| gate.borrow().clone()),
+        ))
     }
 
     serialized_conversions! {
@@ -611,19 +643,68 @@ fn pointer_frame(action: &str, x: f64) {
 fn slider_source_frame(action: &str) {
     SLIDER_SOURCE.with(|token| {
         if let Some(token) = *token.borrow() {
-            SOURCES.with(|sources| {
-                if let Some(source) = sources.borrow().get(&token)
-                    && !source.borrow().closed
-                {
-                    source.borrow_mut().push(action, "");
-                }
-            });
+            numeric_slider_frame(token, action);
         }
     });
 }
 
+/// Delivers one capture-phase frame to the selected mounted numeric channel.
+fn numeric_slider_frame(token: usize, action: &str) {
+    SOURCES.with(|sources| {
+        if let Some(source) = sources.borrow().get(&token)
+            && !source.borrow().closed
+        {
+            source.borrow_mut().push(action, "");
+        }
+    });
+}
+
+/// Links the slider-only fixtures' native inputs, handles, and upstream targets.
+///
+/// - Complexity: O(renderer mutations) time and space.
+fn index_slider_targets(mutations: &dioxus::core::Mutations) {
+    let tokens: Vec<usize> = mutations
+        .edits
+        .iter()
+        .filter_map(|mutation| match mutation {
+            Mutation::SetAttribute {
+                name: "data-adam-number-source",
+                value: dioxus::core::AttributeValue::Text(token),
+                ..
+            } => Some(token.parse().unwrap()),
+            _ => None,
+        })
+        .collect();
+    if !tokens.is_empty() {
+        SLIDER_TOKENS.with(|previous| *previous.borrow_mut() = tokens);
+        SLIDER_TARGETS.with(|targets| targets.borrow_mut().clear());
+    }
+    for attribute in ["data-adam-slider-handle", "aria-valuenow", "resize"] {
+        let targets = mutations
+            .edits
+            .iter()
+            .filter_map(|mutation| match mutation {
+                Mutation::SetAttribute { name, id, .. } if *name == attribute => Some(*id),
+                Mutation::NewEventListener { name, id }
+                    if name == "resize" && attribute == "resize" =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            });
+        SLIDER_TOKENS.with(|tokens| {
+            SLIDER_TARGETS.with(|indexed| {
+                indexed
+                    .borrow_mut()
+                    .extend(targets.zip(tokens.borrow().iter().copied()))
+            });
+        });
+    }
+}
+
 /// Mounts the first upstream slider's geometry and returns its group and thumb.
 fn mount_slider(dom: &VirtualDom, mutations: &dioxus::core::Mutations) -> (ElementId, ElementId) {
+    index_slider_targets(mutations);
     if let Some(token) = mutations.edits.iter().find_map(|mutation| match mutation {
         Mutation::SetAttribute {
             name: "data-adam-number-source",
@@ -680,7 +761,11 @@ async fn mounted_slider_pointer_escape_retires_drag_and_preserves_redo() {
         .edits
         .iter()
         .find_map(|m| match m {
-            Mutation::NewEventListener { name, id } if name == "pointercancel" => Some(*id),
+            Mutation::SetAttribute {
+                name: "data-adam-slider-handle",
+                id,
+                ..
+            } => Some(*id),
             _ => None,
         })
         .unwrap();
@@ -742,13 +827,189 @@ async fn mounted_slider_pointer_escape_retires_drag_and_preserves_redo() {
     let mutations = dom.render_immediate_to_vec();
     let (_, thumb) = mount_slider(&dom, &mutations);
     settle(&mut dom).await;
-    slider_key(&dom, thumb, "keydown", Key::ArrowUp);
-    settle(&mut dom).await;
+    for expected in ["66", "67"] {
+        slider_key(&dom, thumb, "keydown", Key::ArrowUp);
+        settle(&mut dom).await;
+        assert_eq!(sheet.cell("x").view().unwrap().text, expected);
+    }
     slider_key(&dom, thumb, "keyup", Key::ArrowUp);
     settle(&mut dom).await;
-    assert_eq!(sheet.cell("x").view().unwrap().text, "66");
+    assert_eq!(sheet.cell("x").view().unwrap().text, "67");
     assert!(sheet.undo().unwrap());
     assert_eq!(sheet.cell("x").view().unwrap().text, "65");
+}
+
+/// Commits a released track click after its real upstream geometry future completes.
+#[tokio::test]
+async fn mounted_slider_release_before_geometry_commits_without_stranding_preview() {
+    use crate::binding::{CellEdit, ModelChange, UpdateOrigin};
+    let gate = Rc::new(RefCell::new(Gate::default()));
+    SLIDER_GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(gate.clone()));
+    let observed = Rc::new(RefCell::new(Observed::default()));
+    let mut dom = VirtualDom::new(overlapping_slider_host);
+    dom.provide_root_context(observed.clone());
+    dom.provide_root_context(Rc::new(NodeDocument::default()) as Rc<dyn Document>);
+    let mutations = dom.rebuild_to_vec();
+    let (group, _) = mount_slider(&dom, &mutations);
+    settle(&mut dom).await;
+    let sheet = observed.borrow().sheet.unwrap();
+    sheet.start_recording("delay/v1".into(), &["x"]).unwrap();
+    gate.borrow_mut().held = true;
+    pointer_at(&dom, group, "pointerdown", 65.0);
+    settle(&mut dom).await;
+    assert!(
+        !gate.borrow().wakers.is_empty(),
+        "geometry did not genuinely suspend"
+    );
+    pointer_frame("up", 65.0);
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+    assert!(!sheet.can_undo().unwrap());
+    gate.borrow_mut().release();
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "65");
+    assert!(
+        sheet.can_undo().unwrap(),
+        "released click was left as a preview"
+    );
+    assert_eq!(sheet.last_recording().unwrap().values[0].canonical, "65");
+    {
+        let events = observed.borrow();
+        let commits: Vec<_> = events
+            .changes
+            .iter()
+            .filter_map(|change| match change {
+                ModelChange::Committed { transactions, .. } => Some(transactions),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].len(), 1);
+        assert_eq!(commits[0][0][0].canonical, "65");
+    }
+    pointer_at(&dom, group, "pointerdown", 10.0);
+    settle(&mut dom).await;
+    pointer_frame("up", 10.0);
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "10");
+    assert!(sheet.undo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "65");
+    sheet.apply(
+        &[CellEdit {
+            key: "y".into(),
+            canonical: "9".into(),
+        }],
+        UpdateOrigin::User,
+    );
+    assert_eq!(
+        sheet.cell("y").view().unwrap().text,
+        "9",
+        "unrelated edit was blocked"
+    );
+    assert!(sheet.undo().unwrap());
+    assert_eq!(sheet.cell("y").view().unwrap().text, "2");
+    assert!(sheet.undo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+    assert!(sheet.redo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "65");
+    assert!(sheet.redo().unwrap());
+    assert_eq!(sheet.cell("y").view().unwrap().text, "9");
+    drop(dom);
+    SLIDER_GEOMETRY.with(|geometry| geometry.borrow_mut().take());
+}
+
+/// Retires pending initial geometry on Escape and host reset without consuming redo.
+#[tokio::test]
+async fn mounted_slider_pending_geometry_cancel_and_reset_preserve_redo() {
+    for escape in [true, false] {
+        let gate = Rc::new(RefCell::new(Gate::default()));
+        SLIDER_GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(gate.clone()));
+        let observed = Rc::new(RefCell::new(Observed::default()));
+        let mut dom = VirtualDom::new(overlapping_slider_host);
+        dom.provide_root_context(observed.clone());
+        dom.provide_root_context(Rc::new(NodeDocument::default()) as Rc<dyn Document>);
+        let mutations = dom.rebuild_to_vec();
+        let (group, thumb) = mount_slider(&dom, &mutations);
+        settle(&mut dom).await;
+        let sheet = observed.borrow().sheet.unwrap();
+        sheet.cell("x").submit("30".into());
+        assert!(sheet.undo().unwrap());
+        let mutations = dom.render_immediate_to_vec();
+        let (group, thumb) = if mutations.edits.iter().any(|m| {
+            matches!(m,
+            Mutation::NewEventListener { name, .. } if name == "resize")
+        }) {
+            mount_slider(&dom, &mutations)
+        } else {
+            (group, thumb)
+        };
+        settle(&mut dom).await;
+        gate.borrow_mut().held = true;
+        pointer_at(&dom, group, "pointerdown", 65.0);
+        settle(&mut dom).await;
+        assert!(!gate.borrow().wakers.is_empty());
+        if escape {
+            slider_key(&dom, thumb, "keydown", Key::Escape);
+        } else {
+            assert!(!sheet.undo().unwrap());
+        }
+        settle(&mut dom).await;
+        gate.borrow_mut().release();
+        settle(&mut dom).await;
+        pointer_frame("up", 65.0);
+        settle(&mut dom).await;
+        assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+        assert!(!sheet.can_undo().unwrap());
+        assert!(sheet.can_redo().unwrap());
+        assert!(sheet.redo().unwrap());
+        assert_eq!(sheet.cell("x").view().unwrap().text, "30");
+        drop(dom);
+        SLIDER_GEOMETRY.with(|geometry| geometry.borrow_mut().take());
+    }
+}
+
+/// Cancels admission and reports a failed slider aspiration transport without blocking other cells.
+#[tokio::test]
+async fn mounted_slider_value_transport_failure_cancels_admission() {
+    use crate::binding::{CellEdit, HostOutcome, HostRejection, ModelChange, UpdateOrigin};
+    let observed = Rc::new(RefCell::new(Observed::default()));
+    let mut dom = VirtualDom::new(overlapping_slider_host);
+    dom.provide_root_context(observed.clone());
+    dom.provide_root_context(Rc::new(NodeDocument::default()) as Rc<dyn Document>);
+    let mutations = dom.rebuild_to_vec();
+    let (group, _) = mount_slider(&dom, &mutations);
+    settle(&mut dom).await;
+    let sheet = observed.borrow().sheet.unwrap();
+    SLIDER_SOURCE.with(|token| {
+        SOURCES.with(|sources| {
+            sources.borrow()[&token.borrow().unwrap()]
+                .borrow_mut()
+                .fail_send = true;
+        });
+    });
+    pointer_at(&dom, group, "pointerdown", 65.0);
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+    assert!(!sheet.can_undo().unwrap());
+    assert!(observed.borrow().outcomes.iter().any(|outcome| matches!(
+        outcome,
+        HostOutcome::Rejected(HostRejection::Input(InputError::EventSource(_)))
+    )));
+    assert!(
+        observed
+            .borrow()
+            .changes
+            .iter()
+            .any(|change| matches!(change, ModelChange::GestureCancelled))
+    );
+    sheet.apply(
+        &[CellEdit {
+            key: "y".into(),
+            canonical: "9".into(),
+        }],
+        UpdateOrigin::User,
+    );
+    assert_eq!(sheet.cell("y").view().unwrap().text, "9");
 }
 
 /// Steps a deferred draft once per key and never resubmits old text on blur.
@@ -814,7 +1075,7 @@ fn overlapping_slider_host() -> Element {
     let sheet = use_sheet(
         Rc::new(|| {
             crate::build_sheet(
-                "sheet s { cell x: f64 = 1.0 filter 0.0..=100.0; }",
+                "sheet s { cell x: f64 = 1.0 filter 0.0..=100.0; cell y: f64 = 2.0; }",
                 "overlap.adm2",
             )
         }),
@@ -835,9 +1096,33 @@ fn overlapping_slider_host() -> Element {
     } }
 }
 
-/// Dispatches a keyboard event to an upstream slider rather than a numeric source token.
+/// Captures slider arrows natively and dispatches other keys to the upstream slider.
 fn slider_key(dom: &VirtualDom, id: ElementId, name: &'static str, key: Key) {
     use dioxus_html::{Code, Location, Modifiers};
+    if let Some(token) = SLIDER_TARGETS.with(|targets| targets.borrow().get(&id).copied()) {
+        if matches!(
+            key,
+            Key::ArrowUp | Key::ArrowRight | Key::ArrowDown | Key::ArrowLeft
+        ) {
+            if name == "keydown" {
+                numeric_slider_frame(token, "gesture_begin");
+                numeric_slider_frame(
+                    token,
+                    if matches!(key, Key::ArrowUp | Key::ArrowRight) {
+                        "up"
+                    } else {
+                        "down"
+                    },
+                );
+            } else if name == "keyup" {
+                numeric_slider_frame(token, "gesture_commit");
+            }
+            return;
+        }
+        if name == "keydown" && key == Key::Escape {
+            numeric_slider_frame(token, "escape");
+        }
+    }
     dioxus_html::set_event_converter(Box::new(dioxus_html::SerializedHtmlEventConverter));
     let data = dioxus_html::SerializedKeyboardData::new(
         key,
@@ -868,11 +1153,16 @@ async fn mounted_same_key_slider_overlap_cannot_preview_or_finish_owner_gesture(
         dom.provide_root_context(observed.clone());
         dom.provide_root_context(Rc::new(NodeDocument::default()) as Rc<dyn Document>);
         let mutations = dom.rebuild_to_vec();
+        index_slider_targets(&mutations);
         let wrappers: Vec<_> = mutations
             .edits
             .iter()
             .filter_map(|m| match m {
-                Mutation::NewEventListener { name, id } if name == "pointercancel" => Some(*id),
+                Mutation::SetAttribute {
+                    name: "data-adam-slider-handle",
+                    id,
+                    ..
+                } => Some(*id),
                 _ => None,
             })
             .collect();
@@ -954,8 +1244,9 @@ async fn mounted_same_key_slider_overlap_cannot_preview_or_finish_owner_gesture(
         ));
         assert!(sheet.last_recording().is_some());
         assert!(sheet.undo().unwrap());
-        sliders = dom
-            .render_immediate_to_vec()
+        let mutations = dom.render_immediate_to_vec();
+        index_slider_targets(&mutations);
+        sliders = mutations
             .edits
             .iter()
             .filter_map(|m| match m {
@@ -1004,12 +1295,17 @@ async fn mounted_slider_pointer_boundaries_commit_or_cancel_once() {
         min: "0".into(),
         max: "100".into(),
     }));
-    let id = dom
-        .render_immediate_to_vec()
+    let mutations = dom.render_immediate_to_vec();
+    index_slider_targets(&mutations);
+    let id = mutations
         .edits
         .into_iter()
         .find_map(|mutation| match mutation {
-            Mutation::NewEventListener { name, id } if name == "pointercancel" => Some(id),
+            Mutation::SetAttribute {
+                name: "data-adam-slider-handle",
+                id,
+                ..
+            } => Some(id),
             _ => None,
         })
         .unwrap();
@@ -1019,6 +1315,7 @@ async fn mounted_slider_pointer_boundaries_commit_or_cancel_once() {
     pointer(&dom, id, "pointerdown");
     pointer(&dom, id, "pointercancel");
     pointer(&dom, id, "pointerup");
+    settle(&mut dom).await;
     assert_eq!(
         observed.borrow().gestures,
         vec![
@@ -1231,6 +1528,7 @@ fn mount_config(
     dom.provide_root_context(observed.clone());
     dom.provide_root_context(document);
     let mutations = dom.rebuild_to_vec();
+    index_slider_targets(&mutations);
     let id = mutations
         .edits
         .into_iter()

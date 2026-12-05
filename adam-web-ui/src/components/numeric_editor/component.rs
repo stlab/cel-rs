@@ -20,6 +20,10 @@ use std::{
 
 include!(concat!(env!("OUT_DIR"), "/numeric_editor-styles.rs"));
 
+/// Shares a slider and its editor's single ordered native event channel.
+#[derive(Clone, Default)]
+struct SliderSource(Rc<RefCell<Option<SourceChannel>>>);
+
 thread_local! {
     /// Allocates distinct increasing identities across roots on the UI thread.
     static GENERATION: Cell<u64> = const { Cell::new(0) };
@@ -509,7 +513,7 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
     let mut ready = use_signal(|| false);
     let mut source_failed = use_signal(|| false);
     let source_token = use_hook(|| state.borrow().generation);
-    let source = use_hook(|| Rc::new(RefCell::new(None::<SourceChannel>)));
+    let source = use_hook(|| try_consume_context::<SliderSource>().unwrap_or_default().0);
     let closing = source.clone();
     let dropped = state.clone();
     use_drop(move || {
@@ -793,6 +797,12 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
             }
             "gesture_begin" => gesture.call(GesturePhase::Begin),
             "gesture_commit" => gesture.call(GesturePhase::Commit),
+            "slider" => deliver(
+                UiEffect::Submit(Some(frame.value)),
+                error,
+                on_value,
+                on_error,
+            ),
             "start" => native.call(DraftEvent::CompositionStart),
             "draft" | "input" => native.call(DraftEvent::Input(frame.value)),
             "end" => native.call(DraftEvent::CompositionEnd(frame.value)),
@@ -1132,7 +1142,10 @@ fn slider_effect(value: f64, kind: NumberKind, blocked: bool) -> UiEffect {
 /// the editor. Bounds never rewrite the visible model value. A changed
 /// `reset_revision` retires the slider's pointer interaction along with the draft.
 /// A matching pointer release commits even outside the wrapper; pointer
-/// cancellation discards previews.
+/// cancellation discards previews. A value delivered after release commits as
+/// an individual edit rather than starting an unfinished preview.
+/// Arrow keys use the editor's checked, zero-anchored numeric nudges; Shift
+/// applies ten nudges. Repeated keys form one gesture until release or blur.
 ///
 /// - Complexity: O(value + draft + range + locale bytes) per transition.
 ///
@@ -1159,43 +1172,42 @@ pub fn NumericSlider(props: NumericEditorProps) -> Element {
         let range = props.range.read();
         slider_domain(props.kind, value.as_deref(), range.as_ref(), &props.step)
     };
-    let (kind, disabled, readonly, on_value, on_error) = (
-        props.kind,
-        props.disabled,
-        props.readonly,
-        props.on_value,
-        props.on_error,
-    );
+    let (kind, disabled, readonly, on_error) =
+        (props.kind, props.disabled, props.readonly, props.on_error);
+    let slider_source = use_context_provider(SliderSource::default).0;
     let gesture = use_gesture(props.on_gesture, disabled, readonly, props.reset_revision);
+    let aspiration = use_callback(move |value| {
+        match slider_effect(value, kind, *disabled.peek() || *readonly.peek()) {
+            UiEffect::Submit(Some(value)) => {
+                let result = slider_source.borrow().as_ref().map_or_else(
+                    || Err("Numeric source is not ready".to_string()),
+                    |source| source.slider_value(&value),
+                );
+                if let Err(message) = result {
+                    gesture.call(GesturePhase::Cancel);
+                    on_error.call(InputError::EventSource(message));
+                }
+            }
+            UiEffect::Report(error) => on_error.call(error),
+            _ => {}
+        }
+    });
     rsx! {
         div { class: Styles::slider, "data-adam-slider": "",
             if domain.is_some() {
               div {
                 style: "display: contents",
-                onpointerdown: move |_| gesture.call(GesturePhase::Begin),
-                onpointerup: move |_| gesture.call(GesturePhase::Commit),
-                onpointercancel: move |_| gesture.call(GesturePhase::Cancel),
-                onlostpointercapture: move |_| gesture.call(GesturePhase::Cancel),
-                onkeyup: move |_| gesture.call(GesturePhase::Commit),
-                onkeydown: move |event| if event.key() == Key::Escape { gesture.call(GesturePhase::Cancel); },
-                onfocusout: move |_| gesture.call(GesturePhase::Commit),
+                "data-adam-slider-handle": "{props.id}",
+                onkeydown: move |event| if event.key() == Key::Escape {
+                    gesture.call(GesturePhase::Cancel);
+                },
                 for domain in domain {
                   Slider {
                     key: "{props.reset_revision}",
                     value: Some(domain.value), min: domain.min, max: domain.max, step: domain.step,
                     disabled: (props.disabled)() || (props.readonly)(),
                     label: Some(props.label.clone()),
-                    on_value_change: move |value| {
-                        match slider_effect(value, kind,
-                            *disabled.peek() || *readonly.peek()) {
-                            UiEffect::Submit(value) => {
-                                gesture.call(GesturePhase::Begin);
-                                on_value.call(value);
-                            },
-                            UiEffect::Report(error) => on_error.call(error),
-                            UiEffect::None => {}
-                          }
-                        }
+                    on_value_change: aspiration,
               }
                     },
                 }

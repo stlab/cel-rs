@@ -142,6 +142,58 @@ at `target/dx/sheet-binding/release/web/public`. These builds do not verify rend
 interaction. The controller owns fresh browser checks, the complete workspace
 gate, push, thread resolution, and the required Talos rerun.
 
+## Delayed-geometry review repair
+
+The follow-up review identified a terminal-ordering race in the pinned upstream
+slider. Its initial pointer task awaits geometry, then reports a value even if
+the pointer has already ended. The mounted regression held the real upstream
+`get_client_rect()` future pending until after global release. On unchanged
+`a1edbe3` production code, the model became `65` without an undo entry: the value
+callback reopened an unfinished preview. The initial focused run executed three
+tests, with one behavioral failure and two passes.
+
+`NumericSlider` and `EditSlider` now serialize slider values through the numeric
+editor's existing epoch-checked source alongside native gesture boundaries.
+Value callbacks never infer a gesture start. A value arriving after release is
+an ordinary committed edit, so the valid delayed click isn't lost or left open.
+Native capture owns terminal events; duplicate framework terminals cannot race a
+later interaction. The keyed upstream lifetime still retires pending work on
+Escape, reset, and unmount.
+
+Native capture also routes slider arrows through the existing checked numeric
+nudge operation. Upstream keyboard value callbacks run before ancestor keydown,
+so retaining upstream keyboard initiation would lose the first repeated step
+from its undo group. Arrows use the numeric editor's next zero-anchored multiple;
+Shift applies ten nudges within the same gesture. Release and blur finish the
+group, and Escape discards it. Failed aspiration transport cancels admission and
+reports its diagnostic rather than leaving other cells blocked.
+
+The upstream lifecycle gap is tracked in
+[DioxusLabs/dioxus-components#363](https://github.com/DioxusLabs/dioxus-components/issues/363).
+The adjacent adapter comment states the condition for removing the workaround.
+No dependency version or public Rust API changes.
+
+Focused verification passed on this repair tree:
+
+- All 11 slider cases, including delayed release, another pointer interaction,
+  host notification/recording, unrelated-cell edits, undo/redo, pending Escape and
+  reset, overlap rejection, and transport failure.
+- All 202 library, three integration, and 93 documentation tests in web/example
+  mode, plus all 11 calculator tests in each web/example and desktop mode.
+- All 24 numeric JavaScript tests, including actual capture-phase arrow
+  suppression, accelerated/repeated steps, blur, cancellation, stale epochs,
+  and value/release ordering.
+- Web/example and desktop all-target Clippy with `-D warnings`, focused
+  warning-denied library rustdoc, formatting, and whitespace checks.
+
+Both release-web artifacts are rebuilt with
+`--features web,example,dioxus/web` at the paths recorded in the preceding repair
+section. The temporary public-API probe source is removed after building.
+These builds aren't rendered verification. The controller still owns fresh
+browser interaction, full workspace gates, final-head review, push, thread
+resolution, and CI. Earlier full-gate and CI results don't validate this repair.
+The user-explicit native rendered verification deferral remains unchanged.
+
 ## Deferred and CI-only verification
 
 The user explicitly deferred native rendered verification. Native launch created
