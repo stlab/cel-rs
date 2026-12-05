@@ -1,6 +1,31 @@
 //! Verifies numeric adapter decisions independently of a mounted model.
 use super::*;
 
+/// Releases/cancels only active gestures and rejects stale release after reset.
+#[test]
+fn gesture_boundaries_are_once_only_and_reset_invalidates_release() {
+    let mut gesture = GestureTracker::default();
+    assert_eq!(gesture.transition(GesturePhase::Begin, true), None);
+    assert_eq!(
+        gesture.transition(GesturePhase::Begin, false),
+        Some(GesturePhase::Begin)
+    );
+    assert_eq!(gesture.transition(GesturePhase::Begin, false), None);
+    assert_eq!(
+        gesture.transition(GesturePhase::Commit, true),
+        Some(GesturePhase::Commit)
+    );
+    assert_eq!(gesture.transition(GesturePhase::Cancel, false), None);
+    gesture.transition(GesturePhase::Begin, false);
+    assert_eq!(
+        gesture.transition(GesturePhase::Cancel, true),
+        Some(GesturePhase::Cancel)
+    );
+    gesture.transition(GesturePhase::Begin, false);
+    gesture.reset(1);
+    assert_eq!(gesture.transition(GesturePhase::Commit, false), None);
+}
+
 /// Resolves an independently specified locale fixture for transition tests.
 fn locale() -> NumberLocale {
     serde_json::from_str(
@@ -18,6 +43,90 @@ fn state() -> EditorState {
     state.locale = Some(locale());
     state.sync("10", false, false, NumberKind::Signed(32));
     state
+}
+
+/// Consumes a complete deferred draft as the stepping origin and retires it before blur.
+#[test]
+fn dirty_commit_draft_steps_from_text_without_a_second_blur_submission() {
+    let mut state = state();
+    state.policy = CommitPolicy::OnCommit;
+    state.draft.set_commit_policy(CommitPolicy::OnCommit);
+    state.event(DraftEvent::Focus, NumberKind::Signed(32), false);
+    state.event(
+        DraftEvent::Input("50".into()),
+        NumberKind::Signed(32),
+        false,
+    );
+    assert_eq!(
+        step_effect(
+            &mut state,
+            NumberKind::Signed(32),
+            "3",
+            true,
+            false,
+            false,
+            None
+        ),
+        UiEffect::Submit(Some("51".into()))
+    );
+    state.sync("51", false, false, NumberKind::Signed(32));
+    assert_eq!(
+        state.event(DraftEvent::Blur, NumberKind::Signed(32), false),
+        UiEffect::None
+    );
+    assert_eq!(state.draft.text(), "51");
+}
+
+/// Rejects invalid draft stepping and preserves pending text when a bound blocks its nudge.
+#[test]
+fn dirty_commit_step_rejection_does_not_replace_the_draft() {
+    let mut state = state();
+    state.policy = CommitPolicy::OnCommit;
+    state.draft.set_commit_policy(CommitPolicy::OnCommit);
+    state.event(DraftEvent::Focus, NumberKind::Signed(32), false);
+    for text in ["-", "not numeric"] {
+        state.event(
+            DraftEvent::Input(text.into()),
+            NumberKind::Signed(32),
+            false,
+        );
+        assert!(matches!(
+            step_effect(
+                &mut state,
+                NumberKind::Signed(32),
+                "1",
+                true,
+                false,
+                false,
+                None
+            ),
+            UiEffect::Report(InputError::Lexical(_))
+        ));
+        assert_eq!(state.draft.text(), text);
+        assert!(state.draft.is_dirty());
+    }
+    state.event(
+        DraftEvent::Input("50".into()),
+        NumberKind::Signed(32),
+        false,
+    );
+    assert_eq!(
+        step_effect(
+            &mut state,
+            NumberKind::Signed(32),
+            "1",
+            true,
+            false,
+            false,
+            Some(&NumericRange {
+                min: "0".into(),
+                max: "50".into()
+            })
+        ),
+        UiEffect::None
+    );
+    assert_eq!(state.draft.text(), "50");
+    assert!(state.draft.is_dirty());
 }
 
 /// Generation, edit, locale and retirement independently reject delayed work.
@@ -117,7 +226,7 @@ fn step_decisions_respect_model_state_and_session_lifetime() {
     let mut state = state();
     assert_eq!(
         step_effect(
-            &state,
+            &mut state,
             NumberKind::Signed(32),
             "2",
             true,
@@ -129,7 +238,7 @@ fn step_decisions_respect_model_state_and_session_lifetime() {
     );
     assert_eq!(
         step_effect(
-            &state,
+            &mut state,
             NumberKind::Signed(32),
             "2",
             false,
@@ -140,17 +249,33 @@ fn step_decisions_respect_model_state_and_session_lifetime() {
         UiEffect::Submit(Some("8".into()))
     );
     assert_eq!(
-        step_effect(&state, NumberKind::Signed(32), "2", true, true, false, None),
+        step_effect(
+            &mut state,
+            NumberKind::Signed(32),
+            "2",
+            true,
+            true,
+            false,
+            None
+        ),
         UiEffect::None
     );
     assert_eq!(
-        step_effect(&state, NumberKind::Signed(32), "2", true, false, true, None),
+        step_effect(
+            &mut state,
+            NumberKind::Signed(32),
+            "2",
+            true,
+            false,
+            true,
+            None
+        ),
         UiEffect::None
     );
     state.event(DraftEvent::CompositionStart, NumberKind::Signed(32), false);
     assert_eq!(
         step_effect(
-            &state,
+            &mut state,
             NumberKind::Signed(32),
             "2",
             true,
@@ -165,7 +290,7 @@ fn step_decisions_respect_model_state_and_session_lifetime() {
     assert!(state.generation > generation);
     assert_eq!(
         step_effect(
-            &state,
+            &mut state,
             NumberKind::Signed(32),
             "2",
             true,
@@ -179,7 +304,7 @@ fn step_decisions_respect_model_state_and_session_lifetime() {
     state.sync("20", false, false, NumberKind::Signed(32));
     assert_eq!(
         step_effect(
-            &state,
+            &mut state,
             NumberKind::Signed(32),
             "2",
             true,
@@ -192,7 +317,7 @@ fn step_decisions_respect_model_state_and_session_lifetime() {
     state.retire();
     assert_eq!(
         step_effect(
-            &state,
+            &mut state,
             NumberKind::Signed(32),
             "2",
             true,
@@ -303,7 +428,7 @@ fn nudges_respect_exact_live_bounds() {
     };
     assert_eq!(
         step_effect(
-            &state,
+            &mut state,
             NumberKind::Signed(32),
             "2",
             true,
@@ -316,7 +441,7 @@ fn nudges_respect_exact_live_bounds() {
     state.sync("9", false, false, NumberKind::Signed(32));
     assert_eq!(
         step_effect(
-            &state,
+            &mut state,
             NumberKind::Signed(32),
             "2",
             true,

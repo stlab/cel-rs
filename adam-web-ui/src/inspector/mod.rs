@@ -60,7 +60,7 @@ pub enum InspectorPresentation {
 /// fn app() -> Element {
 ///     let factory: ModelFactory = Rc::new(||
 ///         build_sheet("sheet s { cell count: i32 = 1; }", "s.adm2"));
-///     match use_sheet(factory, "s/v1".into(), EventHandler::new(|_| {})) {
+///     match use_sheet(factory, SheetOptions::default(), EventHandler::new(|_| {})) {
 ///         Ok(sheet) => rsx! {
 ///             SheetInspector { sheet, presentation: InspectorPresentation::Card }
 ///         },

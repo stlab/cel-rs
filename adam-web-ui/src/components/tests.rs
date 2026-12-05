@@ -1,4 +1,5 @@
 //! Exercises numeric callbacks through mounted eval receivers and source-captured snapshots.
+use super::number::{CommitPolicy, GesturePhase};
 use super::*;
 use crate::input::{InputError, NumberKind, NumericRange};
 use dioxus::{
@@ -16,6 +17,16 @@ use std::{
 thread_local! {
     /// Retains renderer-owned channels independently of component implementation state.
     static SOURCES: RefCell<HashMap<usize, Rc<RefCell<SourceQueue>>>> = RefCell::default();
+    /// Retains the upstream primitive's document-level pointer transport.
+    static POINTER_SOURCE: RefCell<Option<Rc<RefCell<SourceQueue>>>> = const { RefCell::new(None) };
+    /// Associates the mounted first slider with its element-local native receiver.
+    static SLIDER_SOURCE: RefCell<Option<usize>> = const { RefCell::new(None) };
+    /// Associates mounted slider targets with their capture-phase native receivers.
+    static SLIDER_TARGETS: RefCell<HashMap<ElementId, usize>> = RefCell::default();
+    /// Retains fixture source order across keyed slider remounts.
+    static SLIDER_TOKENS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// Gates real upstream geometry futures independently of pointer transport.
+    static SLIDER_GEOMETRY: RefCell<Option<Rc<RefCell<Gate>>>> = const { RefCell::new(None) };
 }
 
 /// Models the renderer's ordered JSON eval transport, including display/reset delivery.
@@ -80,6 +91,10 @@ impl Evaluator for SourceReply {
                 source.value = message["value"].as_str().unwrap().into();
             }
             Some("display") => {}
+            Some("slider") if message["epoch"].as_str() == Some(&source.epoch) => {
+                source.push("slider", message["value"].as_str().unwrap());
+            }
+            Some("slider") => {}
             _ => return Err(EvalError::Unsupported),
         }
         Ok(())
@@ -122,6 +137,7 @@ struct Gate {
     held: bool,
     fail: bool,
     wakers: Vec<std::task::Waker>,
+    script_match: Option<String>,
 }
 
 impl Gate {
@@ -137,6 +153,11 @@ impl Gate {
 impl Document for NodeDocument {
     /// Runs locale code with a single JSON message transport.
     fn eval(&self, script: String) -> Eval {
+        if script.contains("window.addEventListener('pointerdown'") {
+            let source = Rc::new(RefCell::new(SourceQueue::default()));
+            POINTER_SOURCE.with(|slot| *slot.borrow_mut() = Some(source.clone()));
+            return Eval::new(self.owner.insert(Box::new(SourceReply(source))));
+        }
         if script.starts_with("/* adam-control-styles */") {
             return Eval::new(self.owner.insert(Box::new(Reply(
                 None,
@@ -178,7 +199,13 @@ impl Document for NodeDocument {
         let gate = script
             .contains("Ok: formatNumber(")
             .then(|| self.gate.clone())
-            .flatten();
+            .flatten()
+            .filter(|gate| {
+                gate.borrow()
+                    .script_match
+                    .as_ref()
+                    .is_none_or(|needle| script.contains(needle))
+            });
         let message = result
             .as_ref()
             .and_then(|result: &serde_json::Value| result["messages"].get(0))
@@ -341,6 +368,9 @@ struct Controls {
     invalid: Signal<bool>,
     range: Signal<Option<NumericRange>>,
     locale: Signal<Option<String>>,
+    policy: Signal<CommitPolicy>,
+    fraction_digits: Signal<Option<u8>>,
+    reset_revision: Signal<u64>,
 }
 
 /// Shares fixture observations with the owning test.
@@ -349,6 +379,1133 @@ struct Observed {
     controls: Option<Controls>,
     writes: Vec<Option<String>>,
     errors: Vec<InputError>,
+    gestures: Vec<GesturePhase>,
+    sheet: Option<crate::binding::SheetHandle>,
+    changes: Vec<crate::binding::ModelChange>,
+    outcomes: Vec<crate::binding::HostOutcome>,
+}
+
+/// Restores an invalid entered draft immediately without duplicating reports or submissions.
+#[tokio::test]
+async fn mounted_invalid_enter_restores_model_and_repeated_enter_blur_do_not_submit() {
+    let (mut dom, observed, id) = mount_config(
+        false,
+        NumberKind::F64,
+        false,
+        Rc::new(NodeDocument::default()),
+    );
+    let mut controls = observed.borrow().controls.unwrap();
+    controls.policy.set(CommitPolicy::OnCommit);
+    controls.fraction_digits.set(Some(2));
+    controls.value.set(Some("7".into()));
+    settle(&mut dom).await;
+    focus(&mut dom, id, "focus");
+    input(&mut dom, id, "-");
+    focus(&mut dom, id, "commit");
+    settle(&mut dom).await;
+    assert_display(id, "7.00");
+    assert_eq!(
+        observed.borrow().errors,
+        vec![InputError::Lexical("-".into())]
+    );
+    focus(&mut dom, id, "commit");
+    focus(&mut dom, id, "blur");
+    settle(&mut dom).await;
+    assert_display(id, "7.00");
+    assert_eq!(
+        observed.borrow().errors,
+        vec![InputError::Lexical("-".into())]
+    );
+    assert!(observed.borrow().writes.is_empty());
+}
+
+/// Mounts a history-enabled bound editor with deferred text commits.
+fn bound_host() -> Element {
+    use crate::binding::*;
+    let observed: Rc<RefCell<Observed>> = consume_context();
+    let events = observed.clone();
+    let sheet = use_sheet(
+        Rc::new(|| crate::build_sheet("sheet s { cell x: f64 = 1.0; }", "bound.adm2")),
+        SheetOptions { history: true },
+        EventHandler::new(move |event: SheetEvent| {
+            if let Some(change) = event.change {
+                events.borrow_mut().changes.push(change);
+            }
+        }),
+    )
+    .unwrap();
+    observed.borrow_mut().sheet = Some(sheet);
+    rsx! { Theme { EditNumber { bind: sheet.cell("x"), commit_policy: CommitPolicy::OnCommit, fraction_digits: 2 } } }
+}
+
+/// Exercises draft resets and repeated keyboard preview transactions through the bound control.
+#[tokio::test]
+async fn mounted_binding_groups_repeated_steps_and_undo_discards_dirty_draft() {
+    use crate::binding::ModelChange;
+    let observed = Rc::new(RefCell::new(Observed::default()));
+    let mut dom = VirtualDom::new(bound_host);
+    dom.provide_root_context(observed.clone());
+    dom.provide_root_context(Rc::new(NodeDocument::default()) as Rc<dyn Document>);
+    let id = dom
+        .rebuild_to_vec()
+        .edits
+        .into_iter()
+        .find_map(|mutation| match mutation {
+            Mutation::SetAttribute {
+                name: "data-adam-number-source",
+                value: dioxus::core::AttributeValue::Text(token),
+                ..
+            } => Some(ElementId(token.parse().unwrap())),
+            _ => None,
+        })
+        .unwrap();
+    settle(&mut dom).await;
+    let sheet = observed.borrow().sheet.unwrap();
+    focus(&mut dom, id, "focus");
+    input(&mut dom, id, "50");
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+    focus(&mut dom, id, "commit");
+    focus(&mut dom, id, "blur");
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "50");
+    focus(&mut dom, id, "focus");
+    input(&mut dom, id, "999");
+    sheet.undo().unwrap();
+    focus(&mut dom, id, "blur");
+    settle(&mut dom).await;
+    assert_display(id, "1.00");
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+    observed.borrow_mut().changes.clear();
+    focus(&mut dom, id, "gesture_begin");
+    for expected in ["2", "3", "4"] {
+        focus(&mut dom, id, "up");
+        settle(&mut dom).await;
+        assert_eq!(sheet.cell("x").view().unwrap().text, expected);
+    }
+    focus(&mut dom, id, "gesture_commit");
+    {
+        let observed = observed.borrow();
+        assert!(
+            matches!(observed.changes.as_slice(), [ModelChange::Preview, ModelChange::Preview,
+            ModelChange::Preview, ModelChange::Committed { transactions, .. }] if transactions.len() == 3)
+        );
+    }
+    sheet.undo().unwrap();
+    settle(&mut dom).await;
+    assert_display(id, "1.00");
+    sheet.redo().unwrap();
+    settle(&mut dom).await;
+    assert_display(id, "4.00");
+    focus(&mut dom, id, "gesture_begin");
+    focus(&mut dom, id, "up");
+    settle(&mut dom).await;
+    frame(&mut dom, id, "fatal", "");
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "4");
+    drop(dom);
+    assert!(matches!(
+        observed.borrow().changes.last(),
+        Some(ModelChange::GestureCancelled)
+    ));
+}
+
+/// Dispatches a pointer boundary to a mounted gesture wrapper.
+fn pointer(dom: &VirtualDom, id: ElementId, name: &'static str) {
+    pointer_at(dom, id, name, 0.0);
+}
+
+/// Dispatches a primary pointer at a viewport coordinate to the real upstream handler.
+fn pointer_at(dom: &VirtualDom, id: ElementId, name: &'static str, x: f64) {
+    pointer_at_id(dom, id, name, x, 1);
+}
+
+/// Dispatches a pointer, including a distinct nonprimary touch, to the upstream slider.
+fn pointer_at_id(dom: &VirtualDom, id: ElementId, name: &'static str, x: f64, pointer_id: i32) {
+    let action = match name {
+        "pointerdown" => Some("gesture_begin"),
+        "pointerup" => Some("gesture_commit"),
+        "pointercancel" | "lostpointercapture" => Some("escape"),
+        _ => None,
+    };
+    if let Some(action) = action
+        && let Some(token) = SLIDER_TARGETS.with(|targets| targets.borrow().get(&id).copied())
+    {
+        numeric_slider_frame(token, action);
+    }
+    pointer_event_at_id(dom, id, name, x, pointer_id);
+}
+
+/// Dispatches renderer pointer data independently of native-channel delivery.
+fn pointer_event_at_id(
+    dom: &VirtualDom,
+    id: ElementId,
+    name: &'static str,
+    x: f64,
+    pointer_id: i32,
+) {
+    dioxus_html::set_event_converter(Box::new(dioxus_html::SerializedHtmlEventConverter));
+    let mut data = serde_json::to_value(dioxus_html::SerializedMouseData::default()).unwrap();
+    let serde_json::Value::Object(fields) = serde_json::json!({
+        "pointer_id":pointer_id, "width":1.0, "height":1.0, "pressure":0.0, "tangential_pressure":0.0,
+        "tilt_x":0, "tilt_y":0, "twist":0,
+        "pointer_type":if pointer_id == 1 { "mouse" } else { "touch" },
+        "is_primary":pointer_id == 1,
+        "client_x":x, "client_y":0.0, "button":0, "buttons":1,
+    }) else {
+        unreachable!("pointer fields form an object")
+    };
+    data.as_object_mut().unwrap().extend(fields);
+    let data: dioxus_html::SerializedPointerData = serde_json::from_value(data).unwrap();
+    dom.runtime().handle_event(
+        name,
+        Event::new(
+            Rc::new(dioxus_html::PlatformEventData::new(Box::new(data))),
+            true,
+        ),
+        id,
+    );
+}
+
+/// Supplies a fixed viewport rectangle without replacing slider behavior.
+struct SliderBacking(Option<Rc<RefCell<Gate>>>);
+
+impl dioxus_html::RenderedElementBacking for SliderBacking {
+    /// Exposes the renderer backing for downcasts.
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    /// Reports a 100-pixel track so coordinates equal the 0..100 domain.
+    fn get_client_rect(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = dioxus_html::MountedResult<dioxus_html::geometry::PixelsRect>,
+                >,
+        >,
+    > {
+        let gate = self.0.clone();
+        Box::pin(async move {
+            std::future::poll_fn(|cx| {
+                if let Some(gate) = &gate {
+                    let mut gate = gate.borrow_mut();
+                    if gate.held {
+                        gate.wakers.push(cx.waker().clone());
+                        return Poll::Pending;
+                    }
+                }
+                Poll::Ready(())
+            })
+            .await;
+            Ok(dioxus_html::geometry::PixelsRect::from_size(
+                dioxus_html::geometry::PixelsSize::new(100.0, 10.0),
+            ))
+        })
+    }
+}
+
+/// Forwards serialized events while providing renderer geometry for mount events.
+struct SliderEventConverter;
+
+/// Generates unchanged serialized conversions for non-mount events.
+macro_rules! serialized_conversions {
+    ($($method:ident => $data:ident),* $(,)?) => {$(
+        /// Converts renderer data through the standard serialized adapter.
+        fn $method(&self, event: &dioxus_html::PlatformEventData) -> dioxus_html::$data {
+            dioxus_html::HtmlEventConverter::$method(&dioxus_html::SerializedHtmlEventConverter, event)
+        }
+    )*};
+}
+
+impl dioxus_html::HtmlEventConverter for SliderEventConverter {
+    /// Supplies geometry to the upstream movement hook.
+    fn convert_mounted_data(&self, _: &dioxus_html::PlatformEventData) -> MountedData {
+        MountedData::new(SliderBacking(
+            SLIDER_GEOMETRY.with(|gate| gate.borrow().clone()),
+        ))
+    }
+
+    serialized_conversions! {
+        convert_animation_data => AnimationData, convert_cancel_data => CancelData,
+        convert_clipboard_data => ClipboardData, convert_composition_data => CompositionData,
+        convert_drag_data => DragData, convert_focus_data => FocusData,
+        convert_form_data => FormData, convert_image_data => ImageData,
+        convert_keyboard_data => KeyboardData, convert_media_data => MediaData,
+        convert_mouse_data => MouseData, convert_pointer_data => PointerData,
+        convert_resize_data => ResizeData, convert_scroll_data => ScrollData,
+        convert_selection_data => SelectionData, convert_toggle_data => ToggleData,
+        convert_touch_data => TouchData, convert_transition_data => TransitionData,
+        convert_visible_data => VisibleData, convert_wheel_data => WheelData,
+    }
+}
+
+/// Delivers the document's pointer movement stream to the upstream primitive.
+fn pointer_frame(action: &str, x: f64) {
+    pointer_transport_frame(action, x, 1);
+    if action == "up" {
+        slider_source_frame("gesture_commit");
+    }
+}
+
+/// Delivers one identified pointer's global frame without a local wrapper event.
+fn pointer_transport_frame(action: &str, x: f64, pointer_id: i32) {
+    POINTER_SOURCE.with(|slot| {
+        let source = slot.borrow().as_ref().unwrap().clone();
+        let mut source = source.borrow_mut();
+        source
+            .frames
+            .push_back(serde_json::json!([action, [pointer_id, x, 0.0]]));
+        if let Some(waker) = source.waker.take() {
+            waker.wake();
+        }
+    });
+}
+
+/// Routes the native slider listener's frame through the mounted numeric channel.
+fn slider_source_frame(action: &str) {
+    SLIDER_SOURCE.with(|token| {
+        if let Some(token) = *token.borrow() {
+            numeric_slider_frame(token, action);
+        }
+    });
+}
+
+/// Delivers one capture-phase frame to the selected mounted numeric channel.
+fn numeric_slider_frame(token: usize, action: &str) {
+    SOURCES.with(|sources| {
+        if let Some(source) = sources.borrow().get(&token)
+            && !source.borrow().closed
+        {
+            source.borrow_mut().push(action, "");
+        }
+    });
+}
+
+/// Links the slider-only fixtures' native inputs, handles, and upstream targets.
+///
+/// - Complexity: O(renderer mutations) time and space.
+fn index_slider_targets(mutations: &dioxus::core::Mutations) {
+    let tokens: Vec<usize> = mutations
+        .edits
+        .iter()
+        .filter_map(|mutation| match mutation {
+            Mutation::SetAttribute {
+                name: "data-adam-number-source",
+                value: dioxus::core::AttributeValue::Text(token),
+                ..
+            } => Some(token.parse().unwrap()),
+            _ => None,
+        })
+        .collect();
+    if !tokens.is_empty() {
+        SLIDER_TOKENS.with(|previous| *previous.borrow_mut() = tokens);
+        SLIDER_TARGETS.with(|targets| targets.borrow_mut().clear());
+    }
+    for attribute in ["data-adam-slider-handle", "aria-valuenow", "resize"] {
+        let targets = mutations
+            .edits
+            .iter()
+            .filter_map(|mutation| match mutation {
+                Mutation::SetAttribute { name, id, .. } if *name == attribute => Some(*id),
+                Mutation::NewEventListener { name, id }
+                    if name == "resize" && attribute == "resize" =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            });
+        SLIDER_TOKENS.with(|tokens| {
+            SLIDER_TARGETS.with(|indexed| {
+                indexed
+                    .borrow_mut()
+                    .extend(targets.zip(tokens.borrow().iter().copied()))
+            });
+        });
+    }
+}
+
+/// Mounts the first upstream slider's geometry and returns its group and thumb.
+fn mount_slider(dom: &VirtualDom, mutations: &dioxus::core::Mutations) -> (ElementId, ElementId) {
+    index_slider_targets(mutations);
+    if let Some(token) = mutations.edits.iter().find_map(|mutation| match mutation {
+        Mutation::SetAttribute {
+            name: "data-adam-number-source",
+            value: dioxus::core::AttributeValue::Text(token),
+            ..
+        } => Some(token.parse().unwrap()),
+        _ => None,
+    }) {
+        SLIDER_SOURCE.with(|source| *source.borrow_mut() = Some(token));
+    }
+    let group = mutations
+        .edits
+        .iter()
+        .find_map(|m| match m {
+            Mutation::NewEventListener { name, id } if name == "resize" => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    let thumb = mutations
+        .edits
+        .iter()
+        .find_map(|m| match m {
+            Mutation::SetAttribute {
+                name: "aria-valuenow",
+                id,
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    dioxus_html::set_event_converter(Box::new(SliderEventConverter));
+    dom.runtime().handle_event(
+        "mounted",
+        Event::new(
+            Rc::new(dioxus_html::PlatformEventData::new(Box::new(()))),
+            false,
+        ),
+        group,
+    );
+    (group, thumb)
+}
+
+/// Cancels actual pointer-driven values without committing rollback echoes or losing redo.
+#[tokio::test]
+async fn mounted_slider_pointer_escape_retires_drag_and_preserves_redo() {
+    use crate::binding::ModelChange;
+    let observed = Rc::new(RefCell::new(Observed::default()));
+    let mut dom = VirtualDom::new(overlapping_slider_host);
+    dom.provide_root_context(observed.clone());
+    dom.provide_root_context(Rc::new(NodeDocument::default()) as Rc<dyn Document>);
+    let mutations = dom.rebuild_to_vec();
+    let (mut group, mut thumb) = mount_slider(&dom, &mutations);
+    let wrapper = mutations
+        .edits
+        .iter()
+        .find_map(|m| match m {
+            Mutation::SetAttribute {
+                name: "data-adam-slider-handle",
+                id,
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    settle(&mut dom).await;
+    let sheet = observed.borrow().sheet.unwrap();
+    pointer_at(&dom, group, "pointerdown", 20.0);
+    settle(&mut dom).await;
+    pointer_frame("move", 65.0);
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "65");
+    assert!(!sheet.can_undo().unwrap());
+    pointer_frame("up", 65.0);
+    settle(&mut dom).await;
+    assert!(sheet.undo().unwrap());
+    let mutations = dom.render_immediate_to_vec();
+    if mutations
+        .edits
+        .iter()
+        .any(|m| matches!(m, Mutation::NewEventListener { name, .. } if name == "resize"))
+    {
+        (group, thumb) = mount_slider(&dom, &mutations);
+    }
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+    assert!(!sheet.can_undo().unwrap());
+    assert!(sheet.can_redo().unwrap());
+    pointer_at(&dom, group, "pointerdown", 20.0);
+    settle(&mut dom).await;
+    pointer_frame("move", 45.0);
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "45");
+    assert!(!sheet.can_undo().unwrap());
+    assert!(sheet.can_redo().unwrap());
+    slider_key(&dom, thumb, "keydown", Key::Escape);
+    settle(&mut dom).await;
+    slider_key(&dom, wrapper, "keyup", Key::Escape);
+    settle(&mut dom).await;
+    assert_eq!(
+        sheet.cell("x").view().unwrap().text,
+        "1",
+        "Escape reopened the preview"
+    );
+    assert!(!sheet.can_undo().unwrap());
+    assert!(sheet.can_redo().unwrap());
+    pointer_frame("move", 80.0);
+    settle(&mut dom).await;
+    pointer_frame("up", 80.0);
+    pointer(&dom, wrapper, "pointerup");
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+    assert!(!sheet.can_undo().unwrap());
+    assert!(sheet.can_redo().unwrap());
+    assert!(matches!(
+        observed.borrow().changes.last(),
+        Some(ModelChange::GestureCancelled)
+    ));
+    assert!(sheet.redo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "65");
+    let mutations = dom.render_immediate_to_vec();
+    let (_, thumb) = mount_slider(&dom, &mutations);
+    settle(&mut dom).await;
+    for expected in ["66", "67"] {
+        slider_key(&dom, thumb, "keydown", Key::ArrowUp);
+        settle(&mut dom).await;
+        assert_eq!(sheet.cell("x").view().unwrap().text, expected);
+    }
+    slider_key(&dom, thumb, "keyup", Key::ArrowUp);
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "67");
+    assert!(sheet.undo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "65");
+}
+
+/// Commits a released track click after its real upstream geometry future completes.
+#[tokio::test]
+async fn mounted_slider_release_before_geometry_commits_without_stranding_preview() {
+    use crate::binding::{CellEdit, ModelChange, UpdateOrigin};
+    let gate = Rc::new(RefCell::new(Gate::default()));
+    SLIDER_GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(gate.clone()));
+    let observed = Rc::new(RefCell::new(Observed::default()));
+    let mut dom = VirtualDom::new(overlapping_slider_host);
+    dom.provide_root_context(observed.clone());
+    dom.provide_root_context(Rc::new(NodeDocument::default()) as Rc<dyn Document>);
+    let mutations = dom.rebuild_to_vec();
+    let (group, _) = mount_slider(&dom, &mutations);
+    settle(&mut dom).await;
+    let sheet = observed.borrow().sheet.unwrap();
+    sheet.start_recording("delay/v1".into(), &["x"]).unwrap();
+    gate.borrow_mut().held = true;
+    pointer_at(&dom, group, "pointerdown", 65.0);
+    settle(&mut dom).await;
+    assert!(
+        !gate.borrow().wakers.is_empty(),
+        "geometry did not genuinely suspend"
+    );
+    pointer_frame("up", 65.0);
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+    assert!(!sheet.can_undo().unwrap());
+    gate.borrow_mut().release();
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "65");
+    assert!(
+        sheet.can_undo().unwrap(),
+        "released click was left as a preview"
+    );
+    assert_eq!(sheet.last_recording().unwrap().values[0].canonical, "65");
+    {
+        let events = observed.borrow();
+        let commits: Vec<_> = events
+            .changes
+            .iter()
+            .filter_map(|change| match change {
+                ModelChange::Committed { transactions, .. } => Some(transactions),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].len(), 1);
+        assert_eq!(commits[0][0][0].canonical, "65");
+    }
+    pointer_at(&dom, group, "pointerdown", 10.0);
+    settle(&mut dom).await;
+    pointer_frame("up", 10.0);
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "10");
+    assert!(sheet.undo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "65");
+    sheet.apply(
+        &[CellEdit {
+            key: "y".into(),
+            canonical: "9".into(),
+        }],
+        UpdateOrigin::User,
+    );
+    assert_eq!(
+        sheet.cell("y").view().unwrap().text,
+        "9",
+        "unrelated edit was blocked"
+    );
+    assert!(sheet.undo().unwrap());
+    assert_eq!(sheet.cell("y").view().unwrap().text, "2");
+    assert!(sheet.undo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+    assert!(sheet.redo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "65");
+    assert!(sheet.redo().unwrap());
+    assert_eq!(sheet.cell("y").view().unwrap().text, "9");
+    drop(dom);
+    SLIDER_GEOMETRY.with(|geometry| geometry.borrow_mut().take());
+}
+
+/// Retires pending initial geometry on Escape and host reset without consuming redo.
+#[tokio::test]
+async fn mounted_slider_pending_geometry_cancel_and_reset_preserve_redo() {
+    for escape in [true, false] {
+        let gate = Rc::new(RefCell::new(Gate::default()));
+        SLIDER_GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(gate.clone()));
+        let observed = Rc::new(RefCell::new(Observed::default()));
+        let mut dom = VirtualDom::new(overlapping_slider_host);
+        dom.provide_root_context(observed.clone());
+        dom.provide_root_context(Rc::new(NodeDocument::default()) as Rc<dyn Document>);
+        let mutations = dom.rebuild_to_vec();
+        let (group, thumb) = mount_slider(&dom, &mutations);
+        settle(&mut dom).await;
+        let sheet = observed.borrow().sheet.unwrap();
+        sheet.cell("x").submit("30".into());
+        assert!(sheet.undo().unwrap());
+        let mutations = dom.render_immediate_to_vec();
+        let (group, thumb) = if mutations.edits.iter().any(|m| {
+            matches!(m,
+            Mutation::NewEventListener { name, .. } if name == "resize")
+        }) {
+            mount_slider(&dom, &mutations)
+        } else {
+            (group, thumb)
+        };
+        settle(&mut dom).await;
+        gate.borrow_mut().held = true;
+        pointer_at(&dom, group, "pointerdown", 65.0);
+        settle(&mut dom).await;
+        assert!(!gate.borrow().wakers.is_empty());
+        if escape {
+            slider_key(&dom, thumb, "keydown", Key::Escape);
+        } else {
+            assert!(!sheet.undo().unwrap());
+        }
+        settle(&mut dom).await;
+        gate.borrow_mut().release();
+        settle(&mut dom).await;
+        pointer_frame("up", 65.0);
+        settle(&mut dom).await;
+        assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+        assert!(!sheet.can_undo().unwrap());
+        assert!(sheet.can_redo().unwrap());
+        assert!(sheet.redo().unwrap());
+        assert_eq!(sheet.cell("x").view().unwrap().text, "30");
+        drop(dom);
+        SLIDER_GEOMETRY.with(|geometry| geometry.borrow_mut().take());
+    }
+}
+
+/// Keeps a rejected slider's resumed geometry out of a still-active owner's preview.
+#[tokio::test]
+async fn mounted_rejected_slider_geometry_cannot_contaminate_active_owner() {
+    rejected_slider_geometry(false).await;
+}
+
+/// Keeps a rejected slider's resumed geometry out of history after its owner commits.
+#[tokio::test]
+async fn mounted_rejected_slider_geometry_cannot_commit_after_owner_finishes() {
+    rejected_slider_geometry(true).await;
+}
+
+/// Exercises a rejected nonprimary pointer whose real upstream geometry outlives release.
+async fn rejected_slider_geometry(finish_owner: bool) {
+    use crate::binding::{BindingError, HostOutcome, HostRejection, ModelChange};
+    let gate = Rc::new(RefCell::new(Gate::default()));
+    SLIDER_GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(gate.clone()));
+    let observed = Rc::new(RefCell::new(Observed::default()));
+    let mut dom = VirtualDom::new(overlapping_slider_host);
+    dom.provide_root_context(observed.clone());
+    dom.provide_root_context(Rc::new(NodeDocument::default()) as Rc<dyn Document>);
+    let mutations = dom.rebuild_to_vec();
+    mount_slider(&dom, &mutations);
+    let groups: Vec<_> = mutations
+        .edits
+        .iter()
+        .filter_map(|mutation| match mutation {
+            Mutation::NewEventListener { name, id } if name == "resize" => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let tokens = SLIDER_TOKENS.with(|tokens| [tokens.borrow()[0], tokens.borrow()[1]]);
+    dioxus_html::set_event_converter(Box::new(SliderEventConverter));
+    dom.runtime().handle_event(
+        "mounted",
+        Event::new(
+            Rc::new(dioxus_html::PlatformEventData::new(Box::new(()))),
+            false,
+        ),
+        groups[1],
+    );
+    settle(&mut dom).await;
+    let sheet = observed.borrow().sheet.unwrap();
+    sheet
+        .start_recording("rejected-delay/v1".into(), &["x"])
+        .unwrap();
+    pointer_at(&dom, groups[0], "pointerdown", 20.0);
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "20");
+    assert!(!sheet.can_undo().unwrap());
+    gate.borrow_mut().held = true;
+    // Native capture and renderer geometry use independent asynchronous transports.
+    // Deliver admission after the upstream task has genuinely suspended.
+    pointer_event_at_id(&dom, groups[1], "pointerdown", 65.0, 2);
+    settle(&mut dom).await;
+    assert!(
+        !gate.borrow().wakers.is_empty(),
+        "rejected slider geometry did not suspend"
+    );
+    numeric_slider_frame(tokens[1], "gesture_begin");
+    settle(&mut dom).await;
+    assert!(
+        observed.borrow().outcomes.iter().any(|outcome| matches!(
+            outcome,
+            HostOutcome::Rejected(HostRejection::Binding(BindingError::GestureInProgress))
+        )),
+        "second slider wasn't rejected: {:?}",
+        observed.borrow().outcomes
+    );
+    pointer_transport_frame("up", 65.0, 2);
+    numeric_slider_frame(tokens[1], "gesture_commit");
+    settle(&mut dom).await;
+    if finish_owner {
+        pointer_transport_frame("up", 20.0, 1);
+        numeric_slider_frame(tokens[0], "gesture_commit");
+        settle(&mut dom).await;
+    }
+    let changes_before = observed.borrow().changes.len();
+    gate.borrow_mut().release();
+    settle(&mut dom).await;
+    assert_eq!(
+        sheet.cell("x").view().unwrap().text,
+        "20",
+        "rejected delayed value overwrote its admitted owner"
+    );
+    assert_eq!(
+        observed.borrow().changes.len(),
+        changes_before,
+        "rejected completion notified the host"
+    );
+    if !finish_owner {
+        assert!(!sheet.can_undo().unwrap());
+        assert!(sheet.last_recording().is_none());
+        pointer_transport_frame("up", 20.0, 1);
+        numeric_slider_frame(tokens[0], "gesture_commit");
+        settle(&mut dom).await;
+    }
+    {
+        let events = observed.borrow();
+        let commits: Vec<_> = events
+            .changes
+            .iter()
+            .filter_map(|change| match change {
+                ModelChange::Committed { transactions, .. } => Some(transactions),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(commits.len(), 1);
+        assert!(!commits[0].is_empty());
+        assert!(
+            commits[0]
+                .iter()
+                .flatten()
+                .all(|edit| edit.key == "x" && edit.canonical == "20")
+        );
+    }
+    assert_eq!(sheet.last_recording().unwrap().values[0].canonical, "20");
+    numeric_slider_frame(tokens[1], "gesture_begin");
+    numeric_slider_frame(tokens[1], "up");
+    numeric_slider_frame(tokens[1], "gesture_commit");
+    settle(&mut dom).await;
+    assert_eq!(
+        sheet.cell("x").view().unwrap().text,
+        "21",
+        "rejection poisoned the next admitted interaction"
+    );
+    assert_eq!(sheet.last_recording().unwrap().values[0].canonical, "21");
+    assert!(sheet.undo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "20");
+    assert!(sheet.undo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+    assert!(!sheet.can_undo().unwrap());
+    assert!(sheet.redo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "20");
+    assert!(sheet.redo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "21");
+    drop(dom);
+    SLIDER_GEOMETRY.with(|geometry| geometry.borrow_mut().take());
+}
+
+/// Cancels admission and reports a failed slider aspiration transport without blocking other cells.
+#[tokio::test]
+async fn mounted_slider_value_transport_failure_cancels_admission() {
+    use crate::binding::{CellEdit, HostOutcome, HostRejection, ModelChange, UpdateOrigin};
+    let observed = Rc::new(RefCell::new(Observed::default()));
+    let mut dom = VirtualDom::new(overlapping_slider_host);
+    dom.provide_root_context(observed.clone());
+    dom.provide_root_context(Rc::new(NodeDocument::default()) as Rc<dyn Document>);
+    let mutations = dom.rebuild_to_vec();
+    let (group, _) = mount_slider(&dom, &mutations);
+    settle(&mut dom).await;
+    let sheet = observed.borrow().sheet.unwrap();
+    SLIDER_SOURCE.with(|token| {
+        SOURCES.with(|sources| {
+            sources.borrow()[&token.borrow().unwrap()]
+                .borrow_mut()
+                .fail_send = true;
+        });
+    });
+    pointer_at(&dom, group, "pointerdown", 65.0);
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+    assert!(!sheet.can_undo().unwrap());
+    assert!(observed.borrow().outcomes.iter().any(|outcome| matches!(
+        outcome,
+        HostOutcome::Rejected(HostRejection::Input(InputError::EventSource(_)))
+    )));
+    assert!(
+        observed
+            .borrow()
+            .changes
+            .iter()
+            .any(|change| matches!(change, ModelChange::GestureCancelled))
+    );
+    sheet.apply(
+        &[CellEdit {
+            key: "y".into(),
+            canonical: "9".into(),
+        }],
+        UpdateOrigin::User,
+    );
+    assert_eq!(sheet.cell("y").view().unwrap().text, "9");
+}
+
+/// Steps a deferred draft once per key and never resubmits old text on blur.
+#[tokio::test]
+async fn mounted_dirty_commit_draft_steps_then_blurs_or_cancels() {
+    let observed = Rc::new(RefCell::new(Observed::default()));
+    let mut dom = VirtualDom::new(bound_host);
+    dom.provide_root_context(observed.clone());
+    dom.provide_root_context(Rc::new(NodeDocument::default()) as Rc<dyn Document>);
+    let id = dom
+        .rebuild_to_vec()
+        .edits
+        .into_iter()
+        .find_map(|mutation| match mutation {
+            Mutation::SetAttribute {
+                name: "data-adam-number-source",
+                value: dioxus::core::AttributeValue::Text(token),
+                ..
+            } => Some(ElementId(token.parse().unwrap())),
+            _ => None,
+        })
+        .unwrap();
+    settle(&mut dom).await;
+    let sheet = observed.borrow().sheet.unwrap();
+    focus(&mut dom, id, "focus");
+    input(&mut dom, id, "50");
+    focus(&mut dom, id, "gesture_begin");
+    for expected in ["51", "52"] {
+        focus(&mut dom, id, "up");
+        settle(&mut dom).await;
+        assert_eq!(sheet.cell("x").view().unwrap().text, expected);
+    }
+    focus(&mut dom, id, "gesture_commit");
+    focus(&mut dom, id, "blur");
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "52");
+    assert_display(id, "52.00");
+    assert!(sheet.undo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+    assert!(!sheet.can_undo().unwrap());
+    settle(&mut dom).await;
+    focus(&mut dom, id, "focus");
+    input(&mut dom, id, "70");
+    focus(&mut dom, id, "gesture_begin");
+    focus(&mut dom, id, "up");
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "71");
+    focus(&mut dom, id, "escape");
+    focus(&mut dom, id, "gesture_commit");
+    focus(&mut dom, id, "blur");
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+    assert!(!sheet.can_undo().unwrap());
+    assert!(sheet.redo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "52");
+}
+
+/// Mounts two separately owned sliders for the same history-enabled cell.
+fn overlapping_slider_host() -> Element {
+    use crate::binding::*;
+    let observed: Rc<RefCell<Observed>> = consume_context();
+    let events = observed.clone();
+    let sheet = use_sheet(
+        Rc::new(|| {
+            crate::build_sheet(
+                "sheet s { cell x: f64 = 1.0 filter 0.0..=100.0; cell y: f64 = 2.0; }",
+                "overlap.adm2",
+            )
+        }),
+        SheetOptions { history: true },
+        EventHandler::new(move |event: SheetEvent| {
+            let mut observed = events.borrow_mut();
+            observed.outcomes.push(event.outcome);
+            if let Some(change) = event.change {
+                observed.changes.push(change);
+            }
+        }),
+    )
+    .unwrap();
+    observed.borrow_mut().sheet = Some(sheet);
+    rsx! { Theme {
+        crate::binding::EditSlider { bind: sheet.cell("x"), label: "A" }
+        crate::binding::EditSlider { bind: sheet.cell("x"), label: "B" }
+    } }
+}
+
+/// Captures slider arrows natively and dispatches other keys to the upstream slider.
+fn slider_key(dom: &VirtualDom, id: ElementId, name: &'static str, key: Key) {
+    use dioxus_html::{Code, Location, Modifiers};
+    if let Some(token) = SLIDER_TARGETS.with(|targets| targets.borrow().get(&id).copied()) {
+        if matches!(
+            key,
+            Key::ArrowUp | Key::ArrowRight | Key::ArrowDown | Key::ArrowLeft
+        ) {
+            if name == "keydown" {
+                numeric_slider_frame(token, "gesture_begin");
+                numeric_slider_frame(
+                    token,
+                    if matches!(key, Key::ArrowUp | Key::ArrowRight) {
+                        "up"
+                    } else {
+                        "down"
+                    },
+                );
+            } else if name == "keyup" {
+                numeric_slider_frame(token, "gesture_commit");
+            }
+            return;
+        }
+        if name == "keydown" && key == Key::Escape {
+            numeric_slider_frame(token, "escape");
+        }
+    }
+    dioxus_html::set_event_converter(Box::new(dioxus_html::SerializedHtmlEventConverter));
+    let data = dioxus_html::SerializedKeyboardData::new(
+        key,
+        Code::Unidentified,
+        Location::Standard,
+        false,
+        Modifiers::empty(),
+        false,
+    );
+    dom.runtime().handle_event(
+        name,
+        Event::new(
+            Rc::new(dioxus_html::PlatformEventData::new(Box::new(data))),
+            true,
+        )
+        .into_any(),
+        id,
+    );
+}
+
+/// Rejects a second slider's values and terminals without finishing the admitted gesture.
+#[tokio::test]
+async fn mounted_same_key_slider_overlap_cannot_preview_or_finish_owner_gesture() {
+    use crate::binding::{BindingError, CellEdit, HostOutcome, HostRejection, ModelChange};
+    for terminal in ["pointerup", "pointercancel", "escape"] {
+        let observed = Rc::new(RefCell::new(Observed::default()));
+        let mut dom = VirtualDom::new(overlapping_slider_host);
+        dom.provide_root_context(observed.clone());
+        dom.provide_root_context(Rc::new(NodeDocument::default()) as Rc<dyn Document>);
+        let mutations = dom.rebuild_to_vec();
+        index_slider_targets(&mutations);
+        let wrappers: Vec<_> = mutations
+            .edits
+            .iter()
+            .filter_map(|m| match m {
+                Mutation::SetAttribute {
+                    name: "data-adam-slider-handle",
+                    id,
+                    ..
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let mut sliders: Vec<_> = mutations
+            .edits
+            .iter()
+            .filter_map(|m| match m {
+                Mutation::SetAttribute {
+                    name: "aria-valuenow",
+                    id,
+                    ..
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(wrappers.len(), 2);
+        assert_eq!(sliders.len(), 2);
+        settle(&mut dom).await;
+        let sheet = observed.borrow().sheet.unwrap();
+        sheet.start_recording("s/v1".into(), &["x"]).unwrap();
+        observed.borrow_mut().changes.clear();
+        observed.borrow_mut().outcomes.clear();
+        pointer(&dom, wrappers[0], "pointerdown");
+        slider_key(&dom, sliders[0], "keydown", Key::ArrowUp);
+        settle(&mut dom).await;
+        assert_eq!(sheet.cell("x").view().unwrap().text, "2");
+        assert!(!sheet.can_undo().unwrap());
+        assert!(sheet.last_recording().is_none());
+        pointer(&dom, wrappers[1], "pointerdown");
+        slider_key(&dom, sliders[1], "keydown", Key::ArrowUp);
+        settle(&mut dom).await;
+        assert_eq!(
+            sheet.cell("x").view().unwrap().text,
+            "2",
+            "rejected B changed A"
+        );
+        assert!(matches!(
+            observed.borrow().outcomes.last(),
+            Some(HostOutcome::Rejected(HostRejection::Binding(
+                BindingError::GestureInProgress
+            )))
+        ));
+        if terminal == "escape" {
+            slider_key(&dom, wrappers[1], "keydown", Key::Escape);
+        } else {
+            pointer(&dom, wrappers[1], terminal);
+        }
+        settle(&mut dom).await;
+        assert_eq!(sheet.cell("x").view().unwrap().text, "2");
+        assert!(!sheet.can_undo().unwrap(), "B terminated A");
+        slider_key(&dom, sliders[0], "keydown", Key::ArrowUp);
+        settle(&mut dom).await;
+        assert_eq!(sheet.cell("x").view().unwrap().text, "3");
+        pointer(&dom, wrappers[0], "pointerup");
+        pointer(&dom, wrappers[0], "lostpointercapture");
+        settle(&mut dom).await;
+        let expected = vec![
+            vec![CellEdit {
+                key: "x".into(),
+                canonical: "2".into(),
+            }],
+            vec![CellEdit {
+                key: "x".into(),
+                canonical: "3".into(),
+            }],
+        ];
+        assert!(matches!(observed.borrow().changes.as_slice(), [
+            ModelChange::Preview, ModelChange::Preview,
+            ModelChange::Committed { transactions, .. }
+        ] if transactions == &expected));
+        assert!(matches!(
+            observed.borrow().outcomes.as_slice(),
+            [
+                HostOutcome::Accepted,
+                HostOutcome::Rejected(HostRejection::Binding(BindingError::GestureInProgress)),
+                HostOutcome::Accepted,
+                HostOutcome::Accepted
+            ]
+        ));
+        assert!(sheet.last_recording().is_some());
+        assert!(sheet.undo().unwrap());
+        let mutations = dom.render_immediate_to_vec();
+        index_slider_targets(&mutations);
+        sliders = mutations
+            .edits
+            .iter()
+            .filter_map(|m| match m {
+                Mutation::SetAttribute {
+                    name: "aria-valuenow",
+                    id,
+                    ..
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sliders.len(), 2);
+        settle(&mut dom).await;
+        assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+        assert!(!sheet.can_undo().unwrap());
+        assert!(sheet.can_redo().unwrap());
+        pointer(&dom, wrappers[1], "pointerdown");
+        slider_key(&dom, sliders[1], "keydown", Key::ArrowUp);
+        settle(&mut dom).await;
+        assert_eq!(sheet.cell("x").view().unwrap().text, "2");
+        pointer(&dom, wrappers[1], "pointercancel");
+        settle(&mut dom).await;
+        assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+        assert!(sheet.can_redo().unwrap());
+        assert!(matches!(
+            observed.borrow().changes.last(),
+            Some(ModelChange::GestureCancelled)
+        ));
+        assert!(sheet.redo().unwrap());
+        assert_eq!(sheet.cell("x").view().unwrap().text, "3");
+    }
+}
+
+/// Verifies mounted slider pointer release and cancellation produce balanced boundaries.
+#[tokio::test]
+async fn mounted_slider_pointer_boundaries_commit_or_cancel_once() {
+    let (mut dom, observed, _) = mount_config(
+        false,
+        NumberKind::F64,
+        true,
+        Rc::new(NodeDocument::default()),
+    );
+    settle(&mut dom).await;
+    let mut controls = observed.borrow().controls.unwrap();
+    controls.range.set(Some(NumericRange {
+        min: "0".into(),
+        max: "100".into(),
+    }));
+    let mutations = dom.render_immediate_to_vec();
+    index_slider_targets(&mutations);
+    let id = mutations
+        .edits
+        .into_iter()
+        .find_map(|mutation| match mutation {
+            Mutation::SetAttribute {
+                name: "data-adam-slider-handle",
+                id,
+                ..
+            } => Some(id),
+            _ => None,
+        })
+        .unwrap();
+    pointer(&dom, id, "pointerdown");
+    pointer(&dom, id, "pointerup");
+    pointer(&dom, id, "lostpointercapture");
+    pointer(&dom, id, "pointerdown");
+    pointer(&dom, id, "pointercancel");
+    pointer(&dom, id, "pointerup");
+    settle(&mut dom).await;
+    assert_eq!(
+        observed.borrow().gestures,
+        vec![
+            GesturePhase::Begin,
+            GesturePhase::Commit,
+            GesturePhase::Begin,
+            GesturePhase::Cancel
+        ]
+    );
+    pointer(&dom, id, "pointerdown");
+    controls.disabled.set(true);
+    settle(&mut dom).await;
+    assert_eq!(
+        observed.borrow().gestures.last(),
+        Some(&GesturePhase::Cancel)
+    );
+    let before = observed.borrow().gestures.len();
+    pointer(&dom, id, "pointerup");
+    assert_eq!(observed.borrow().gestures.len(), before);
+    controls.disabled.set(false);
+    settle(&mut dom).await;
+    pointer(&dom, id, "pointerdown");
+    drop(dom);
+    assert_eq!(
+        observed.borrow().gestures.last(),
+        Some(&GesturePhase::Cancel)
+    );
 }
 
 /// Renders an editor with live controlled state and independently observable callbacks.
@@ -359,6 +1516,9 @@ fn host((optional, kind, slider): (bool, NumberKind, bool)) -> Element {
     let invalid = use_signal(|| false);
     let range = use_signal(|| None::<NumericRange>);
     let locale = use_signal(|| Some("en-US".to_string()));
+    let policy = use_signal(CommitPolicy::default);
+    let fraction_digits = use_signal(|| None);
+    let reset_revision = use_signal(|| 0);
     let observed: Rc<RefCell<Observed>> = consume_context();
     observed.borrow_mut().controls = Some(Controls {
         value,
@@ -367,14 +1527,20 @@ fn host((optional, kind, slider): (bool, NumberKind, bool)) -> Element {
         invalid,
         range,
         locale,
+        policy,
+        fraction_digits,
+        reset_revision,
     });
     let errors = observed.clone();
+    let gestures = observed.clone();
     rsx! {
         Theme {
             if slider {
                 NumericSlider {
                     id: "amount", label: "Amount", value, kind, range, step: "1",
                     disabled, readonly, invalid, locale: locale(), optional,
+                    commit_policy: policy(), fraction_digits: fraction_digits(), reset_revision: reset_revision(),
+                    on_gesture: move |phase| gestures.borrow_mut().gestures.push(phase),
                     on_value: move |v| observed.borrow_mut().writes.push(v),
                     on_error: move |e| errors.borrow_mut().errors.push(e),
                 }
@@ -385,12 +1551,122 @@ fn host((optional, kind, slider): (bool, NumberKind, bool)) -> Element {
                 range,
                 step: "1", disabled, readonly, invalid,
                 locale: locale(), optional,
+                commit_policy: policy(), fraction_digits: fraction_digits(), reset_revision: reset_revision(),
+                on_gesture: move |phase| gestures.borrow_mut().gestures.push(phase),
                 on_value: move |v| observed.borrow_mut().writes.push(v),
                 on_error: move |e| errors.borrow_mut().errors.push(e),
             }
             }
         }
     }
+}
+
+/// Exercises commit policy, rounded display, Escape, and reset through mounted receivers.
+#[tokio::test]
+async fn mounted_committed_drafts_submit_once_and_reset_without_resurrection() {
+    let gate = Rc::new(RefCell::new(Gate::default()));
+    let document = Rc::new(NodeDocument {
+        owner: Default::default(),
+        gate: Some(gate.clone()),
+    });
+    let (mut dom, observed, id) = mount_config(false, NumberKind::F64, false, document);
+    let mut controls = observed.borrow().controls.unwrap();
+    controls.policy.set(CommitPolicy::OnCommit);
+    controls.fraction_digits.set(Some(2));
+    controls.value.set(Some("386.6666666666667".into()));
+    settle(&mut dom).await;
+    assert_display(id, "386.67");
+    focus(&mut dom, id, "focus");
+    focus(&mut dom, id, "commit");
+    assert!(observed.borrow().writes.is_empty());
+    input(&mut dom, id, "123");
+    assert!(observed.borrow().writes.is_empty());
+    focus(&mut dom, id, "commit");
+    focus(&mut dom, id, "blur");
+    assert_eq!(observed.borrow().writes, vec![Some("123".into())]);
+    focus(&mut dom, id, "focus");
+    input(&mut dom, id, "-");
+    focus(&mut dom, id, "blur");
+    assert!(!observed.borrow().errors.is_empty());
+    assert_eq!(observed.borrow().writes.len(), 1);
+    focus(&mut dom, id, "focus");
+    input(&mut dom, id, "50");
+    focus(&mut dom, id, "escape");
+    focus(&mut dom, id, "blur");
+    assert_eq!(observed.borrow().writes.len(), 1);
+    gate.borrow_mut().held = true;
+    controls.value.set(Some("25".into()));
+    settle(&mut dom).await;
+    assert!(!gate.borrow().wakers.is_empty());
+    focus(&mut dom, id, "focus");
+    input(&mut dom, id, "777");
+    controls.value.set(Some("8".into()));
+    controls.reset_revision.set(1);
+    settle(&mut dom).await;
+    gate.borrow_mut().release();
+    settle(&mut dom).await;
+    assert_display(id, "8.00");
+    focus(&mut dom, id, "blur");
+    assert_eq!(observed.borrow().writes.len(), 1);
+}
+
+/// Defers optional composition clearing and retains explicit formatter support errors.
+#[tokio::test]
+async fn mounted_optional_commit_waits_for_composition_and_reports_invalid_precision() {
+    let (mut dom, observed, id) = mount(true);
+    let mut controls = observed.borrow().controls.unwrap();
+    controls.policy.set(CommitPolicy::OnCommit);
+    settle(&mut dom).await;
+    focus(&mut dom, id, "focus");
+    composition(&mut dom, id, "compositionstart");
+    input(&mut dom, id, "");
+    focus(&mut dom, id, "commit");
+    assert!(observed.borrow().writes.is_empty());
+    composition(&mut dom, id, "compositionend");
+    assert!(observed.borrow().writes.is_empty());
+    focus(&mut dom, id, "commit");
+    focus(&mut dom, id, "blur");
+    assert_eq!(observed.borrow().writes, vec![None]);
+    controls.fraction_digits.set(Some(255));
+    settle(&mut dom).await;
+    assert!(
+        observed
+            .borrow()
+            .errors
+            .iter()
+            .any(|error| matches!(error, InputError::Locale(_)))
+    );
+    assert_eq!(observed.borrow().writes, vec![None]);
+    controls.fraction_digits.set(Some(2));
+    settle(&mut dom).await;
+    assert_display(id, "12.00");
+}
+
+/// Rejects late replies from previous precision settings, even when the model value is unchanged.
+#[tokio::test]
+async fn mounted_fraction_digits_rejects_late_previous_options() {
+    let gate = Rc::new(RefCell::new(Gate {
+        held: true,
+        script_match: Some("\"minimumFractionDigits\":2".into()),
+        ..Default::default()
+    }));
+    let document = Rc::new(NodeDocument {
+        owner: Default::default(),
+        gate: Some(gate.clone()),
+    });
+    let (mut dom, observed, id) = mount_config(false, NumberKind::F64, false, document);
+    let mut controls = observed.borrow().controls.unwrap();
+    controls.value.set(Some("12.345".into()));
+    controls.fraction_digits.set(Some(2));
+    settle(&mut dom).await;
+    assert!(!gate.borrow().wakers.is_empty());
+    controls.fraction_digits.set(Some(3));
+    settle(&mut dom).await;
+    assert_display(id, "12.345");
+    gate.borrow_mut().release();
+    settle(&mut dom).await;
+    assert_display(id, "12.345");
+    assert!(observed.borrow().writes.is_empty());
 }
 
 /// Mounts a real editor and records its opaque native source identity.
@@ -415,6 +1691,7 @@ fn mount_config(
     dom.provide_root_context(observed.clone());
     dom.provide_root_context(document);
     let mutations = dom.rebuild_to_vec();
+    index_slider_targets(&mutations);
     let id = mutations
         .edits
         .into_iter()

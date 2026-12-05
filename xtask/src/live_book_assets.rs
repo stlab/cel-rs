@@ -163,17 +163,17 @@ fn prepare_live_assets(root: &Path, destination: &Path) -> Result<(), Box<dyn st
         .join("adam-lang-book")
         .join("book-src")
         .join("examples");
-    let begin_assets = root.join("begin").join("assets");
+    let graph_assets = root.join("adam-graph-ui").join("assets");
     let asset_names = ["graph.js", "graph.css", "d3.v7.min.js"];
     let inspector = root.join("adam-lang-book/book-src/theme/inspector.css");
     if !inspector.is_file() {
         return Err(format!("Required live asset missing: {}", inspector.display()).into());
     }
     for name in asset_names {
-        if !begin_assets.join(name).is_file() {
+        if !graph_assets.join(name).is_file() {
             return Err(format!(
                 "Required live asset missing: {}",
-                begin_assets.join(name).display()
+                graph_assets.join(name).display()
             )
             .into());
         }
@@ -211,7 +211,7 @@ fn prepare_live_assets(root: &Path, destination: &Path) -> Result<(), Box<dyn st
     );
 
     for name in asset_names {
-        let from = begin_assets.join(name);
+        let from = graph_assets.join(name);
         let to = destination.join(name);
         fs::copy(&from, &to)?;
         println!("Copied {} -> {}", from.display(), to.display());
@@ -245,7 +245,7 @@ mod tests {
         let examples = root.join("adam-lang-book/book-src/examples");
         write_example(&examples, "tutorial", "first_sheet", "sheet hello {}");
         write_example(&examples, "expressions", "no_standard_library", "excluded");
-        let assets = root.join("begin/assets");
+        let assets = root.join("adam-graph-ui/assets");
         fs::create_dir_all(&assets).unwrap();
         for name in ["graph.js", "graph.css", "d3.v7.min.js"] {
             fs::write(assets.join(name), name).unwrap();
@@ -315,6 +315,9 @@ mod tests {
         for missing in [
             "adam-lang-book/book-src/examples",
             "adam-lang-book/book-src/theme/inspector.css",
+            "adam-graph-ui/assets/graph.js",
+            "adam-graph-ui/assets/graph.css",
+            "adam-graph-ui/assets/d3.v7.min.js",
             "adam-lang-book-live/pkg",
         ] {
             let root = staging_fixture();
@@ -389,7 +392,7 @@ mod tests {
         let root = staging_fixture();
         let destination = root.join("output");
         prepare_live_assets(&root, &destination).unwrap();
-        fs::write(root.join("begin/assets/graph.js"), "updated graph").unwrap();
+        fs::write(root.join("adam-graph-ui/assets/graph.js"), "updated graph").unwrap();
         write_example(
             &root.join("adam-lang-book/book-src/examples"),
             "tutorial",

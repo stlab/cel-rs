@@ -1,0 +1,18 @@
+{
+  "name": "adam-graph-ui-js-tests",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Runs the graph renderer and channel tests with Vitest.",
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
+  "overrides": {
+    "vite": "7.3.6"
+  },
+  "scripts": {
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "vitest": "4.1.11"
+  }
+}

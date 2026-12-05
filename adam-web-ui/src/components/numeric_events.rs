@@ -142,6 +142,19 @@ impl SourceChannel {
             }))
             .map_err(|error| error.to_string())
     }
+
+    /// Orders a slider aspiration with native gesture boundaries in the current epoch.
+    ///
+    /// - Complexity: O(value bytes) serialization time and space.
+    /// # Errors
+    /// Returns the transport diagnostic when the aspiration cannot be delivered.
+    pub fn slider_value(&self, value: &str) -> Result<(), String> {
+        self.eval
+            .send(serde_json::json!({
+                "kind":"slider", "epoch":self.epoch.to_string(), "value":value
+            }))
+            .map_err(|error| error.to_string())
+    }
 }
 
 impl Drop for SourceChannel {

@@ -1,6 +1,6 @@
 //! Contracts for the graph's executable Adam view model.
 
-use adam_web_ui::graph::{ViewAction, ViewConstraints, ViewInput, ViewTransform};
+use adam_graph_ui::{ViewAction, ViewConstraints, ViewInput, ViewTransform};
 use cel_euclid::{Point2D, Rect, Size2D};
 
 /// Constructs bounds from an origin and nonnegative extents.

@@ -5,7 +5,7 @@
 //! [`ViewAction::Fit`] replaces the user's pan/zoom aspiration with the fit.
 //!
 //! ```
-//! use adam_web_ui::graph::{ViewAction, ViewConstraints, ViewInput};
+//! use adam_graph_ui::{ViewAction, ViewConstraints, ViewInput};
 //! use cel_euclid::{Point2D, Rect, Size2D};
 //! let mut model = ViewConstraints::new()?;
 //! let output = model.update(ViewInput {
@@ -14,7 +14,7 @@
 //!     action: ViewAction::Fit,
 //! })?;
 //! assert_eq!((output.view.x, output.view.y, output.view.k), (0.0, 50.0, 2.0));
-//! # Ok::<(), adam_web_ui::graph::GraphFailure>(())
+//! # Ok::<(), adam_graph_ui::GraphFailure>(())
 //! ```
 
 use adam_lang::{AdamParser, ParsedSheet, SheetDiagnostics};
@@ -24,7 +24,7 @@ use cel_euclid::{Rect, Size2D, Transform2D, Vector2D};
 use serde::{Deserialize, Serialize};
 
 use super::GraphFailure;
-use crate::{RuntimeFailure, build, labels::Renderer};
+use adam_web_ui::{Renderer, RuntimeFailure, build};
 /// Keeps thread-confined diagnostic owners in their original typed error.
 type Result<T> = std::result::Result<T, GraphFailure>;
 
@@ -39,7 +39,7 @@ const FILE_NAME: &str = "view_constraints.adm2";
 ///
 /// # Examples
 /// ```
-/// use adam_web_ui::graph::ViewTransform;
+/// use adam_graph_ui::ViewTransform;
 /// let view = ViewTransform { x: 0.0, y: 50.0, k: 2.0 };
 /// assert_eq!(view.k, 2.0);
 /// ```
@@ -57,7 +57,7 @@ pub struct ViewTransform {
 ///
 /// # Examples
 /// ```
-/// use adam_web_ui::graph::ViewAction;
+/// use adam_graph_ui::ViewAction;
 /// assert_eq!(serde_json::to_string(&ViewAction::Fit).unwrap(), r#"{"kind":"fit"}"#);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -81,7 +81,7 @@ pub enum ViewAction {
 ///
 /// # Examples
 /// ```
-/// use adam_web_ui::graph::{ViewAction, ViewInput};
+/// use adam_graph_ui::{ViewAction, ViewInput};
 /// use cel_euclid::{Rect, Size2D};
 /// let input = ViewInput {
 ///     bounds: Rect::default(),
@@ -106,7 +106,7 @@ pub struct ViewInput {
 ///
 /// # Examples
 /// ```
-/// # use adam_web_ui::graph::{ViewOutput, ViewTransform};
+/// # use adam_graph_ui::{ViewOutput, ViewTransform};
 /// let view = ViewTransform { x: 0.0, y: 50.0, k: 2.0 };
 /// let output = ViewOutput { view, fit: view, min_zoom: 2.0, max_zoom: 8.0 };
 /// assert!(output.min_zoom <= output.view.k && output.view.k <= output.max_zoom);
@@ -153,7 +153,7 @@ struct Cells {
 ///
 /// # Examples
 /// ```
-/// let model = adam_web_ui::graph::ViewConstraints::new();
+/// let model = adam_graph_ui::ViewConstraints::new();
 /// assert!(model.is_ok());
 /// ```
 pub struct ViewConstraints {
@@ -172,8 +172,8 @@ impl ViewConstraints {
     ///
     /// # Examples
     /// ```
-    /// let model = adam_web_ui::graph::ViewConstraints::new()?;
-    /// # Ok::<(), adam_web_ui::graph::GraphFailure>(())
+    /// let model = adam_graph_ui::ViewConstraints::new()?;
+    /// # Ok::<(), adam_graph_ui::GraphFailure>(())
     /// ```
     pub fn new() -> Result<Self> {
         Ok(Self {
@@ -223,8 +223,8 @@ impl ViewCandidate {
     ///
     /// # Examples
     /// ```
-    /// let mut model = adam_web_ui::graph::ViewConstraints::new()?;
-    /// # Ok::<(), adam_web_ui::graph::GraphFailure>(())
+    /// let mut model = adam_graph_ui::ViewConstraints::new()?;
+    /// # Ok::<(), adam_graph_ui::GraphFailure>(())
     /// ```
     pub fn new() -> Result<Self> {
         let mut parser = AdamParser::new(build::type_registry(), build::op_lookup());
@@ -277,7 +277,7 @@ impl ViewCandidate {
     ///
     /// # Examples
     /// ```
-    /// # use adam_web_ui::graph::{ViewAction, ViewConstraints, ViewInput};
+    /// # use adam_graph_ui::{ViewAction, ViewConstraints, ViewInput};
     /// # use cel_euclid::{Rect, Size2D};
     /// let mut model = ViewConstraints::new()?;
     /// let output = model.update(ViewInput {
@@ -286,7 +286,7 @@ impl ViewCandidate {
     ///     action: ViewAction::Fit,
     /// })?;
     /// assert_eq!(output.view.k, 300.0);
-    /// # Ok::<(), adam_web_ui::graph::GraphFailure>(())
+    /// # Ok::<(), adam_graph_ui::GraphFailure>(())
     /// ```
     pub fn update(&mut self, input: ViewInput) -> Result<ViewOutput> {
         self.write(self.cells.bounds, input.bounds)?;

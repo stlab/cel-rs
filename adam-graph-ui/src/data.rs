@@ -1,7 +1,7 @@
 //! Serialization bridge from [`adam_rs::Sheet`] to D3-ready JSON, for `GraphView`.
 
-use crate::labels::Labels;
 use adam_rs::{CellId, ConditionalId, RelationshipId, Sheet};
+use adam_web_ui::Labels;
 use serde::Serialize;
 use slotmap::Key;
 
@@ -228,7 +228,7 @@ fn push_branch_links(
 ///
 /// ```
 /// let sheet = adam_rs::Sheet::new();
-/// let data = adam_web_ui::to_graph_data(&sheet, &adam_web_ui::Labels::new());
+/// let data = adam_graph_ui::to_graph_data(&sheet, &adam_web_ui::Labels::new());
 /// assert!(data.nodes.is_empty());
 /// ```
 pub fn to_graph_data(sheet: &Sheet, labels: &Labels) -> GraphData {
@@ -388,7 +388,7 @@ mod tests {
                 _ => { relationship { b := a; } }
             }
         }"#;
-        let built = crate::build_sheet(source, "s.adm2").unwrap();
+        let built = adam_web_ui::build_sheet(source, "s.adm2").unwrap();
         let mut sheet = built.parsed;
         let divisor = sheet.cell_names["divisor"].0;
         sheet.write(divisor, 0i64).unwrap();

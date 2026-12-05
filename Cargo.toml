@@ -36,6 +36,7 @@ members = [
     "adam-fmt",
     "adam-lsp",
     "adam-web-ui",
+    "adam-graph-ui",
     "begin",
     "ez-adam",
     "xtask",

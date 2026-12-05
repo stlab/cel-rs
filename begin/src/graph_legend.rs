@@ -1,7 +1,7 @@
 //! [`GraphLegend`] — `begin`'s legend overlay for the constraint graph.
 //!
 //! Rendered by `App` as an absolutely-positioned overlay on top of the shared
-//! [`adam_web_ui::GraphView()`], not by `GraphView` itself: the legend is `begin`
+//! [`adam_graph_ui::GraphView()`], not by `GraphView` itself: the legend is `begin`
 //! chrome, and the book's live graphs deliberately render without it.
 
 use dioxus::prelude::*;

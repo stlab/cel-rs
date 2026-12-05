@@ -138,6 +138,17 @@ test("a failed graph dependency leaves a graph-free peer independently mounted",
   assert.equal(peer.role, undefined);
 });
 
+test("a graph-free live root mounts without fetching or initializing a graph", async () => {
+  const inspector = createMount("a");
+  const {ready, loading} = bootstrap([inspector], [], {runtime:true});
+  await ready;
+  assert.deepEqual(loading.mounts, ["adam-live-0"]);
+  assert.deepEqual(loading.scripts, []);
+  assert.deepEqual(loading.fetches, ["https://example.test/book/theme/adam-live-examples.json"]);
+  assert.deepEqual(loading.imports, ["https://example.test/book/theme/adam_lang_book_live.js"]);
+  assert.equal(inspector.role, undefined);
+});
+
 test("explicit root identities pair graphs independently of diagnostic names", () => {
   const { createMountPlan } = bootstrap();
   const plan = createMountPlan([{name:"a", root:"one"}, {name:"a", root:"two"}],

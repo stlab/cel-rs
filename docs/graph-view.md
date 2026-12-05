@@ -2,13 +2,13 @@
 
 ## One policy, shared hosts
 
-`adam-web-ui` owns the graph-view policy in
-`src/graph/view_constraints.adm2`. The sheet composes general Euclid and scalar
+`adam-graph-ui` owns the graph-view policy in
+`src/view_constraints.adm2`. The sheet composes general Euclid and scalar
 operations to calculate fit, minimum zoom (`fit`), maximum zoom (`max(fit, 8)`),
 short-axis centering, and long-axis pan clamping. No specialized fitting helper
 or JavaScript copy of this policy participates in rendering.
 
-`begin/assets/graph.js` retains D3 layout, node measurement, dragging, visible-node
+`adam-graph-ui/assets/graph.js` retains D3 layout, node measurement, dragging, visible-node
 bounds, and gesture/animation mechanics. It submits complete geometry snapshots
 and absolute proposals, then renders only matching Adam approvals. It overrides
 D3's default conformance function; model-provided scale limits are gesture hints,
@@ -51,11 +51,19 @@ The public driver retains `init`, `update`, `zoomIn`, `zoomOut`, `resetZoom`,
 
 ## Verification
 
-Run `cargo test -p adam-web-ui -p adam-lang-book-live` and, from `begin`,
-`npm test`. The JavaScript tests cover delayed replies, bounded coalescing,
+Run `cargo test -p adam-graph-ui -p adam-lang-book-live` and, from `adam-graph-ui`,
+`npm ci` and `npm test`. The JavaScript tests cover delayed replies, bounded coalescing,
 replacement, real data-update/filter paths, and deterministic approved animation
 frames. Rust tests cover the model, wire protocol, lifecycle, and external host
 DOM identity.
+
+The graph crate depends on `adam-web-ui` for sheet construction and labels,
+without selecting a renderer by default. Import graph types from `adam_graph_ui`;
+graph-free controls and inspectors continue to depend only on `adam_web_ui`.
+Begin loads `D3_SCRIPT`, `GRAPH_SCRIPT`, and `GRAPH_STYLES` from the graph crate.
+The book and slides stage those same files under their existing static URLs.
+Refresh pinned D3 with `cargo xtask fetch-assets`, which reads
+`adam-graph-ui/assets/versions.toml`.
 
 The 2026-10-15 graph task also exercised real Begin web and desktop WebView2
 evaluation transports, plus multiple simultaneous release-built book owners.

@@ -82,6 +82,8 @@ impl TemplateBuilder {
     ///
     /// The initializer owns its captures and runs only during instantiation.
     ///
+    /// - Precondition: Initialized values obey [`Sheet`]'s independent-clone law.
+    ///
     /// # Errors
     ///
     /// Returns [`TemplateError::DuplicateParameter`] for a repeated declaration
@@ -102,7 +104,7 @@ impl TemplateBuilder {
     /// ```
     pub fn cell<T, F>(&mut self, name: &str, initial: F) -> Result<CellSlot, TemplateError>
     where
-        T: Any + PartialEq + 'static,
+        T: Any + Clone + PartialEq + 'static,
         F: Fn() -> anyhow::Result<T> + 'static,
     {
         self.add_cell_recipe(
@@ -118,6 +120,8 @@ impl TemplateBuilder {
     /// Declares a private source initialized afresh for every live instance.
     ///
     /// Specialization removes every whole method that writes a source.
+    ///
+    /// - Precondition: Initialized values obey [`Sheet`]'s independent-clone law.
     ///
     /// # Errors
     ///
@@ -139,7 +143,7 @@ impl TemplateBuilder {
     /// ```
     pub fn source<T, F>(&mut self, name: &str, initial: F) -> Result<CellSlot, TemplateError>
     where
-        T: Any + PartialEq + 'static,
+        T: Any + Clone + PartialEq + 'static,
         F: Fn() -> anyhow::Result<T> + 'static,
     {
         self.add_cell_recipe(
@@ -568,7 +572,7 @@ impl TemplateBuilder {
         default: Vec<RelationshipSlot>,
     ) -> Result<(), TemplateError>
     where
-        T: Any + PartialEq + 'static,
+        T: Any + Clone + PartialEq + 'static,
         F: Fn(&[CellId]) -> anyhow::Result<MatchExpr> + 'static,
         K: Fn() -> anyhow::Result<Vec<Vec<T>>> + 'static,
     {
