@@ -184,6 +184,9 @@ A host registers additional Rust types under Adam names with
 [`TypeRegistry::register_no_default`](../adam_lang/type_registry/struct.TypeRegistry.html#method.register_no_default)
 (without one). A type without a default requires an initializer; a bare `: T` declaration
 fails at parse time. Registration happens in the host before parsing, not in sheet source.
+Both methods return `Result`; propagate or handle registration errors. A plain alias
+and a zero-operand type function share a source name, so registering different
+nominal results under that name fails in either order. Matching identities are allowed.
 
 Record syntax requires a separate `OpLookup::register_record` schema, and dot
 operations require host implementations. Register persistent operation signatures
@@ -199,6 +202,11 @@ Each overload selects a result by constructor name and ordered, recursive argume
 identities, not diagnostic names. Aliases select the same overload; unregistered
 applications and wrong arities are errors. Type-function registration does not
 grant Adam cell-storage eligibility.
+Repeated registrations for the same key and result merge descriptor facts.
+Every retained occurrence of a nominal type uses the union of its registered
+clone, equality, and debug capabilities and its lexicographically least diagnostic
+name. Nested operands contribute the same facts as results. Runtime resolution,
+checking projection, and imported metadata preserve these facts.
 
 Export the whole checking environment with `export_checking_metadata` after host
 registration. The artifact requires `schemaVersion: 2`,

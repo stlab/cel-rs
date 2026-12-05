@@ -255,7 +255,7 @@ fn compiled_factories_do_not_execute_and_preserve_host_shapes() {
         }
     }
     let mut types = TypeRegistry::new();
-    types.register::<Host>("Host");
+    types.register::<Host>("Host").unwrap();
     let mut lookup = OpLookup::new();
     lookup.push_scope(|name, body, arity, _| {
         if arity != 0 {

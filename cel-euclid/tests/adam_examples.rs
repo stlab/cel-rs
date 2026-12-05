@@ -7,7 +7,7 @@ use cel_euclid::{Angle, Point2D, Rect, Size2D, Transform2D, Vector2D};
 /// Builds the explicitly opted-in environment.
 fn parser() -> AdamParser {
     let mut types = TypeRegistry::new();
-    cel_euclid::register_adam_types(&mut types);
+    cel_euclid::register_adam_types(&mut types).unwrap();
     let mut lookup = cel_parser::OpLookup::new();
     cel_std::install(&mut lookup);
     cel_euclid::install(&mut lookup);

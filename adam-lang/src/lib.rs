@@ -233,7 +233,7 @@
 //! });
 //!
 //! let mut types = TypeRegistry::new();
-//! types.register_no_default::<Custom>("Custom");
+//! types.register_no_default::<Custom>("Custom").unwrap();
 //! let mut parser = AdamParser::new(types, lookup);
 //! let parsed = parser.parse_str(
 //!     "sheet s { \

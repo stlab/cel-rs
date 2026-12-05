@@ -19,7 +19,7 @@ fn immediately_invoked_scalar_closure_needs_no_custom_scope() {
 #[test]
 fn geometry_closure_parameter_uses_registered_adam_type() {
     let mut registry = adam_lang::TypeRegistry::new();
-    cel_euclid::register_adam_types(&mut registry);
+    cel_euclid::register_adam_types(&mut registry).unwrap();
     let mut lookup = cel_parser::OpLookup::new();
     cel_std::install(&mut lookup);
     cel_euclid::install(&mut lookup);

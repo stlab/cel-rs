@@ -733,13 +733,16 @@ impl Default for CheckingBuilder {
 impl CheckingBuilder {
     /// Projects one nominal overload without executing a host resolver or emitter.
     ///
-    /// Identical keys and results are idempotent.
+    /// Repeated keys and result identities merge nominal descriptor facts.
+    /// Exact repeats are idempotent.
     ///
     /// # Errors
-    /// Rejects invalid constructor names, incomplete descriptors, and conflicting results.
+    /// Rejects invalid constructor names, incomplete descriptors, conflicting results,
+    /// and zero-operand names bound to a different source alias identity.
     ///
-    /// - Complexity: O(n + k · s) time and O(n) retained space for descriptor size n,
-    ///   k existing signatures, and largest compared argument shape s.
+    /// - Complexity: O(n · m + k · s) time and O(n) retained space for incoming
+    ///   descriptor area n, retained nominal metadata area m, k existing signatures,
+    ///   and largest compared argument/name area s.
     ///
     /// # Examples
     /// ```
@@ -772,6 +775,15 @@ impl CheckingBuilder {
             .map(|argument| self.shape(argument))
             .collect::<Result<Vec<_>, _>>()?;
         let result = CheckingType::Leaf(self.intern(result)?);
+        if arguments.is_empty()
+            && self.description.types.iter().any(|ty| {
+                ty.aliases.iter().any(|alias| alias == name) && result != CheckingType::Leaf(ty.id)
+            })
+        {
+            return Err(MetadataError(
+                "conflicting type alias and zero-operand type function".into(),
+            ));
+        }
         if let Some(previous) = self
             .description
             .type_functions
@@ -799,8 +811,9 @@ impl CheckingBuilder {
     /// # Errors
     /// Reports invalid or conflicting registrations as [`Self::register_type_function`].
     ///
-    /// - Complexity: O(n + k² · s) time and O(n) retained space for total descriptor
-    ///   size n, combined signature count k, and largest compared shape s.
+    /// - Complexity: O(n · m + k² · s) time and O(n) retained space for incoming
+    ///   descriptor area n, combined nominal metadata area m, combined signature
+    ///   count k, and largest compared argument/name area s.
     ///
     /// # Examples
     /// ```
@@ -886,12 +899,13 @@ impl CheckingBuilder {
 
     /// Registers a source alias and default availability for a concrete host leaf.
     ///
-    /// - Complexity: Expected O(m + l) time for retained type metadata size m
-    ///   (including alias entries and name bytes) and incoming names' bytes l;
+    /// - Complexity: Expected O(m + l) time for retained type and signature metadata
+    ///   area m (including alias entries and name bytes) and incoming names' bytes l;
     ///   O(l) additional name storage.
     ///
     /// # Errors
-    /// Rejects names exceeding metadata limits and conflicting source aliases.
+    /// Rejects names exceeding metadata limits and conflicting source aliases or
+    /// zero-operand type functions.
     /// [`Self::finish`] additionally validates source alias grammar.
     ///
     /// # Examples
@@ -910,6 +924,15 @@ impl CheckingBuilder {
             return Err(MetadataError("invalid type alias".into()));
         }
         let id = self.intern(leaf)?;
+        if self.description.type_functions.iter().any(|signature| {
+            signature.name == name
+                && signature.arguments.is_empty()
+                && signature.result != CheckingType::Leaf(id)
+        }) {
+            return Err(MetadataError(
+                "conflicting type alias and zero-operand type function".into(),
+            ));
+        }
         if self
             .description
             .types
@@ -1433,6 +1456,15 @@ fn validate(description: &CheckingDescription) -> Result<(), MetadataError> {
     for signature in &description.type_functions {
         if !type_functions.insert((signature.name.as_str(), signature.arguments.as_slice())) {
             return Err(fail("duplicate type-function signature"));
+        }
+        if signature.arguments.is_empty()
+            && names
+                .get(signature.name.as_str())
+                .is_some_and(|alias| signature.result != CheckingType::Leaf(alias.id))
+        {
+            return Err(fail(
+                "conflicting type alias and zero-operand type function",
+            ));
         }
     }
     for operation in &description.operations {

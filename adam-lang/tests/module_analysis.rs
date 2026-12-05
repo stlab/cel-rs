@@ -260,7 +260,7 @@ fn module_analysis_never_executes_host_code() {
         }
     }
     let mut types = TypeRegistry::new();
-    types.register::<Host>("Host");
+    types.register::<Host>("Host").unwrap();
     /// Registers counted, correctly typed host operations without evaluating them.
     fn operations() -> OpLookup {
         let mut lookup = OpLookup::new();
@@ -338,7 +338,7 @@ fn module_analysis_never_executes_host_code() {
     CALLS.with(|count| assert_eq!(count.get(), 1));
     let _ = Host::default();
     DEFAULTS.with(|count| assert_eq!(count.get(), 1));
-    types.register_no_default::<Host>("Host");
+    types.register_no_default::<Host>("Host").unwrap();
     for (body, valid) in [
         ("cell value: Host;", false),
         ("cell values: [Host];", true),

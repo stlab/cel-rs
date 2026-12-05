@@ -344,12 +344,12 @@ impl TypeRegistry {
         let mut registrations: Vec<_> = self.by_name.iter().collect();
         registrations.sort_unstable_by_key(|(name, _)| *name);
         for (name, entry) in registrations {
-            let leaf = ResolvedLeafType::new(name.clone(), (entry.value_type_fn)());
+            let leaf = self.resolved_leaf(name, entry);
             builder.register_type(name, &leaf, false)?;
         }
         for name in self.by_type_id.values() {
             let entry = &self.by_name[name];
-            let leaf = ResolvedLeafType::new(name.clone(), (entry.value_type_fn)());
+            let leaf = self.resolved_leaf(name, entry);
             builder.set_default_available(&leaf, entry.default_fn.is_some())?;
         }
         builder.register_type_functions(&self.type_functions)?;
@@ -363,7 +363,8 @@ impl TypeRegistry {
     /// # Errors
     /// Rejects invalid names, incomplete descriptors, and conflicting results.
     ///
-    /// - Complexity: Expected O(n) time and retained space for descriptor and name size n.
+    /// - Complexity: Expected O(n + r) time and peak space for new descriptor/name
+    ///   area n and combined old/new retained descriptor area r.
     ///
     /// # Examples
     /// ```
@@ -373,7 +374,7 @@ impl TypeRegistry {
     /// types.register_type_function("Bounds", &[
     ///     ResolvedLeafType::leaf::<i32>("Integer").unwrap().into()
     /// ], ResolvedLeafType::leaf::<std::ops::Range<i32>>("Bounds").unwrap()).unwrap();
-    /// assert_eq!(types.type_functions().signatures().count(), 1);
+    /// assert!(types.type_functions().signatures().any(|signature| signature.name == "Bounds"));
     /// ```
     pub fn register_type_function(
         &mut self,
@@ -381,6 +382,16 @@ impl TypeRegistry {
         arguments: &[ResolvedType],
         result: ResolvedLeafType,
     ) -> Result<(), TypeFunctionError> {
+        if arguments.is_empty()
+            && self
+                .by_name
+                .get(name)
+                .is_some_and(|alias| alias.type_id != result.type_id())
+        {
+            return Err(TypeFunctionError(
+                "conflicting type alias and zero-operand type function".into(),
+            ));
+        }
         if cel_parser::resolve_builtin_named_type(name, arguments)
             .is_some_and(|builtin| builtin.type_id() != result.type_id())
         {
@@ -391,7 +402,7 @@ impl TypeRegistry {
         self.type_functions.register(name, arguments, result)
     }
 
-    /// Borrows the explicitly registered application overloads.
+    /// Borrows builtin and application overloads with their effective nominal descriptors.
     ///
     /// # Examples
     /// See [`Self::register_type_function`].
@@ -405,8 +416,8 @@ impl TypeRegistry {
     /// keeping sheet construction and other Adam-specific function pointers out of
     /// `cel-parser`.
     ///
-    /// - Complexity: O(n) time and space for registration metadata area n,
-    ///   including names and retained type-function descriptors.
+    /// - Complexity: O(n + a · d) time and O(n) result space for registration
+    ///   metadata area n, a aliases, and largest effective diagnostic name size d.
     ///
     /// # Examples
     ///
@@ -422,12 +433,7 @@ impl TypeRegistry {
         let by_name = self
             .by_name
             .iter()
-            .map(|(name, entry)| {
-                (
-                    name.clone(),
-                    ResolvedLeafType::new(name.clone(), (entry.value_type_fn)()),
-                )
-            })
+            .map(|(name, entry)| (name.clone(), self.resolved_leaf(name, entry)))
             .collect();
         RegistryTypeResolver {
             by_name,
@@ -452,24 +458,30 @@ impl TypeRegistry {
             by_name: HashMap::new(),
             by_type_id: HashMap::new(),
             range_inclusive: HashMap::new(),
-            type_functions: TypeFunctionRegistry::new(),
+            type_functions: TypeFunctionRegistry::with_builtins(),
         };
-        r.register::<i8>("i8");
-        r.register::<i16>("i16");
-        r.register::<i32>("i32");
-        r.register::<i64>("i64");
-        r.register::<i128>("i128");
-        r.register::<isize>("isize");
-        r.register::<u8>("u8");
-        r.register::<u16>("u16");
-        r.register::<u32>("u32");
-        r.register::<u64>("u64");
-        r.register::<u128>("u128");
-        r.register::<usize>("usize");
-        r.register::<f32>("f32");
-        r.register::<f64>("f64");
-        r.register::<bool>("bool");
-        r.register::<String>("String");
+        r.register::<i8>("i8").expect("builtin type registration");
+        r.register::<i16>("i16").expect("builtin type registration");
+        r.register::<i32>("i32").expect("builtin type registration");
+        r.register::<i64>("i64").expect("builtin type registration");
+        r.register::<i128>("i128")
+            .expect("builtin type registration");
+        r.register::<isize>("isize")
+            .expect("builtin type registration");
+        r.register::<u8>("u8").expect("builtin type registration");
+        r.register::<u16>("u16").expect("builtin type registration");
+        r.register::<u32>("u32").expect("builtin type registration");
+        r.register::<u64>("u64").expect("builtin type registration");
+        r.register::<u128>("u128")
+            .expect("builtin type registration");
+        r.register::<usize>("usize")
+            .expect("builtin type registration");
+        r.register::<f32>("f32").expect("builtin type registration");
+        r.register::<f64>("f64").expect("builtin type registration");
+        r.register::<bool>("bool")
+            .expect("builtin type registration");
+        r.register::<String>("String")
+            .expect("builtin type registration");
         r.register_range_inclusive::<i8>();
         r.register_range_inclusive::<i16>();
         r.register_range_inclusive::<i32>();
@@ -491,22 +503,26 @@ impl TypeRegistry {
     ///
     /// - Postcondition: `self.get(name)` returns `Some(entry)` with `entry.default_fn.is_some()`.
     ///   Surviving aliases remain reachable by name and concrete type identity.
-    /// - Complexity: O(n + k) time and O(k) new name space for n registrations
-    ///   and k copied or compared name bytes.
+    /// # Errors
+    /// Rejects a conflicting zero-operand type function or incompatible descriptor facts.
+    ///
+    /// - Complexity: O(n + r + k) time and peak auxiliary space for n aliases,
+    ///   combined old/new retained descriptor area r, and copied or compared name bytes k.
     ///
     /// # Examples
     ///
     /// ```rust
     /// use adam_lang::TypeRegistry;
     /// let mut reg = TypeRegistry::new();
-    /// reg.register::<u64>("my_u64");
+    /// reg.register::<u64>("my_u64").unwrap();
     /// assert!(reg.get("my_u64").is_some());
     /// ```
     pub fn register<T: Any + PartialEq + Default + Clone + std::fmt::Debug + 'static>(
         &mut self,
         name: &str,
-    ) {
+    ) -> Result<(), TypeFunctionError> {
         let type_id = TypeId::of::<T>();
+        self.register_leaf_descriptor::<T>(name)?;
         self.remove_registration_name(name);
         self.by_name.insert(
             name.to_owned(),
@@ -526,6 +542,7 @@ impl TypeRegistry {
             },
         );
         self.by_type_id.insert(type_id, name.to_owned());
+        Ok(())
     }
 
     /// Registers `T` under `name` without default initialization support.
@@ -534,8 +551,11 @@ impl TypeRegistry {
     ///
     /// - Postcondition: `self.get(name)` returns `Some(entry)` with `entry.default_fn.is_none()`.
     ///   Surviving aliases remain reachable by name and concrete type identity.
-    /// - Complexity: O(n + k) time and O(k) new name space for n registrations
-    ///   and k copied or compared name bytes.
+    /// # Errors
+    /// Rejects a conflicting zero-operand type function or incompatible descriptor facts.
+    ///
+    /// - Complexity: O(n + r + k) time and peak auxiliary space for n aliases,
+    ///   combined old/new retained descriptor area r, and copied or compared name bytes k.
     ///
     /// # Examples
     ///
@@ -544,15 +564,16 @@ impl TypeRegistry {
     /// #[derive(PartialEq, Clone, Debug)]
     /// struct MyType(i32);
     /// let mut reg = TypeRegistry::new();
-    /// reg.register_no_default::<MyType>("MyType");
+    /// reg.register_no_default::<MyType>("MyType").unwrap();
     /// let entry = reg.get("MyType").unwrap();
     /// assert!(entry.default_fn.is_none());
     /// ```
     pub fn register_no_default<T: Any + PartialEq + Clone + std::fmt::Debug + 'static>(
         &mut self,
         name: &str,
-    ) {
+    ) -> Result<(), TypeFunctionError> {
         let type_id = TypeId::of::<T>();
+        self.register_leaf_descriptor::<T>(name)?;
         self.remove_registration_name(name);
         self.by_name.insert(
             name.to_owned(),
@@ -572,6 +593,48 @@ impl TypeRegistry {
             },
         );
         self.by_type_id.insert(type_id, name.to_owned());
+        Ok(())
+    }
+
+    /// Validates source-key compatibility and retains this leaf's executable descriptor.
+    ///
+    /// # Errors
+    /// Rejects conflicting zero-operand results or incompatible descriptor facts.
+    ///
+    /// - Complexity: O(r + k) time and peak space for combined old/new retained
+    ///   descriptor area r and name bytes k.
+    fn register_leaf_descriptor<T: PartialEq + Clone + std::fmt::Debug + 'static>(
+        &mut self,
+        name: &str,
+    ) -> Result<(), TypeFunctionError> {
+        if self
+            .type_functions
+            .resolve(name, &[])
+            .is_some_and(|result| result.type_id() != TypeId::of::<T>())
+        {
+            return Err(TypeFunctionError(
+                "conflicting type alias and zero-operand type function".into(),
+            ));
+        }
+        self.type_functions
+            .register_descriptor(ResolvedLeafType::new(
+                name.to_owned(),
+                value_type_impl::<T>(),
+            ))
+    }
+
+    /// Binds a registered alias to its effective nominal capabilities.
+    ///
+    /// - Complexity: O(k) time and result space for alias and retained diagnostic name bytes k.
+    fn resolved_leaf(&self, name: &str, entry: &TypeEntry) -> ResolvedLeafType {
+        ResolvedLeafType::new(
+            name.to_owned(),
+            self.type_functions
+                .descriptor(entry.type_id)
+                .expect("registered alias descriptor")
+                .element_type()
+                .clone(),
+        )
     }
 
     /// Removes `name`, retaining reverse lookup through a surviving alias before replacement.
@@ -1001,7 +1064,8 @@ pub struct RegistryTypeResolver {
 impl TypeResolver for RegistryTypeResolver {
     /// Resolves registered plain or generic leaves, then CEL built-ins.
     ///
-    /// - Complexity: O(n) in generic argument nodes and name bytes.
+    /// - Complexity: Expected O(n + r) time and peak space for argument/name area n
+    ///   and retained/result diagnostic name bytes r.
     fn resolve_named_type(&self, name: &str, args: &[ResolvedType]) -> Option<ResolvedLeafType> {
         if args.is_empty()
             && let Some(leaf) = self.by_name.get(name)
@@ -1020,15 +1084,13 @@ impl TypeResolver for RegistryTypeResolver {
 impl TypeResolver for TypeRegistry {
     /// Resolves a leaf without allocating a complete registry snapshot.
     ///
-    /// - Complexity: O(n) in generic argument nodes and name bytes.
+    /// - Complexity: Expected O(n + r) time and peak space for argument/name area n
+    ///   and retained/result diagnostic name bytes r.
     fn resolve_named_type(&self, name: &str, args: &[ResolvedType]) -> Option<ResolvedLeafType> {
         if args.is_empty()
             && let Some(entry) = self.get(name)
         {
-            return Some(ResolvedLeafType::new(
-                name.to_owned(),
-                (entry.value_type_fn)(),
-            ));
+            return Some(self.resolved_leaf(name, entry));
         }
         self.type_functions
             .resolve(
@@ -1051,6 +1113,68 @@ mod tests {
     use super::*;
     use proc_macro2::Span;
     use std::any::TypeId;
+
+    /// Rejects differing alias/zero-operand results in both orders without discarding valid bindings.
+    #[test]
+    fn zero_operand_alias_registration_conflicts() {
+        for alias_first in [false, true] {
+            for default in [false, true] {
+                let mut types = TypeRegistry::new();
+                if alias_first {
+                    if default {
+                        types.register::<i32>("Maker").unwrap();
+                    } else {
+                        types.register_no_default::<i32>("Maker").unwrap();
+                    }
+                    assert!(
+                        types
+                            .register_type_function(
+                                "Maker",
+                                &[],
+                                ResolvedLeafType::leaf::<bool>("bool").unwrap()
+                            )
+                            .is_err()
+                    );
+                    types
+                        .register_type_function(
+                            "Maker",
+                            &[],
+                            ResolvedLeafType::leaf::<i32>("Alias").unwrap(),
+                        )
+                        .unwrap();
+                } else {
+                    types
+                        .register_type_function(
+                            "Maker",
+                            &[],
+                            ResolvedLeafType::leaf::<i32>("Alias").unwrap(),
+                        )
+                        .unwrap();
+                    if default {
+                        assert!(types.register::<bool>("Maker").is_err());
+                        types.register::<i32>("Maker").unwrap();
+                    } else {
+                        assert!(types.register_no_default::<bool>("Maker").is_err());
+                        types.register_no_default::<i32>("Maker").unwrap();
+                    }
+                }
+                for resolver in [&types as &dyn TypeResolver, &types.cel_type_resolver()] {
+                    assert_eq!(
+                        resolver.resolve_named_type("Maker", &[]).unwrap().type_id(),
+                        TypeId::of::<i32>()
+                    );
+                }
+                assert_eq!(
+                    types
+                        .type_functions()
+                        .resolve("Maker", &[])
+                        .unwrap()
+                        .type_id(),
+                    TypeId::of::<i32>()
+                );
+            }
+        }
+    }
 
     /// Rejects builtin conflicts and preserves finite overloads in independent snapshots.
     #[test]
@@ -1153,8 +1277,10 @@ mod tests {
     fn complete_factory_registered_foreign_leaf_retains_capabilities() {
         use cel_runtime::{owned_value::OwnedValue, value_type::Leaf};
         let mut registry = TypeRegistry::new();
-        registry.register::<std::path::PathBuf>("Path");
-        registry.register_no_default::<std::ops::RangeInclusive<i32>>("Bounds");
+        registry.register::<std::path::PathBuf>("Path").unwrap();
+        registry
+            .register_no_default::<std::ops::RangeInclusive<i32>>("Bounds")
+            .unwrap();
         let entry = registry.get("Path").unwrap();
         let descriptor = (entry.value_type_fn)();
         let owner = OwnedValue::new::<Leaf<std::path::PathBuf>>("example".into())
@@ -1198,7 +1324,7 @@ mod tests {
     #[test]
     fn register_custom_type_with_default() {
         let mut reg = TypeRegistry::new();
-        reg.register::<u64>("my_u64");
+        reg.register::<u64>("my_u64").unwrap();
         let entry = reg.get("my_u64").expect("custom type registered");
         assert_eq!(entry.type_id, TypeId::of::<u64>());
         assert!(entry.default_fn.is_some());
@@ -1212,7 +1338,7 @@ mod tests {
         struct NoDefault(i32);
 
         let mut reg = TypeRegistry::new();
-        reg.register_no_default::<NoDefault>("no_default");
+        reg.register_no_default::<NoDefault>("no_default").unwrap();
         let entry = reg.get("no_default").expect("registered");
         assert!(entry.default_fn.is_none());
     }
@@ -1225,7 +1351,7 @@ mod tests {
         struct Custom(i32);
 
         let mut reg = TypeRegistry::new();
-        reg.register_no_default::<Custom>("Custom");
+        reg.register_no_default::<Custom>("Custom").unwrap();
 
         let resolver = reg.cel_type_resolver();
         let leaf = resolver
@@ -1321,8 +1447,8 @@ mod tests {
         struct TypeB;
 
         let mut reg = TypeRegistry::new();
-        reg.register::<TypeA>("alias");
-        reg.register::<TypeB>("alias");
+        reg.register::<TypeA>("alias").unwrap();
+        reg.register::<TypeB>("alias").unwrap();
 
         // After overwriting, TypeA's TypeId must no longer be found.
         assert!(
@@ -1345,8 +1471,8 @@ mod tests {
         struct TypeB;
 
         let mut reg = TypeRegistry::new();
-        reg.register_no_default::<TypeA>("alias");
-        reg.register_no_default::<TypeB>("alias");
+        reg.register_no_default::<TypeA>("alias").unwrap();
+        reg.register_no_default::<TypeB>("alias").unwrap();
 
         assert!(
             reg.entry_by_type_id(TypeId::of::<TypeA>()).is_none(),
@@ -1459,7 +1585,9 @@ mod tests {
     #[test]
     fn resolve_accepts_registered_generic_leaf() {
         let mut registry = TypeRegistry::new();
-        registry.register_no_default::<std::ops::RangeInclusive<f64>>("RangeInclusive(f64)");
+        registry
+            .register_no_default::<std::ops::RangeInclusive<f64>>("RangeInclusive(f64)")
+            .unwrap();
         let span = point(Span::call_site());
         let expr = cel_parser::TypeExpr::Named {
             name: "RangeInclusive".to_string(),
@@ -1482,7 +1610,7 @@ mod tests {
         for names in [["Integer", "i32"], ["i32", "Integer"]] {
             let mut registry = TypeRegistry::new();
             for name in names {
-                registry.register::<i32>(name);
+                registry.register::<i32>(name).unwrap();
             }
             let snapshot = registry.cel_type_resolver();
             for name in names {
@@ -1514,7 +1642,7 @@ mod tests {
         for alias_first in [false, true] {
             let mut registry = TypeRegistry::new();
             if alias_first {
-                registry.register::<i32>("Integer");
+                registry.register::<i32>("Integer").unwrap();
             }
             let names = [
                 "Bounds(i32)",
@@ -1528,10 +1656,12 @@ mod tests {
                 "Bounds(Fn((Integer, [i32]), ()))",
             ];
             for name in names {
-                registry.register_no_default::<RangeInclusive<i32>>(name);
+                registry
+                    .register_no_default::<RangeInclusive<i32>>(name)
+                    .unwrap();
             }
             if !alias_first {
-                registry.register::<i32>("Integer");
+                registry.register::<i32>("Integer").unwrap();
             }
             let integer = ResolvedType::from(ResolvedLeafType::leaf::<i32>("i32").unwrap());
             let array = ResolvedType::Array {
@@ -1682,7 +1812,9 @@ mod tests {
         #[derive(Clone, PartialEq, Debug)]
         struct NoDefault;
         let mut registry = TypeRegistry::new();
-        registry.register_no_default::<NoDefault>("NoDefault");
+        registry
+            .register_no_default::<NoDefault>("NoDefault")
+            .unwrap();
         let error = crate::AdamParser::new(registry, cel_parser::OpLookup::new())
             .parse_str("sheet s { cell x: (NoDefault,); }")
             .err()
@@ -1718,7 +1850,7 @@ mod tests {
         struct NoDefault(i32);
 
         let mut reg = TypeRegistry::new();
-        reg.register_no_default::<NoDefault>("NoDefault");
+        reg.register_no_default::<NoDefault>("NoDefault").unwrap();
         let entry = reg.get("NoDefault").unwrap();
         let a = NoDefault(1);
         let b = NoDefault(1);

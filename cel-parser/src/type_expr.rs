@@ -283,6 +283,38 @@ impl PartialEq for ResolvedLeafType {
 impl Eq for ResolvedLeafType {}
 
 impl ResolvedLeafType {
+    /// Combines capabilities and selects the least diagnostic name for one nominal identity.
+    ///
+    /// Neither input descriptor changes.
+    ///
+    /// # Errors
+    /// Rejects different nominal identities, incompatible layouts, and unavailable descriptors.
+    ///
+    /// - Complexity: O(n) time and result space for combined diagnostic name size n.
+    ///
+    /// # Examples
+    /// ```
+    /// use cel_parser::ResolvedLeafType;
+    /// use cel_runtime::ValueType;
+    /// let alpha = ResolvedLeafType::leaf::<String>("Alpha").unwrap();
+    /// let zeta = ResolvedLeafType::new("Zeta", ValueType::cloneable_leaf::<String>());
+    /// let merged = alpha.merge_descriptor(&zeta).unwrap();
+    /// assert_eq!(merged.type_name(), "Alpha");
+    /// assert!(merged.element_type().can_clone_for_argument());
+    /// ```
+    pub fn merge_descriptor(&self, other: &Self) -> anyhow::Result<Self> {
+        let (base, additional) = if self.type_name() <= other.type_name() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        Ok(Self::new(
+            base.type_name().to_owned(),
+            base.complete_value_type()?
+                .merge_leaf_capabilities(additional.complete_value_type()?)?,
+        ))
+    }
+
     /// Registers an opaque concrete host leaf without optional capabilities.
     ///
     /// Foreign types require no trait implementation or wrapper.
@@ -735,6 +767,30 @@ mod tests {
     use crate::{CELParser, OpLookup};
 
     use super::{ResolvedLeafType, ResolvedType, TypeExpr, TypeResolver};
+
+    /// Merges nominal facts without modifying inputs and rejects incompatible or absent metadata.
+    #[test]
+    fn leaf_descriptor_merging_contract() {
+        let alpha = ResolvedLeafType::leaf::<String>("Alpha").unwrap();
+        let zeta = ResolvedLeafType::new("Zeta", ValueType::cloneable_leaf::<String>());
+        for (left, right) in [(&alpha, &zeta), (&zeta, &alpha)] {
+            let merged = left.merge_descriptor(right).unwrap();
+            assert_eq!(merged.type_name(), "Alpha");
+            assert!(merged.element_type().can_clone_for_argument());
+        }
+        assert_eq!(alpha.type_name(), "Alpha");
+        assert!(!alpha.element_type().can_clone_for_argument());
+        assert_eq!(zeta.type_name(), "Zeta");
+        assert!(
+            alpha
+                .merge_descriptor(&ResolvedLeafType::leaf::<bool>("Alpha").unwrap())
+                .is_err()
+        );
+        let unavailable =
+            ResolvedLeafType::new("Unavailable", ValueType::leaf::<cel_runtime::OwnedValue>());
+        assert!(alpha.merge_descriptor(&unavailable).is_err());
+        assert!(unavailable.merge_descriptor(&alpha).is_err());
+    }
 
     #[derive(Clone)]
     struct RegistryType;

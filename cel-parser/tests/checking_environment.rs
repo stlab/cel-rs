@@ -616,6 +616,105 @@ fn type_function_projection_order_is_canonical() {
     assert_eq!(descriptions[0], descriptions[1]);
 }
 
+/// Reconciles repeated-key result and nested operand descriptors independently of alias order.
+#[test]
+fn repeated_type_function_descriptors_project_canonically() {
+    use cel_parser::{ResolvedType, type_functions::TypeFunctionRegistry};
+    use cel_runtime::{ValueType, value_type::Leaf};
+    let mut catalogs = Vec::new();
+    for reverse in [false, true] {
+        let arguments = [
+            ResolvedLeafType::new("AlphaOperand", ValueType::cloneable_leaf::<First>()),
+            ResolvedLeafType::new(
+                "ZetaOperand",
+                ValueType::leaf::<First>()
+                    .with_debug::<Leaf<First>>()
+                    .unwrap(),
+            ),
+        ];
+        let results = [
+            ResolvedLeafType::new("AlphaResult", ValueType::cloneable_leaf::<Second>()),
+            ResolvedLeafType::leaf::<Second>("ZetaResult").unwrap(),
+        ];
+        let mut functions = TypeFunctionRegistry::new();
+        for index in if reverse { [1, 0] } else { [0, 1] } {
+            let argument = ResolvedType::from(arguments[index].clone());
+            let nested = ResolvedType::Tuple {
+                elements: vec![
+                    ResolvedType::Array {
+                        element: Box::new(argument.clone()),
+                    },
+                    ResolvedType::Callable {
+                        parameters: vec![argument.clone()],
+                        result: Box::new(argument),
+                    },
+                ],
+            };
+            functions
+                .register("Make", &[nested], results[index].clone())
+                .unwrap();
+        }
+        let mut builder = CheckingBuilder::new();
+        builder.register_type_functions(&functions).unwrap();
+        let environment = builder.finish().unwrap();
+        for (name, debug) in [("AlphaOperand", true), ("AlphaResult", false)] {
+            let leaf = environment
+                .description()
+                .types
+                .iter()
+                .find(|ty| ty.name == name)
+                .unwrap_or_else(|| panic!("missing effective {name}"));
+            assert!(leaf.capabilities.cloneable);
+            assert_eq!(leaf.capabilities.debuggable, debug);
+        }
+        catalogs.push(environment.description().clone());
+    }
+    assert_eq!(catalogs[0], catalogs[1]);
+}
+
+/// Rejects alias/zero-operand collisions in either registration order.
+#[test]
+fn zero_operand_type_function_alias_conflicts_are_rejected() {
+    let first = ResolvedLeafType::leaf::<First>("First").unwrap();
+    let second = ResolvedLeafType::leaf::<Second>("Second").unwrap();
+    for alias_first in [false, true] {
+        let mut builder = CheckingBuilder::new();
+        if alias_first {
+            builder.register_type("Maker", &first, false).unwrap();
+            assert!(
+                builder
+                    .register_type_function("Maker", &[], &second)
+                    .is_err()
+            );
+            builder
+                .register_type_function("Maker", &[], &first)
+                .unwrap();
+        } else {
+            builder
+                .register_type_function("Maker", &[], &first)
+                .unwrap();
+            assert!(builder.register_type("Maker", &second, false).is_err());
+            builder.register_type("Maker", &first, false).unwrap();
+        }
+        let environment = builder.finish().unwrap();
+        let mut description = environment.description().clone();
+        assert!(CheckingEnvironment::from_description(description.clone()).is_ok());
+        let other_id = description
+            .types
+            .iter()
+            .find(|ty| ty.primitive.as_deref() == Some("bool"))
+            .unwrap()
+            .id;
+        description
+            .type_functions
+            .iter_mut()
+            .find(|signature| signature.name == "Maker")
+            .unwrap()
+            .result = cel_parser::checking::CheckingType::Leaf(other_id);
+        assert!(CheckingEnvironment::from_description(description).is_err());
+    }
+}
+
 /// Rejects invalid direct registrations before publishing incomplete type metadata.
 #[test]
 fn type_function_builder_rejects_invalid_descriptors() {

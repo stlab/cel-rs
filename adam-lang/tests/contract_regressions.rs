@@ -17,7 +17,7 @@ fn requirement_suffix_follows_complete_nested_expressions() {
     /// Registers the record constructor and field accessor used by both frontends.
     fn environment() -> (TypeRegistry, cel_parser::OpLookup) {
         let mut registry = TypeRegistry::new();
-        registry.register::<Flags>("Flags");
+        registry.register::<Flags>("Flags").unwrap();
         let boolean =
             cel_parser::ResolvedLeafType::new("bool", cel_runtime::ValueType::leaf::<bool>());
         let flags =
@@ -215,12 +215,12 @@ fn replacing_an_alias_preserves_reverse_reachability() {
         (true, "i32", "Integer"),
     ] {
         let mut registry = TypeRegistry::new();
-        registry.register::<i32>("Integer");
+        registry.register::<i32>("Integer").unwrap();
         let earlier_snapshot = registry.cel_type_resolver();
         if with_default {
-            registry.register::<u32>(replaced);
+            registry.register::<u32>(replaced).unwrap();
         } else {
-            registry.register_no_default::<u32>(replaced);
+            registry.register_no_default::<u32>(replaced).unwrap();
         }
         assert_eq!(
             registry.get(surviving).unwrap().type_id,

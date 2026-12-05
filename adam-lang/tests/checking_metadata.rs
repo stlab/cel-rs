@@ -13,6 +13,119 @@ use cel_parser::{OpLookup, checking::MetadataAvailability};
 /// Corrupts one wire fact for boundary-validation testing.
 type ArtifactMutation = fn(&mut serde_json::Value);
 
+/// Preserves all repeated-key descriptor facts through canonical export and strict import.
+#[test]
+fn repeated_type_function_descriptor_metadata_is_canonical() {
+    use cel_parser::{ResolvedLeafType, ResolvedType};
+    use cel_runtime::{Leaf, ValueType};
+    /// Supplies a nominal operand with independently registered capability facts.
+    #[derive(Clone, PartialEq, Debug)]
+    struct Operand;
+    /// Supplies a nominal result independent of builtin and Adam storage registration.
+    #[derive(Clone, PartialEq, Debug)]
+    struct Product;
+
+    let mut exports = Vec::new();
+    for reverse in [false, true] {
+        let mut host = application_environment();
+        for rich in if reverse {
+            [true, false]
+        } else {
+            [false, true]
+        } {
+            let operand = ResolvedType::from(ResolvedLeafType::new(
+                if rich { "AlphaOperand" } else { "ZetaOperand" },
+                if rich {
+                    ValueType::cloneable_leaf::<Operand>()
+                        .with_debug::<Leaf<Operand>>()
+                        .unwrap()
+                } else {
+                    ValueType::leaf::<Operand>()
+                },
+            ));
+            let argument = ResolvedType::Tuple {
+                elements: vec![
+                    ResolvedType::Array {
+                        element: Box::new(operand.clone()),
+                    },
+                    ResolvedType::Callable {
+                        parameters: vec![operand.clone()],
+                        result: Box::new(operand),
+                    },
+                ],
+            };
+            let result = ResolvedLeafType::new(
+                if rich { "AlphaProduct" } else { "ZetaProduct" },
+                if rich {
+                    ValueType::cloneable_leaf::<Product>()
+                        .with_equality::<Leaf<Product>>()
+                        .unwrap()
+                } else {
+                    ValueType::leaf::<Product>()
+                },
+            );
+            host.types
+                .register_type_function("Reconcile", &[argument], result)
+                .unwrap();
+        }
+        let projected = adam_lang::checking_environment(&host.types, &host.lookup).unwrap();
+        let text = export_checking_metadata(&host.types, &host.lookup, &identity()).unwrap();
+        let imported = import_checking_metadata(&text, &identity()).unwrap();
+        assert_eq!(projected.description(), imported.description());
+        for name in ["AlphaOperand", "AlphaProduct"] {
+            let ty = imported
+                .description()
+                .types
+                .iter()
+                .find(|ty| ty.name == name)
+                .unwrap();
+            assert!(ty.capabilities.cloneable);
+        }
+        exports.push(text);
+    }
+    assert_eq!(exports[0], exports[1]);
+}
+
+/// Rejects conflicting source-resolvable zero-operand keys without rejecting matching identities.
+#[test]
+fn imported_zero_operand_type_function_alias_conflicts() {
+    use serde_json::{Value, json};
+    let host = application_environment();
+    let text = export_checking_metadata(&host.types, &host.lookup, &identity()).unwrap();
+    let mut value: Value = serde_json::from_str(&text).unwrap();
+    let result = value["environment"]["types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ty| ty["primitive"] == "bool")
+        .unwrap()["id"]
+        .clone();
+    value["environment"]["typeFunctions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"Widget", "arguments":[], "result":{"kind":"leaf", "id":result}}));
+    assert!(import_checking_metadata(&value.to_string(), &identity()).is_err());
+    let result = value["environment"]["types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ty| {
+            ty["aliases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|name| name == "Widget")
+        })
+        .unwrap()["id"]
+        .clone();
+    value["environment"]["typeFunctions"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap()["result"] = json!({"kind":"leaf", "id":result});
+    assert!(import_checking_metadata(&value.to_string(), &identity()).is_ok());
+}
+
 /// Canonicalizes explicit signatures and preserves nested identity across strict import.
 #[test]
 fn type_function_alias_metadata_identity_and_order() {
@@ -20,7 +133,7 @@ fn type_function_alias_metadata_identity_and_order() {
     let mut exports = Vec::new();
     for reverse in [false, true] {
         let mut host = application_environment();
-        host.types.register::<i32>("Integer");
+        host.types.register::<i32>("Integer").unwrap();
         let integer = ResolvedType::from(ResolvedLeafType::leaf::<i32>("Integer").unwrap());
         let argument = ResolvedType::Tuple {
             elements: vec![
@@ -434,7 +547,7 @@ fn application_environment_does_not_gain_bundled_libraries() {
     let mut lookup = OpLookup::new();
     cel_std::install(&mut lookup);
     cel_euclid::install(&mut lookup);
-    cel_euclid::register_adam_types(&mut types);
+    cel_euclid::register_adam_types(&mut types).unwrap();
     let installed = import_checking_metadata(
         &export_checking_metadata(&types, &lookup, &identity()).unwrap(),
         &identity(),
@@ -666,7 +779,7 @@ fn metadata_envelope_and_resource_limits_are_enforced() {
 #[test]
 fn primitive_alias_default_policy_survives_import() {
     let mut types = TypeRegistry::new();
-    types.register_no_default::<i32>("Integer");
+    types.register_no_default::<i32>("Integer").unwrap();
     let lookup = OpLookup::new();
     let environment = import_checking_metadata(
         &export_checking_metadata(&types, &lookup, &identity()).unwrap(),

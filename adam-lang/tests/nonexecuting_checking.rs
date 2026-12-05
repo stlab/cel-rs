@@ -8,6 +8,73 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+/// Consumes custom annotated arguments with the same capabilities as their nominal registrations.
+#[test]
+fn type_function_consumed_argument_descriptor_parity() {
+    use adam_lang::checking::metadata::{
+        EnvironmentIdentity, export_checking_metadata, import_checking_metadata,
+    };
+    use adam_lang::{ModuleCompiler, check_sheet_with_environment};
+    use cel_parser::checking::MetadataAvailability;
+    use std::ops::RangeInclusive;
+    for storage_first in [false, true] {
+        let mut types = TypeRegistry::new();
+        if storage_first {
+            types
+                .register_no_default::<RangeInclusive<i32>>("Bounds(i32)")
+                .unwrap();
+        }
+        types
+            .register_type_function(
+                "Bounds",
+                &[ResolvedLeafType::leaf::<i32>("Integer").unwrap().into()],
+                ResolvedLeafType::leaf::<RangeInclusive<i32>>("Bounds(i32)").unwrap(),
+            )
+            .unwrap();
+        if !storage_first {
+            types
+                .register_no_default::<RangeInclusive<i32>>("Bounds(i32)")
+                .unwrap();
+        }
+        let identity = EnvironmentIdentity {
+            application: "consumed-argument".into(),
+            revision: "1".into(),
+        };
+        let projected = adam_lang::checking_environment(&types, &OpLookup::new()).unwrap();
+        let text = export_checking_metadata(&types, &OpLookup::new(), &identity).unwrap();
+        let imported = import_checking_metadata(&text, &identity).unwrap();
+        for constructor in ["RangeInclusive", "Bounds"] {
+            let source = format!("sheet s {{ cell n = (|r: {constructor}(i32)| r)(0..=1); }}");
+            let mut modules = ModuleSet::new();
+            modules
+                .insert_source("s".parse().unwrap(), "s.adm2", &source)
+                .unwrap();
+            let compiled = ModuleCompiler::new(types.clone(), OpLookup::new()).compile(modules);
+            assert!(compiled.is_ok(), "{constructor}: {:?}", compiled.err());
+            let runtime = AdamParser::new(types.clone(), OpLookup::new()).parse_str(&source);
+            assert!(runtime.is_ok(), "{constructor}: {:?}", runtime.err());
+            let sheet = runtime.unwrap();
+            assert_eq!(
+                *sheet
+                    .read::<RangeInclusive<i32>>(sheet.cell_names["n"].0)
+                    .unwrap(),
+                0..=1
+            );
+            let ast = AdamAstParser::new().parse_str(&source).unwrap();
+            for environment in [&projected, &imported] {
+                let report =
+                    check_sheet_with_environment(&ast, environment, MetadataAvailability::Complete);
+                assert!(
+                    report.diagnostics.is_empty(),
+                    "{constructor}: {:?}",
+                    report.diagnostics
+                );
+                assert!(report.incomplete.is_empty());
+            }
+        }
+    }
+}
+
 /// Resolves generic arguments by identity in executable and offline environments.
 #[test]
 fn type_function_alias_runtime_checking_import_parity() {
@@ -19,7 +86,7 @@ fn type_function_alias_runtime_checking_import_parity() {
 
     for argument in ["i32", "Integer"] {
         let mut types = TypeRegistry::new();
-        types.register::<i32>("Integer");
+        types.register::<i32>("Integer").unwrap();
         let source = format!("sheet s {{ cell n = (|r: RangeInclusive({argument})| 1)(0..=1); }}");
         let mut modules = ModuleSet::new();
         modules
@@ -637,7 +704,7 @@ fn checking_never_invokes_application_callbacks() {
         }
     }
     let mut types = TypeRegistry::new();
-    types.register::<Record>("Record");
+    types.register::<Record>("Record").unwrap();
     let mut lookup = OpLookup::new();
     /// Marks the counted host operation as a callable function value.
     #[derive(Clone)]
@@ -1167,11 +1234,11 @@ fn effective_default_availability_matches_runtime() {
     for primitive in [false, true] {
         let mut types = TypeRegistry::new();
         let name = if primitive {
-            types.register_no_default::<i32>("i32");
+            types.register_no_default::<i32>("i32").unwrap();
             "i32"
         } else {
-            types.register::<Value>("OldName");
-            types.register_no_default::<Value>("Value");
+            types.register::<Value>("OldName").unwrap();
+            types.register_no_default::<Value>("Value").unwrap();
             "OldName"
         };
         let source = format!("sheet app {{ cell x: {name}; }}");
@@ -1426,7 +1493,7 @@ fn native_catalog_binding_is_explicit_and_environment_owned() {
     #[derive(Clone, Debug, Default, PartialEq)]
     struct Native;
     let mut types = TypeRegistry::new();
-    types.register::<Native>("Native");
+    types.register::<Native>("Native").unwrap();
     let mut builder = CompositionBuilder::new(types.clone());
     builder
         .parameter("value", TypeShape::Named(std::any::TypeId::of::<Native>()))

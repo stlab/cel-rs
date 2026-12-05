@@ -340,6 +340,44 @@ struct Plan {
 pub struct ValueType(Arc<Plan>);
 
 impl ValueType {
+    /// Combines optional capabilities from two descriptors of the same opaque leaf.
+    ///
+    /// Retains the receiver's diagnostic name. Neither input descriptor changes.
+    ///
+    /// # Errors
+    /// Rejects structural descriptors, different nominal identities, and layout mismatches.
+    ///
+    /// - Complexity: O(n) time and result space for the receiver's diagnostic name size n.
+    ///
+    /// # Examples
+    /// ```
+    /// use cel_runtime::{ValueType, value_type::Leaf};
+    /// let cloneable = ValueType::cloneable_leaf::<String>();
+    /// let comparable = ValueType::leaf::<String>().with_equality::<Leaf<String>>().unwrap();
+    /// let combined = cloneable.merge_leaf_capabilities(&comparable).unwrap();
+    /// assert!(combined.can_clone_for_argument() && combined.can_compare());
+    /// assert!(!cloneable.can_compare());
+    /// ```
+    pub fn merge_leaf_capabilities(&self, other: &Self) -> anyhow::Result<Self> {
+        let ValueKind::Leaf(id) = self.kind() else {
+            anyhow::bail!("capability merging requires matching opaque leaves");
+        };
+        other.validate_opaque_leaf(*id)?;
+        anyhow::ensure!(
+            self.layout() == other.layout(),
+            "opaque leaf layout mismatch"
+        );
+        let mut merged = self.clone();
+        let plan = Arc::make_mut(&mut merged.0);
+        plan.clone_hook = plan.clone_hook.or(other.0.clone_hook);
+        plan.equality_hook = plan.equality_hook.or(other.0.equality_hook);
+        plan.debug_hook = plan.debug_hook.or(other.0.debug_hook);
+        plan.cloneable |= other.0.cloneable;
+        plan.comparable |= other.0.comparable;
+        plan.debuggable |= other.0.debuggable;
+        Ok(merged)
+    }
+
     /// Sets an opaque leaf's diagnostic name without changing identity or capabilities.
     ///
     /// Structural descriptors retain their recursively defined names.
@@ -935,6 +973,49 @@ unsafe fn debug_leaf<T: Debug>(pointer: *const u8, output: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::{ValueKind, ValueType, same_kind};
+
+    /// Unions independent leaf capabilities without changing either input.
+    #[test]
+    fn merging_leaf_capabilities_preserves_inputs() {
+        use crate::{Leaf, OwnedValue};
+        let cloneable = ValueType::cloneable_leaf::<String>().with_type_name("Text");
+        let comparable = ValueType::leaf::<String>()
+            .with_equality::<Leaf<String>>()
+            .unwrap()
+            .with_debug::<Leaf<String>>()
+            .unwrap();
+        for (left, right) in [(&cloneable, &comparable), (&comparable, &cloneable)] {
+            let merged = left.merge_leaf_capabilities(right).unwrap();
+            assert_eq!(merged.type_name(), left.type_name());
+            let owner = OwnedValue::new::<Leaf<String>>("value".into())
+                .with_value_type(merged)
+                .unwrap();
+            let copy = owner.try_clone().unwrap();
+            assert!(owner.try_eq(&copy).unwrap());
+            assert!(owner.try_debug().is_ok());
+        }
+        assert!(cloneable.can_clone_for_argument());
+        assert!(!cloneable.can_compare());
+        assert!(!cloneable.can_debug());
+        assert!(!comparable.can_clone_for_argument());
+        assert!(comparable.can_compare());
+        assert!(comparable.can_debug());
+    }
+
+    /// Rejects different nominal identities and structural descriptors in either position.
+    #[test]
+    fn merging_leaf_capabilities_rejects_nonmatching_leaves() {
+        let leaf = ValueType::leaf::<i32>();
+        for other in [
+            ValueType::leaf::<u32>(),
+            ValueType::array(leaf.clone()),
+            ValueType::tuple(vec![]).unwrap(),
+            ValueType::callable(vec![], leaf.clone()),
+        ] {
+            assert!(leaf.merge_leaf_capabilities(&other).is_err());
+            assert!(other.merge_leaf_capabilities(&leaf).is_err());
+        }
+    }
 
     /// Rejects structural descriptors when a legacy host conversion names only a leaf.
     #[test]

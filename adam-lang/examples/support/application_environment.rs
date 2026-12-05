@@ -160,10 +160,10 @@ fn leaf<T: Clone + PartialEq + std::fmt::Debug + 'static>(name: &'static str) ->
 /// See the [module example](self).
 pub fn application_environment() -> ApplicationEnvironment {
     let mut types = TypeRegistry::new();
-    types.register::<Widget>("Widget");
-    types.register::<Widget>("WidgetAlias");
-    types.register::<Other>("Other");
-    types.register::<Handle<i32>>("Handle(i32)");
+    types.register::<Widget>("Widget").unwrap();
+    types.register::<Widget>("WidgetAlias").unwrap();
+    types.register::<Other>("Other").unwrap();
+    types.register::<Handle<i32>>("Handle(i32)").unwrap();
     types
         .register_type_function(
             "Handle",
@@ -171,8 +171,8 @@ pub fn application_environment() -> ApplicationEnvironment {
             ResolvedLeafType::leaf::<Handle<i32>>("Handle(i32)").unwrap(),
         )
         .unwrap();
-    types.register::<Strict>("OldDefault");
-    types.register_no_default::<Strict>("Strict");
+    types.register::<Strict>("OldDefault").unwrap();
+    types.register_no_default::<Strict>("Strict").unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let mut lookup = OpLookup::new();
     lookup.register_function("widget", MakeWidget).unwrap();

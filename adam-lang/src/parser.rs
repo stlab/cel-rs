@@ -837,7 +837,7 @@ mod tests {
         #[derive(PartialEq, Clone, Debug)]
         struct NoDef(i32);
         let mut reg = TypeRegistry::new();
-        reg.register_no_default::<NoDef>("NoDef");
+        reg.register_no_default::<NoDef>("NoDef").unwrap();
         let mut p = AdamParser::new(reg, OpLookup::new());
         let result = p.parse_str("sheet s { cell x: NoDef; }");
         assert!(result.is_err());
@@ -847,7 +847,7 @@ mod tests {
     #[test]
     fn parse_cell_initializer_supports_registry_typed_arrays() {
         let mut reg = TypeRegistry::new();
-        reg.register_no_default::<Custom>("Custom");
+        reg.register_no_default::<Custom>("Custom").unwrap();
         let mut parser = AdamParser::new(reg, custom_lookup());
 
         let parsed = parser

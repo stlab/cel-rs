@@ -146,7 +146,7 @@ mod tests {
             }",
         );
         let mut registry = TypeRegistry::new();
-        registry.register_no_default::<Custom>("Custom");
+        registry.register_no_default::<Custom>("Custom").unwrap();
 
         let diagnostics = check_sheet(&sheet, &registry, &cel_parser::OpLookup::new());
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -157,7 +157,7 @@ mod tests {
     fn custom_array_annotations_reject_exact_scalar_type_mismatches() {
         let sheet = parse("sheet s { out values := [1]: [Custom]; }");
         let mut registry = TypeRegistry::new();
-        registry.register_no_default::<Custom>("Custom");
+        registry.register_no_default::<Custom>("Custom").unwrap();
 
         let diagnostics = check_sheet(&sheet, &registry, &cel_parser::OpLookup::new());
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");

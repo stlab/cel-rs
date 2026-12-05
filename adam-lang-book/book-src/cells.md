@@ -106,8 +106,10 @@ Register a generic foreign leaf for cell storage with `TypeRegistry::register` o
 descriptor. Containing array and tuple shapes need no additional registration.
 Built-in range applications already have these signatures; storing a range in a cell
 still requires Adam leaf registration. Argument aliases select the same signature:
-after `register::<i32>("Integer")`, `RangeInclusive(Integer)` and
+after `register::<i32>("Integer")?`, `RangeInclusive(Integer)` and
 `RangeInclusive(i32)` resolve to the same nominal type.
+Handle registration errors: an alias cannot conflict with a zero-operand type
+function selecting a different nominal result.
 
 `Fn((A, B), R)` describes a callable with two parameters; `(A,)` and `()` describe one
 and zero parameters. A callable has no default and requires an initializer. Every Adam

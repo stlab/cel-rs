@@ -24,8 +24,8 @@ fn leaf<T: 'static>(name: &'static str) -> ResolvedLeafType {
 /// Installs real constructors and accessors and their corresponding type annotations.
 fn environment() -> (TypeRegistry, OpLookup) {
     let mut registry = TypeRegistry::new();
-    registry.register::<TestPoint>("TestPoint");
-    registry.register::<OtherPoint>("OtherPoint");
+    registry.register::<TestPoint>("TestPoint").unwrap();
+    registry.register::<OtherPoint>("OtherPoint").unwrap();
     let mut lookup = OpLookup::new();
     lookup
         .register_record(RecordSchema {
