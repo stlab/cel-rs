@@ -65,6 +65,398 @@ fn mounted(make: ModelFactory) -> (VirtualDom, SheetHandle, Rc<RefCell<Observed>
     (dom, sheet, observed)
 }
 
+/// Retains typed action deliveries and the originating installation.
+#[derive(Default)]
+struct Actions {
+    sheet: Option<SheetHandle>,
+    values: Vec<String>,
+    outcomes: Vec<HostOutcome>,
+}
+
+/// Builds a derived string gated by an independently editable requirement.
+fn action_factory() -> ModelFactory {
+    Rc::new(|| {
+        crate::build_sheet(
+            r#"sheet actions {
+                cell ready: bool = true;
+                cell text: String = "first" require { ready, permitted; };
+                out argument := text;
+            }"#,
+            "actions.adm2",
+        )
+    })
+}
+
+/// Mounts a typed action whose callback edits the same model.
+fn action_host() -> Element {
+    let actions: Rc<RefCell<Actions>> = consume_context();
+    let outcomes = actions.clone();
+    let sheet = use_sheet(
+        action_factory(),
+        SheetOptions::default(),
+        EventHandler::new(move |event: SheetEvent| {
+            outcomes.borrow_mut().outcomes.push(event.outcome);
+        }),
+    )
+    .unwrap();
+    actions.borrow_mut().sheet = Some(sheet);
+    let bind = use_hook(move || sheet.typed_cell::<String>("argument").unwrap());
+    rsx! {
+        Button {
+            bind,
+            onaction: move |value| {
+                actions.borrow_mut().values.push(value);
+                sheet.cell("text").submit("from callback".into());
+            },
+            "Activate"
+        }
+    }
+}
+
+/// Dispatches a queued native click without first updating the rendered props.
+fn click(dom: &VirtualDom, target: ::dioxus::core::ElementId) {
+    dioxus_html::set_event_converter(Box::new(dioxus_html::SerializedHtmlEventConverter));
+    dom.runtime().handle_event(
+        "click",
+        Event::new(
+            Rc::new(dioxus_html::PlatformEventData::new(Box::<
+                dioxus_html::SerializedMouseData,
+            >::default(
+            ))),
+            true,
+        )
+        .into_any(),
+        target,
+    );
+}
+
+/// Rechecks queued activation against live requirements and releases ownership before callbacks.
+#[test]
+fn typed_action_rechecks_validity_and_releases_borrow() {
+    let actions = Rc::new(RefCell::new(Actions::default()));
+    let mut dom = VirtualDom::new(action_host);
+    dom.provide_root_context(actions.clone());
+    let mutations = dom.rebuild_to_vec();
+    let target = mutations
+        .edits
+        .iter()
+        .find_map(|mutation| match mutation {
+            ::dioxus::core::Mutation::NewEventListener { name, id } if name == "click" => Some(*id),
+
+            _ => None,
+        })
+        .unwrap();
+    let sheet = actions.borrow().sheet.unwrap();
+    let bind = sheet.typed_cell::<String>("argument").unwrap();
+    assert!(bind.is_valid().unwrap());
+    assert!(sheet.cell("argument").view().unwrap().flags.readonly);
+    sheet.cell("ready").submit("false".into());
+    assert_eq!(bind.clone_argument(), Ok(None));
+    click(&dom, target);
+    assert!(actions.borrow().values.is_empty());
+
+    sheet.cell("ready").submit("true".into());
+    sheet.cell("text").submit("latest".into());
+    click(&dom, target);
+    assert_eq!(actions.borrow().values, ["latest"]);
+    assert_eq!(bind.clone_argument(), Ok(Some("from callback".into())));
+
+    sheet
+        .replace(action_factory(), SheetOptions::default())
+        .unwrap();
+    assert_eq!(bind.is_valid(), Err(BindingError::RetiredInstance));
+    assert_eq!(bind.clone_argument(), Err(BindingError::RetiredInstance));
+    click(&dom, target);
+    assert_eq!(actions.borrow().values, ["latest"]);
+    assert!(matches!(
+        actions.borrow().outcomes.last(),
+        Some(HostOutcome::Rejected(HostRejection::Binding(
+            BindingError::RetiredInstance
+        )))
+    ));
+    dom.render_immediate_to_vec();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("role=\"alert\""), "{html}");
+    assert!(
+        html.contains("model instance is permanently retired"),
+        "{html}"
+    );
+}
+
+/// Updates the native disabled state from transitive requirements, not output readonly state.
+#[test]
+fn typed_action_render_tracks_requirement_validity() {
+    let actions = Rc::new(RefCell::new(Actions::default()));
+    let mut dom = VirtualDom::new(action_host);
+    dom.provide_root_context(actions.clone());
+    dom.rebuild_in_place();
+    let sheet = actions.borrow().sheet.unwrap();
+    let enabled = dioxus_ssr::render(&dom);
+    assert!(enabled.contains("<button"), "{enabled}");
+    assert!(!enabled.contains("disabled"), "{enabled}");
+    sheet.cell("ready").submit("false".into());
+    dom.render_immediate_to_vec();
+    let disabled = dioxus_ssr::render(&dom);
+    assert!(disabled.contains("disabled"), "{disabled}");
+    assert!(
+        !sheet
+            .typed_cell::<String>("argument")
+            .unwrap()
+            .is_valid()
+            .unwrap()
+    );
+    sheet.cell("ready").submit("true".into());
+    dom.render_immediate_to_vec();
+    let enabled = dioxus_ssr::render(&dom);
+    assert!(!enabled.contains("disabled"), "{enabled}");
+}
+
+/// Resolves host-schema aliases and refuses authored cells omitted from that schema.
+#[test]
+fn typed_action_uses_host_schema_keys() {
+    let make: ModelFactory = Rc::new(|| {
+        let mut built = action_factory()()?;
+        built
+            .keys
+            .insert("host-argument".into(), built.keys["argument"]);
+        built.keys.shift_remove("text");
+        Ok(built)
+    });
+    let (_dom, sheet, _) = mounted(make);
+    let binding = sheet.typed_cell::<String>("host-argument").unwrap();
+    assert!(binding.is_valid().unwrap());
+    assert_eq!(binding.clone_argument().unwrap().as_deref(), Some("first"));
+    assert!(matches!(
+        sheet.typed_cell::<String>("text"),
+        Err(BindingError::UnknownKey(key)) if key == "text"
+    ));
+}
+
+/// Keeps action argument bounds independent of core cell equality requirements.
+#[derive(Clone)]
+struct NoEquality(Vec<String>);
+
+/// Type-checks component props for an argument with no equality operation.
+fn no_equality_action(sheet: SheetHandle) -> Result<Element, BindingError> {
+    let bind = sheet.typed_cell::<NoEquality>("argument")?;
+    let handler = EventHandler::new(|value: NoEquality| {
+        assert!(!value.0.is_empty());
+    });
+    let props = ButtonProps {
+        bind: bind.clone(),
+        onaction: handler,
+        children: rsx! { "Send" },
+    };
+    assert!(props == props.clone());
+    Ok(rsx! { Button { bind, onaction: handler, "Send" } })
+}
+
+/// Compares action props by binding and callback identity, never the current cell value.
+#[test]
+fn typed_action_props_compare_binding_and_handler_identity() {
+    /// Retains two distinct scope-owned callback identities.
+    type Handlers = Rc<RefCell<Option<[EventHandler<String>; 2]>>>;
+
+    /// Allocates action callbacks inside a mounted scope.
+    fn callback_host() -> Element {
+        let _ = host();
+        let handlers: Handlers = consume_context();
+        *handlers.borrow_mut() = Some([
+            EventHandler::new(|_: String| {}),
+            EventHandler::new(|_: String| {}),
+        ]);
+        rsx! {}
+    }
+
+    let observed = Rc::new(RefCell::new(Observed::default()));
+    let handlers = Handlers::default();
+    let mut dom = VirtualDom::new(callback_host);
+    dom.provide_root_context(observed.clone());
+    dom.provide_root_context(handlers.clone());
+    dom.provide_root_context(action_factory());
+    dom.rebuild_in_place();
+    let sheet = observed.borrow().sheet.unwrap();
+    let [first_handler, second_handler] = handlers.borrow().unwrap();
+    {
+        let props = ButtonProps {
+            bind: sheet.typed_cell::<String>("argument").unwrap(),
+            onaction: first_handler,
+            children: rsx! { "Send" },
+        };
+        assert!(props == props.clone());
+        sheet.cell("text").submit("changed".into());
+        assert!(props.bind == sheet.typed_cell::<String>("argument").unwrap());
+        let other_cell = ButtonProps {
+            bind: sheet.typed_cell::<String>("text").unwrap(),
+            ..props.clone()
+        };
+        assert!(props != other_cell);
+        let other_handler = ButtonProps {
+            onaction: second_handler,
+            ..props.clone()
+        };
+        assert!(props != other_handler);
+        sheet
+            .replace(action_factory(), SheetOptions::default())
+            .unwrap();
+        let other_installation = ButtonProps {
+            bind: sheet.typed_cell::<String>("argument").unwrap(),
+            ..props.clone()
+        };
+        assert!(props != other_installation);
+    }
+}
+
+/// Rejects missing keys, wrong argument types, and expired scopes without inventing values.
+#[test]
+fn typed_action_reports_key_type_and_unavailable_errors() {
+    let (dom, sheet, _) = mounted(action_factory());
+    assert!(matches!(
+        sheet.typed_cell::<String>("missing"),
+        Err(BindingError::UnknownKey(key)) if key == "missing"
+    ));
+    let mismatch = BindingError::TypeMismatch {
+        key: "argument".into(),
+        expected: std::any::TypeId::of::<i32>(),
+        actual: std::any::TypeId::of::<String>(),
+    };
+    assert!(matches!(
+        sheet.typed_cell::<i32>("argument"),
+        Err(error) if error == mismatch
+    ));
+    assert!(mismatch.to_string().contains("argument"));
+    // Core registration requires PartialEq; the binding and component do not.
+    dom.in_runtime(|| {
+        assert!(matches!(
+            no_equality_action(sheet),
+            Err(BindingError::TypeMismatch { expected, .. })
+                if expected == std::any::TypeId::of::<NoEquality>()
+        ));
+    });
+    let bind = sheet.typed_cell::<String>("argument").unwrap();
+    drop(dom);
+    assert_eq!(bind.is_valid(), Err(BindingError::Unavailable));
+    assert_eq!(bind.clone_argument(), Err(BindingError::Unavailable));
+    assert!(matches!(
+        sheet.typed_cell::<String>("argument"),
+        Err(BindingError::Unavailable)
+    ));
+}
+
+/// Uses contributing requirements rather than writability or unrelated requirements.
+#[test]
+fn typed_action_accepts_forced_derived_and_output_cells() {
+    let make: ModelFactory = Rc::new(|| {
+        crate::build_sheet(
+            r#"sheet s {
+                cell input: String = "value";
+                cell derived: String = "";
+                cell forced: String = "";
+                cell other: i32 = -1 require { other > 0, unrelated; };
+                relationship { derived := input; input := derived; }
+                relationship { forced := "fixed"; }
+                out argument := derived;
+            }"#,
+            "capabilities.adm2",
+        )
+    });
+    let (_dom, sheet, _) = mounted(make);
+    sheet.cell("input").submit("value".into());
+    assert!(
+        !sheet
+            .typed_cell::<i32>("other")
+            .unwrap()
+            .is_valid()
+            .unwrap()
+    );
+    let forced = sheet.cell("forced").view().unwrap();
+    assert!(forced.flags.disabled && forced.flags.forced);
+    assert!(sheet.cell("argument").view().unwrap().flags.readonly);
+    let derived = ["input", "derived"]
+        .into_iter()
+        .find(|key| !sheet.cell(key).view().unwrap().is_source)
+        .unwrap();
+    for (key, expected) in [
+        (derived, "value"),
+        ("forced", "fixed"),
+        ("argument", "value"),
+    ] {
+        let binding = sheet.typed_cell::<String>(key).unwrap();
+        assert!(binding.is_valid().unwrap());
+        assert_eq!(binding.clone_argument().unwrap().as_deref(), Some(expected));
+    }
+}
+
+/// Mounts a compound action that mutates its owned argument independently of the model.
+fn compound_action_host() -> Element {
+    let make: ModelFactory = consume_context();
+    let actions: Rc<RefCell<Actions>> = consume_context();
+    let sheet = use_sheet(make, SheetOptions::default(), EventHandler::new(|_| {})).unwrap();
+    actions.borrow_mut().sheet = Some(sheet);
+    rsx! {
+        Button {
+            bind: sheet.typed_cell::<Vec<Vec<String>>>("compound").unwrap(),
+            onaction: move |mut value: Vec<Vec<String>>| {
+                value[0][0].push_str(" callback");
+                actions.borrow_mut().values.push(value[0][0].clone());
+            },
+            "Send compound"
+        }
+    }
+}
+
+/// Returns independent nested owned values without requiring scalar codecs.
+#[test]
+fn typed_action_compound_clones_are_independent() {
+    let make: ModelFactory = Rc::new(|| {
+        let mut built = action_factory()()?;
+        let id = built.parsed.add_cell(vec![vec!["original".to_owned()]]);
+        built.parsed.cell_names.insert(
+            "compound".into(),
+            (
+                id,
+                adam_lang::type_registry::TypeShape::Named(
+                    std::any::TypeId::of::<Vec<Vec<String>>>(),
+                ),
+            ),
+        );
+        built.keys.insert("compound".into(), id);
+        built.labels = crate::labels_from_cell_names(&built.parsed, &built.parsed.cell_names);
+        built.parsed.propagate().unwrap();
+        Ok(built)
+    });
+    let actions = Rc::new(RefCell::new(Actions::default()));
+    let mut dom = VirtualDom::new(compound_action_host);
+    dom.provide_root_context(actions.clone());
+    dom.provide_root_context(make);
+    let mutations = dom.rebuild_to_vec();
+    let sheet = actions.borrow().sheet.unwrap();
+    let target = mutations
+        .edits
+        .iter()
+        .find_map(|mutation| match mutation {
+            ::dioxus::core::Mutation::NewEventListener { name, id } if name == "click" => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    let bind = sheet.typed_cell::<Vec<Vec<String>>>("compound").unwrap();
+    assert!(!sheet.cell("compound").view().unwrap().codec_supported);
+    let mut first = bind.clone_argument().unwrap().unwrap();
+    let mut second = bind.clone_argument().unwrap().unwrap();
+    first[0][0].push_str(" changed");
+    second[0].push("second".into());
+    assert_eq!(first, [vec!["original changed"]]);
+    assert_eq!(second, [vec!["original", "second"]]);
+    assert_eq!(bind.clone_argument().unwrap().unwrap(), [vec!["original"]]);
+    click(&dom, target);
+    click(&dom, target);
+    assert_eq!(
+        actions.borrow().values,
+        ["original callback", "original callback"]
+    );
+    assert_eq!(bind.clone_argument().unwrap().unwrap(), [vec!["original"]]);
+}
+
 /// Publishes navigation retirement to settled reactive consumers with its original diagnostic.
 #[test]
 fn navigation_publication_failure_notifies_reactive_consumers() {

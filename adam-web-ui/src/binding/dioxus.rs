@@ -8,8 +8,10 @@ use crate::{BuildError, Labels};
 use ::dioxus::prelude::*;
 use adam_lang::ParsedSheet;
 use std::{
+    any::{Any, TypeId},
     cell::{Cell, RefCell},
     collections::VecDeque,
+    marker::PhantomData,
     rc::Rc,
 };
 
@@ -234,6 +236,38 @@ impl SheetHandle {
             instance: self.instance(),
             key: name.into(),
         }
+    }
+
+    /// Binds an argument of the registered type to this exact installation.
+    ///
+    /// # Errors
+    /// Returns unknown-key, type-mismatch, unavailable, retired, or reentrancy errors.
+    ///
+    /// - Complexity: O(key bytes) expected lookup time and owned key space,
+    ///   plus queued outcome delivery.
+    ///
+    /// # Examples
+    /// Inside a mounted scope, `sheet.typed_cell::<String>("message")?`
+    /// creates a binding for [`Button`].
+    pub fn typed_cell<T: Any + Clone + 'static>(
+        &self,
+        key: &str,
+    ) -> Result<TypedCellBinding<T>, BindingError> {
+        let state = self
+            .state
+            .try_peek()
+            .map_err(|_| BindingError::Unavailable)?;
+        let binding = TypedCellBinding {
+            bind: CellBinding {
+                sheet: *self,
+                instance: state.instance.get(),
+                key: key.into(),
+            },
+            argument: PhantomData,
+        };
+        drop(state);
+        binding.inspect(|_, _, _| ())?;
+        Ok(binding)
     }
 
     /// Submits an ordered group and delivers each structured outcome to the host.
@@ -656,6 +690,136 @@ pub struct CellBinding {
     sheet: SheetHandle,
     instance: u64,
     key: Rc<str>,
+}
+
+/// Addresses a typed action argument in one model installation.
+///
+/// Equality compares binding identity, never the argument value. Cloning an
+/// argument uses `T::clone`; its ownership semantics are those of `T`.
+///
+/// # Examples
+/// See [`Button`] for a requirement-bound action.
+pub struct TypedCellBinding<T: Any + Clone + 'static> {
+    bind: CellBinding,
+    argument: PhantomData<fn() -> T>,
+}
+
+impl<T: Any + Clone + 'static> Clone for TypedCellBinding<T> {
+    /// Copies the binding identity without reading or cloning its argument.
+    fn clone(&self) -> Self {
+        Self {
+            bind: self.bind.clone(),
+            argument: PhantomData,
+        }
+    }
+}
+
+impl<T: Any + Clone + 'static> PartialEq for TypedCellBinding<T> {
+    /// Compares the originating owner, installation, and schema key.
+    ///
+    /// - Complexity: O(key bytes).
+    fn eq(&self, other: &Self) -> bool {
+        self.bind == other.bind
+    }
+}
+
+impl<T: Any + Clone + 'static> TypedCellBinding<T> {
+    /// Checks availability, installation, key, and type under one owner borrow.
+    ///
+    /// - Complexity: O(key bytes) expected lookup plus callback and queued outcome cost.
+    fn inspect<R>(
+        &self,
+        f: impl FnOnce(&ParsedSheet, adam_rs::CellId, &[Rc<CellView>]) -> R,
+    ) -> Result<R, BindingError> {
+        let sheet = self.bind.sheet;
+        let _ = sheet
+            .revision
+            .try_read()
+            .map_err(|_| BindingError::Unavailable)?;
+        let state = sheet
+            .state
+            .try_peek()
+            .map_err(|_| BindingError::Unavailable)?
+            .clone();
+        let result = (|| {
+            let owner = state
+                .owner
+                .try_borrow()
+                .map_err(|_| BindingError::ReentrantMutation)?;
+            if self.bind.instance != state.instance.get() {
+                return Err(BindingError::RetiredInstance);
+            }
+            owner.inspect_cell(&self.bind.key, |parsed, id| {
+                let actual = parsed.cell_type_id(id).ok_or(BindingError::Unavailable)?;
+                let expected = TypeId::of::<T>();
+                if actual != expected {
+                    return Err(BindingError::TypeMismatch {
+                        key: self.bind.key.to_string(),
+                        expected,
+                        actual,
+                    });
+                }
+                Ok(f(parsed, id, owner.views()))
+            })?
+        })();
+        sheet.drain_outcomes();
+        result
+    }
+
+    /// Returns batch-published requirement validity, independently of editor flags.
+    ///
+    /// # Errors
+    /// Returns unavailable, retired, key, type, or reentrancy errors.
+    ///
+    /// - Complexity: O(named cells + key bytes) plus queued outcome cost.
+    ///
+    /// # Examples
+    /// For a binding from [`SheetHandle::typed_cell`], `bind.is_valid()?`
+    /// determines whether its action is enabled.
+    pub fn is_valid(&self) -> Result<bool, BindingError> {
+        self.inspect(|_, _, views| {
+            views
+                .iter()
+                .find(|view| view.key == self.bind.key.as_ref())
+                .map(|view| view.flags.requirements_valid)
+                .ok_or_else(|| BindingError::UnknownKey(self.bind.key.to_string()))
+        })?
+    }
+
+    /// Clones the current argument, or returns `None` for unsatisfied live requirements.
+    ///
+    /// Checks core requirement validity and clones under one owner borrow. No owner
+    /// borrow remains on return, so an action callback may edit the model.
+    ///
+    /// # Errors
+    /// Returns unavailable, retired, key, type, or reentrancy errors.
+    ///
+    /// - Complexity: Core [`adam_rs::Sheet::cell_valid`] and `T::clone` costs,
+    ///   plus expected key lookup and queued outcome delivery.
+    ///
+    /// # Examples
+    /// For a binding from [`SheetHandle::typed_cell`],
+    /// `if let Some(value) = bind.clone_argument()? { consume(value); }`
+    /// activates only a requirement-valid argument.
+    pub fn clone_argument(&self) -> Result<Option<T>, BindingError> {
+        self.inspect(|parsed, id, _| {
+            if !parsed.cell_valid(id) {
+                return Ok(None);
+            }
+            parsed
+                .read::<T>(id)
+                .cloned()
+                .map(Some)
+                .map_err(|_| BindingError::Unavailable)
+        })?
+    }
+
+    /// Reports an activation error after releasing the model borrow.
+    ///
+    /// - Complexity: Host callback and queued outcome delivery cost.
+    pub(super) fn report(&self, error: BindingError) {
+        self.bind.report(HostRejection::Binding(error));
+    }
 }
 
 impl CellBinding {

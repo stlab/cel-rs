@@ -8,6 +8,7 @@
 //! [`HostOutcome::RecordingFailed`] accepts the model transaction but stops the
 //! recorder; do not roll accepted state back in response to that outcome.
 
+mod action;
 mod dioxus;
 mod history;
 mod owner;
@@ -15,7 +16,8 @@ mod recording;
 mod types;
 mod widgets;
 
-pub use dioxus::{CellBinding, SheetEvent, SheetHandle, use_sheet};
+pub use action::{Button, ButtonProps};
+pub use dioxus::{CellBinding, SheetEvent, SheetHandle, TypedCellBinding, use_sheet};
 pub use owner::SheetOwner;
 pub use recording::{CaptureError, PlaybackError, Recording};
 pub use types::*;

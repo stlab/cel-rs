@@ -343,6 +343,30 @@ impl SheetOwner {
         &self.views
     }
 
+    /// Resolves one host-schema key on a live model before inspecting its cell.
+    ///
+    /// # Errors
+    /// Returns retired-instance or unknown-key errors without invoking the callback.
+    ///
+    /// - Complexity: O(key bytes) expected lookup plus callback cost.
+    pub(super) fn inspect_cell<R>(
+        &self,
+        key: &str,
+        f: impl FnOnce(&ParsedSheet, CellId) -> R,
+    ) -> Result<R, BindingError> {
+        match &self.model {
+            ModelState::Live(built) => {
+                let id = built
+                    .keys
+                    .get(key)
+                    .copied()
+                    .ok_or_else(|| BindingError::UnknownKey(key.into()))?;
+                Ok(f(&built.parsed, id))
+            }
+            ModelState::Retired => Err(BindingError::RetiredInstance),
+        }
+    }
+
     /// Invokes a callback only on a live model.
     ///
     /// # Errors

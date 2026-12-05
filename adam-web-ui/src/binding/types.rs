@@ -4,6 +4,7 @@
 
 use crate::input::{InputError, NumberKind, NumericRange};
 use crate::{BuildError, BuiltSheet, RuntimeFailure, ValidationIssue};
+use std::any::TypeId;
 use std::rc::Rc;
 
 /// Constructs an initialized schema for an explicit new installation or playback.
@@ -183,6 +184,15 @@ pub enum PublicationError {
 pub enum BindingError {
     /// No cell has this schema key.
     UnknownKey(String),
+    /// The registered cell type differs from the requested action argument.
+    TypeMismatch {
+        /// Stable schema key.
+        key: String,
+        /// Requested argument type.
+        expected: TypeId,
+        /// Registered cell type.
+        actual: TypeId,
+    },
     /// The editor cannot write this cell, including explicit outputs.
     IncompatibleEditor(String),
     /// The cell has no exact scalar codec.
@@ -204,6 +214,16 @@ impl std::fmt::Display for BindingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnknownKey(key) => write!(f, "unknown cell key `{key}`"),
+            Self::TypeMismatch {
+                key,
+                expected,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "type mismatch for `{key}`: expected {expected:?}, found {actual:?}"
+                )
+            }
             Self::IncompatibleEditor(key) => write!(f, "incompatible editor for `{key}`"),
             Self::UnsupportedCodec(key) => write!(f, "unsupported scalar codec for `{key}`"),
             Self::RetiredInstance => f.write_str("model instance is permanently retired"),
