@@ -8,6 +8,7 @@
 //! recorder; do not roll accepted state back in response to that outcome.
 
 mod dioxus;
+mod history;
 mod owner;
 mod recording;
 mod types;
