@@ -65,6 +65,102 @@ fn mounted(make: ModelFactory) -> (VirtualDom, SheetHandle, Rc<RefCell<Observed>
     (dom, sheet, observed)
 }
 
+/// Publishes navigation retirement to settled reactive consumers with its original diagnostic.
+#[test]
+fn navigation_publication_failure_notifies_reactive_consumers() {
+    /// Retains memo evaluations independently of the model and event callback.
+    type Availability = Rc<RefCell<Vec<Result<bool, BindingError>>>>;
+
+    /// Tracks navigation availability through a memo without another reactive trigger.
+    #[component]
+    fn AvailabilityObserver(sheet: SheetHandle) -> Element {
+        let observed: Availability = consume_context();
+        let available = use_memo(move || sheet.can_undo());
+        observed.borrow_mut().push(available());
+        rsx! {}
+    }
+
+    /// Mounts the normal callback fixture and a reactive availability observer.
+    fn app() -> Element {
+        let _ = host();
+        let observed: Rc<RefCell<Observed>> = consume_context();
+        let sheet = observed.borrow().sheet.unwrap();
+        rsx! { AvailabilityObserver { sheet } }
+    }
+
+    let captures = Rc::new(Cell::new(0));
+    let fail = Rc::new(Cell::new(false));
+    let capture_count = captures.clone();
+    let should_fail = fail.clone();
+    let make: ModelFactory = Rc::new(move || {
+        let mut built = factory()()?;
+        let id = built.keys["x"];
+        let captures = capture_count.clone();
+        let fail = should_fail.clone();
+        built.labels.cells.get_mut(&id).unwrap().capture = Box::new(move |parsed| {
+            captures.set(captures.get() + 1);
+            if fail.get() {
+                Err(crate::input::InputError::UnsupportedEditor(
+                    "undo capture failed".into(),
+                ))
+            } else {
+                Ok(parsed.read::<i32>(id).unwrap().to_string())
+            }
+        });
+        Ok(built)
+    });
+    let observed = Rc::new(RefCell::new(Observed::default()));
+    let availability = Availability::default();
+    let mut dom = VirtualDom::new(app);
+    dom.provide_root_context(observed.clone());
+    dom.provide_root_context(availability.clone());
+    dom.provide_root_context(make);
+    dom.rebuild_in_place();
+    let sheet = observed.borrow().sheet.unwrap();
+    sheet.start_recording("s/v1".into(), &["result"]).unwrap();
+    sheet.cell("x").submit("5".into());
+    dom.render_immediate_to_vec();
+    assert_eq!(availability.borrow().last(), Some(&Ok(true)));
+    let recording = sheet.last_recording().unwrap();
+    let before = captures.get();
+    observed.borrow_mut().events.clear();
+    fail.set(true);
+
+    let error = sheet.undo().unwrap_err();
+    dom.render_immediate_to_vec();
+    assert_eq!(
+        availability.borrow().last(),
+        Some(&Err(BindingError::RetiredInstance))
+    );
+    assert_eq!(
+        error,
+        BindingError::Publication(PublicationError::Input(
+            crate::input::InputError::UnsupportedEditor("undo capture failed".into())
+        ))
+    );
+    assert_eq!(captures.get(), before + 1);
+    assert!(Rc::ptr_eq(&recording, &sheet.last_recording().unwrap()));
+    assert_eq!(
+        sheet.inspect(|_, _| panic!("retired model must not be inspected")),
+        Err::<(), _>(BindingError::RetiredInstance)
+    );
+    assert_eq!(sheet.undo(), Err(BindingError::RetiredInstance));
+    assert_eq!(sheet.redo(), Err(BindingError::RetiredInstance));
+    assert_eq!(captures.get(), before + 1);
+    let observed = observed.borrow();
+    assert_eq!(observed.events.len(), 1);
+    assert!(matches!(
+        &observed.events[0],
+        (
+            HostOutcome::Rejected(HostRejection::Input(
+                crate::input::InputError::UnsupportedEditor(message)
+            )),
+            None,
+            Err(BindingError::RetiredInstance)
+        ) if message == "undo capture failed"
+    ));
+}
+
 /// Accepts an invalid initial requirement without disabling its input.
 #[test]
 fn owner_publishes_initial_false_output_requirement() {

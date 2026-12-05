@@ -68,8 +68,8 @@ impl SheetOwner {
     /// # Examples
     /// See [`SheetOwner`].
     pub fn new(built: BuiltSheet, options: SheetOptions) -> Result<Self, BuildError> {
-        let views =
-            publish(&built, &[]).map_err(|error| BuildError::Publication(Box::new(error)))?;
+        let views = publish(&built, &[])
+            .map_err(|error| BuildError::Publication(Box::new(error.into())))?;
         let history = options.history.then(|| SheetHistory::new(&built.parsed));
         Ok(Self {
             model: ModelState::Live(Box::new(built)),
@@ -122,7 +122,7 @@ impl SheetOwner {
         built.parsed.clear_changed();
         let views = match publish(&built, &self.views) {
             Ok(views) => views,
-            Err(error) => return HostOutcome::Rejected(error),
+            Err(error) => return HostOutcome::Rejected(error.into()),
         };
         if let Some(history) = &mut self.history {
             history.record(&built.parsed);
@@ -157,7 +157,8 @@ impl SheetOwner {
     /// Restores the preceding checkpoint, or returns false without changes.
     ///
     /// # Errors
-    /// Returns an availability or publication error; publication failure retires the model.
+    /// Returns `RetiredInstance` when unavailable, or `Publication` with the original
+    /// owned diagnostic after discarding a model that could not publish.
     ///
     /// - Complexity: Checkpoint restore and publication costs when a step exists.
     ///
@@ -170,7 +171,8 @@ impl SheetOwner {
     /// Restores the following checkpoint, or returns false without changes.
     ///
     /// # Errors
-    /// Returns an availability or publication error; publication failure retires the model.
+    /// Returns `RetiredInstance` when unavailable, or `Publication` with the original
+    /// owned diagnostic after discarding a model that could not publish.
     ///
     /// - Complexity: Checkpoint restore and publication costs when a step exists.
     ///
@@ -199,9 +201,9 @@ impl SheetOwner {
         }
         match publish(built, &self.views) {
             Ok(views) => self.views = views,
-            Err(_) => {
+            Err(error) => {
                 self.model = ModelState::Retired;
-                return Err(BindingError::Unavailable);
+                return Err(BindingError::Publication(error));
             }
         }
         Ok(true)
@@ -408,7 +410,7 @@ fn prepare(
 fn publish(
     built: &BuiltSheet,
     previous: &[Rc<CellView>],
-) -> Result<Vec<Rc<CellView>>, HostRejection> {
+) -> Result<Vec<Rc<CellView>>, PublicationError> {
     let sheet = &built.parsed;
     let validity = sheet.cell_validity();
     let outputs: HashSet<CellId> = sheet.out_cells().collect();
@@ -434,9 +436,11 @@ fn publish(
         .iter()
         .enumerate()
         .map(|(index, (key, &id))| {
-            let meta = built.labels.cells.get(&id).ok_or_else(|| {
-                HostRejection::Binding(BindingError::UnsupportedCodec(key.clone()))
-            })?;
+            let meta = built
+                .labels
+                .cells
+                .get(&id)
+                .ok_or_else(|| PublicationError::UnsupportedCodec(key.clone()))?;
             let state = &validity[&id];
             let mut issues: Vec<_> = state
                 .violations
@@ -461,7 +465,7 @@ fn publish(
                 })
                 .collect();
             let text = if meta.codec_supported {
-                (meta.capture)(sheet).map_err(HostRejection::Input)?
+                (meta.capture)(sheet).map_err(PublicationError::Input)?
             } else {
                 (meta.display)(sheet)
             };
@@ -480,7 +484,7 @@ fn publish(
                 .as_ref()
                 .map(|range| range(sheet))
                 .transpose()
-                .map_err(HostRejection::Input)?;
+                .map_err(PublicationError::Input)?;
             let flags = CellFlags {
                 disabled: forced || !relevant,
                 readonly: outputs.contains(&id),

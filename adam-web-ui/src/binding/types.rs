@@ -156,7 +156,23 @@ pub struct CellView {
     pub issues: Vec<ValidationIssue>,
 }
 
-/// Distinguishes key, editor, capability, and owner-lifetime failures.
+/// Retains an independently owned failure to encode or describe a publication.
+///
+/// # Examples
+/// ```
+/// use adam_web_ui::{binding::PublicationError, input::InputError};
+/// let error = PublicationError::Input(InputError::Lexical("invalid value".into()));
+/// assert!(matches!(error, PublicationError::Input(_)));
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublicationError {
+    /// An exact-value or numeric-range capability failed.
+    Input(InputError),
+    /// A named cell has no publication metadata.
+    UnsupportedCodec(String),
+}
+
+/// Distinguishes key, editor, capability, publication, and owner-lifetime failures.
 ///
 /// # Examples
 /// ```
@@ -175,6 +191,8 @@ pub enum BindingError {
     RetiredInstance,
     /// No usable model is available.
     Unavailable,
+    /// Publication failed after navigation, retiring the model without recovery.
+    Publication(PublicationError),
     /// Another transaction currently owns the candidate.
     ReentrantMutation,
 }
@@ -190,6 +208,7 @@ impl std::fmt::Display for BindingError {
             Self::UnsupportedCodec(key) => write!(f, "unsupported scalar codec for `{key}`"),
             Self::RetiredInstance => f.write_str("model instance is permanently retired"),
             Self::Unavailable => f.write_str("model is unavailable"),
+            Self::Publication(error) => write!(f, "model publication failed: {error:?}"),
             Self::ReentrantMutation => f.write_str("model transaction is already in progress"),
         }
     }
@@ -213,6 +232,18 @@ pub enum HostRejection {
     Binding(BindingError),
     /// A mutating write failed; its candidate was discarded without propagation.
     Mutation(RuntimeFailure),
+}
+
+impl From<PublicationError> for HostRejection {
+    /// Preserves the publication diagnostic in its corresponding host outcome category.
+    fn from(error: PublicationError) -> Self {
+        match error {
+            PublicationError::Input(error) => Self::Input(error),
+            PublicationError::UnsupportedCodec(key) => {
+                Self::Binding(BindingError::UnsupportedCodec(key))
+            }
+        }
+    }
 }
 
 /// Returns every transaction outcome to the host without choosing recovery.

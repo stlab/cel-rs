@@ -314,6 +314,9 @@ impl SheetHandle {
 
     /// Publishes the preceding checkpoint without committing or recording writes.
     ///
+    /// Publication failure retires the installation and delivers its original
+    /// rejection diagnostic after releasing the model borrow.
+    ///
     /// # Errors
     /// Returns availability, publication, or reentrancy errors.
     ///
@@ -327,6 +330,9 @@ impl SheetHandle {
 
     /// Publishes the following checkpoint without committing or recording writes.
     ///
+    /// Publication failure has the same retirement and notification guarantees
+    /// as [`Self::undo`].
+    ///
     /// # Errors
     /// Returns availability, publication, or reentrancy errors.
     ///
@@ -338,7 +344,7 @@ impl SheetHandle {
         self.navigate(HistoryDirection::Redo)
     }
 
-    /// Delivers successful history navigation after releasing the mutable borrow.
+    /// Notifies navigation or retirement after releasing the mutable borrow.
     ///
     /// - Complexity: History navigation, publication, and queued callback costs.
     fn navigate(&self, direction: HistoryDirection) -> Result<bool, BindingError> {
@@ -349,19 +355,26 @@ impl SheetHandle {
                     HistoryDirection::Undo => owner.undo(),
                     HistoryDirection::Redo => owner.redo(),
                 };
-                if owner.inspect(|_, _| ()).is_err() {
+                if matches!(&result, Err(BindingError::Publication(_))) {
                     state.instance.set(next_instance());
                 }
                 result
             }
             Err(_) => Err(BindingError::ReentrantMutation),
         };
-        if matches!(result, Ok(true)) {
-            self.publish();
-            self.emit_change(
-                HostOutcome::Accepted,
-                Some(ModelChange::Navigated(direction)),
-            );
+        match &result {
+            Ok(true) => {
+                self.publish();
+                self.emit_change(
+                    HostOutcome::Accepted,
+                    Some(ModelChange::Navigated(direction)),
+                );
+            }
+            Err(BindingError::Publication(error)) => {
+                self.publish();
+                self.emit(HostOutcome::Rejected(error.clone().into()));
+            }
+            _ => {}
         }
         self.drain_outcomes();
         result

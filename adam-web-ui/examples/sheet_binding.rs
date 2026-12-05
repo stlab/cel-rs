@@ -146,7 +146,7 @@ enum Policy {
     Terminate,
 }
 
-/// Selects recovery for discarded model rejections, never for input/configuration errors.
+/// Selects termination for fatal outcomes and reporting for every other outcome.
 fn policy(outcome: &HostOutcome) -> Policy {
     match outcome {
         HostOutcome::Fatal(_) => Policy::Terminate,
@@ -302,9 +302,9 @@ fn report_build(
 
 /// Handles host outcomes after the owner borrow has been released.
 ///
-/// Recovery is explicit for validation/mutation rejection. Recording failure is
-/// already accepted, so this handler does not undo its publication or history.
-/// - Complexity: Diagnostic rendering and optional reconstruction/persistence cost.
+/// Committed groups enter the host journal, including recorder failures. Rejections
+/// report diagnostics without reconstruction; fatal outcomes persist and terminate.
+/// - Complexity: Diagnostic rendering, transferred groups, and optional persistence cost.
 fn handle_event(event: SheetEvent, mut status: Signal<String>, fatal: Signal<Option<String>>) {
     if let Some(ModelChange::Committed { transactions, .. }) = event.change {
         consume_context::<Signal<RecoveryState>>()

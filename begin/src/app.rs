@@ -27,7 +27,7 @@ const DEFAULT_EXAMPLE_NAME: &str = "diamond";
 /// Holds the signals that represent one successfully initialized sheet.
 #[derive(Clone, Copy, PartialEq)]
 struct LiveSheet {
-    /// The sole reactive owner of the accepted model and its journal.
+    /// The reactive model handle; `HostBoundary` owns the document journal.
     sheet: SheetHandle,
 }
 
