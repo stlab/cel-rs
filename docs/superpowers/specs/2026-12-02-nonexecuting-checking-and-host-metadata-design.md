@@ -504,3 +504,97 @@ RED/GREEN regressions, then run related graph/checker/LSP suites. Before pushing
 rerun the complete documented local gate at the repaired head. Update the
 handoff and PR, reply to and resolve verified repaired findings, and publish
 the required Talos review of the new pushed snapshot.
+
+## PR #310 parity repair addendum: type functions and Adam storage
+
+Status: approach and detailed design approved on 2026-12-04.
+
+The maintainer directs generic resolution to use type identity and to treat type
+functions like value functions, taking type identifiers and returning type
+identifiers. This intentionally supersedes the earlier requirement to preserve
+the executable resolver's spelling-based generic lookup.
+
+### Intent and approaches
+
+The `4998db7` review reproduces two independent complete-checking errors:
+unregistered range leaves pass Adam storage checking, and aliased generic
+arguments pass checking but fail executable compilation. Both fixes must apply
+to library consumers, not only editor diagnostics.
+
+| Approach | Tradeoff | Decision |
+| --- | --- | --- |
+| Resolve registered type functions by their name and ordered argument identities | Requires explicit identity-based signatures shared by runtime resolution and metadata | Selected by the maintainer |
+| Rewrite argument spellings to canonical names before the existing lookup | Leaves display strings as dispatch keys and requires repeated name reconstruction | Rejected as an incomplete identity model |
+| Restrict static checking to existing executable spellings | Avoids expanding runtime acceptance but makes aliases noninterchangeable | Rejected by the maintainer |
+
+### Type-function contract
+
+Resolve each type argument first. Select a type-function overload by its name,
+arity, and ordered argument type identities; obtain its registered result type
+identity. Source and diagnostic names do not participate in argument equality.
+Aliases of the same type select the same overload. Distinct nominal identities
+remain distinct even when their names match.
+
+Use Rust type identities at the executable boundary and catalog-local identities
+in exported metadata; never serialize Rust `TypeId` values. Preserve recursive
+array, tuple, and callable identity when they occur in arguments. An erased
+container carrier's Rust `TypeId` is not a substitute for its complete shape.
+The existing structural constructors retain their grammar and semantics.
+
+Built-in range constructors and application-registered concrete applications
+use declarative type-function signatures. Registration and projection must
+retain those signatures explicitly, rather than reconstructing them by parsing
+diagnostic names during lookup. Migrate dependent registration sites to the
+identity-based interface without a compatibility layer for spelling dispatch.
+Reject ambiguous duplicate signatures with different results explicitly.
+
+These are supported, registered applications, not arbitrary runtime
+monomorphization of Rust generics. Unknown constructors, wrong arities,
+unsupported argument identities, and unresolved arguments retain explicit
+diagnostics or unavailable-metadata findings as appropriate. Offline checking
+does not execute a host type resolver or type-function callback.
+
+For example, after `register::<i32>("Integer")`, both runtime and checking accept
+`RangeInclusive(Integer)` wherever they accept `RangeInclusive(i32)`. This does
+not create a distinct nominal integer type or register ranges as Adam cells.
+
+### Adam storage contract
+
+Carry the set of Adam-registered leaf identities separately from CEL value
+capabilities. Project membership from `TypeRegistry`; an operation result or
+built-in CEL type does not gain Adam storage eligibility merely by entering the
+CEL catalog.
+
+Keep this policy in an Adam-owned checking environment alongside the CEL
+environment, not in generic CEL clone/equality capabilities. Migrate Adam
+checking, native binding, metadata, and LSP callers consistently. Validate
+stored array, tuple, and callable shapes with the same recursive eligibility
+rules as executable Adam preparation. Preserve independently known failures
+when another leaf is unresolved.
+
+Unregistered ranges remain valid temporary CEL values, including filter
+results and closure arguments, but fail when stored in an Adam cell. Explicit
+Adam registration makes the same scalar or nested stored leaf eligible.
+Cell-storage membership does not authorize default construction or replace
+the existing capability checks.
+
+### Export, validation, and acceptance
+
+Export both type-function signatures and Adam storage membership using local
+catalog references. Validate all references, full shapes, duplicate signatures,
+and existing input bounds before exposing an imported environment. Keep native
+bindings host-only and tied to the CEL catalog they describe.
+
+Advance the strict artifact schema and checker contract together; require hosts
+to regenerate artifacts. The unreleased project needs no legacy-format loader
+or inferred membership fallback. Application/revision pinning and whole-snapshot
+replacement remain unchanged.
+
+Derive RED/GREEN parity tests from the public contracts: aliases and nested
+generic applications; distinct nominal types; unsupported signatures and
+conflicting registrations; callback nonexecution; runtime, source/module,
+export/import, and LSP agreement. Cover unregistered scalar and nested stored
+ranges, explicit registration, and temporary-range controls separately.
+Retain strict LL(1) syntax and the existing runtime-only value/solvability
+boundaries. Run focused suites, the full repository gate, and the required
+independent review/publication loop before delivery.

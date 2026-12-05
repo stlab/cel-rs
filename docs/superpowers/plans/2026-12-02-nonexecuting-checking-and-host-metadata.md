@@ -473,3 +473,246 @@ Pin these failure classes with contract-derived tests:
   previous reviews or hosted bots.
 - [ ] Reconcile all Doing IDs. Keep the parent open until every repair,
   validation, handoff, and publication deliverable is verified.
+
+## PR #310 identity and storage parity repair plan
+
+The approved design's "type functions and Adam storage" addendum governs
+Tasks 9–11. The `4998db7` Talos review accepted two HIGH findings. Tasks 1–8
+and their previous repairs are not repeated. The earlier repair constraint
+against schema changes does not apply to this approved extension.
+
+### Extension constraints and review focus
+
+- Resolve type functions by name, arity, and ordered type identities, never
+  formatted argument names. Unsupported applications remain explicit failures.
+- Keep declarative signatures and offline checking callback-free. Register
+  supported applications, not arbitrary Rust generic monomorphization.
+- Preserve full recursive shape identity, catalog ownership, and explicit
+  host binding. Never serialize Rust `TypeId`.
+- Separate Adam registration membership from CEL capabilities.
+- Final artifacts use `schemaVersion: 2` and checker contract
+  `"cel-adam-checking/2"`. Reject older artifacts; do not add compatibility loaders.
+- Keep existing size/depth limits, application/revision pins, whole-snapshot
+  replacement, strict LL(1), and source-ownership/refresh rules.
+- Use the existing worktree, parent Doing ID, subagent-driven task/review method,
+  harness-default models, and full validation gate.
+
+Pin these five review inputs in the owning task:
+
+1. Aliases, distinct nominal identities with identical display names, and
+   nested structural arguments must dispatch by identity (Task 9).
+2. Application-defined multi-argument functions, wrong arities, conflicting
+   overloads, and registration-order differences must resolve or fail
+   consistently without callbacks (Task 9).
+3. Operation-only and built-in CEL leaves must not become Adam cell types;
+   unavailable membership must remain incomplete rather than falsely certified
+   or definitively rejected (Task 10).
+4. Unknown/duplicate references and malformed type-function/storage metadata
+   must fail import explicitly; catalog-local IDs must not leak between
+   environments (Tasks 9 and 10).
+5. Explicit native bindings and independently known storage errors must survive
+   wrapper migration, unresolved sibling leaves, and failed metadata refresh
+   without executing host code (Task 10).
+
+### Extension file responsibilities
+
+| Area | Files | Responsibility |
+| --- | --- | --- |
+| Runtime type identities | `cel-parser/src/type_expr.rs`, `adam-lang/src/type_registry.rs` | Shared recursive host identity; Adam retains `TypeShape` as its domain name for that identity |
+| Type functions | New `cel-parser/src/type_functions.rs`; `cel-parser/src/op_table.rs`, `type_expr.rs`, `checking.rs`, `lib.rs` | Declarative identity signatures, built-ins, runtime resolution, projection and data-only validation |
+| Adam checking environment | `adam-lang/src/checking.rs`, `module/checking.rs`, `module/checking/structure.rs`, `typecheck.rs`, `module.rs`, `lib.rs` | CEL catalog plus explicit Adam leaf membership, source/module/native checking |
+| Strict artifacts | `adam-lang/src/checking/metadata.rs` | Version 2 CEL type-function facts and Adam storage membership |
+| Consumers | `adam-lsp/src/{environment,diagnostics,modules,dispatch,lib}.rs`, affected library/example/test call sites | Adopt the explicit Adam environment, preserving editor lifecycle behavior |
+| Tests and guidance | Existing focused CEL/Adam/LSP suites, relevant host guides and tracked knowledge, dated handoff | Public-contract parity, registration migration, and actual final evidence |
+
+New paths and interfaces below are planned deliverables. Do not restructure
+unrelated modules. Include directly dependent Rust/TypeScript fixtures if
+their serialized environment expectations change.
+
+### Task 9: Resolve declarative type functions by identity
+
+**Depends on:** completed Task 8 snapshot `4998db7`; no Task 10 interface.
+
+**Files:** runtime identities, type functions, strict artifact files above;
+`cel-parser/tests/checking_environment.rs`, existing type-resolution/range tests,
+`adam-lang/tests/nonexecuting_checking.rs`, `adam-lang/tests/checking_metadata.rs`,
+and registration call sites that use concrete generic names.
+
+**Interfaces produced:**
+
+- `cel_parser::TypeIdentity`: move the existing Adam `TypeShape` identity
+  algebra to CEL: `Named(TypeId)`, `Array(Box<Self>)`, `Tuple(Vec<Self>)`,
+  `Callable(Vec<Self>, Box<Self>)`, with identity equality/hash semantics.
+  Re-export it from Adam as `TypeShape`; this is one shared representation,
+  not a second compatibility implementation.
+- `ResolvedType::identity(&self) -> TypeIdentity`.
+- `cel_parser::type_functions::TypeFunctionRegistry::new() -> Self`.
+- `TypeFunctionRegistry::register(&mut self, name: &str,
+  arguments: &[ResolvedType], result: ResolvedLeafType)
+  -> Result<(), TypeFunctionError>`.
+- `TypeFunctionRegistry::resolve(&self, name: &str,
+  arguments: &[TypeIdentity]) -> Option<ResolvedLeafType>`.
+- `TypeFunctionRegistry::signatures(&self)
+  -> impl Iterator<Item = &TypeFunctionSignature>`.
+- `TypeFunctionSignature` retains `name: String`,
+  `arguments: Vec<TypeIdentity>`, and `result: TypeId`; the registry retains
+  the concrete result descriptor separately for executable binding.
+  `TypeFunctionError` explicitly reports invalid/conflicting registration.
+- `TypeRegistry::register_type_function(&mut self, name: &str,
+  arguments: &[ResolvedType], result: ResolvedLeafType)
+  -> Result<(), TypeFunctionError>` and
+  `TypeRegistry::type_functions(&self) -> &TypeFunctionRegistry`.
+- `CheckingBuilder::register_type_function(&mut self, name: &str,
+  arguments: &[ResolvedType], result: &ResolvedLeafType)
+  -> Result<(), MetadataError>`.
+- `TypeFunctionDescription { name: String, arguments: Vec<CheckingType>,
+  result: CheckingType }` and
+  `CheckingDescription::type_functions: Vec<TypeFunctionDescription>`.
+  Existing `CheckingType` preserves full catalog-local shape identities.
+- Existing `TypeResolver` callers keep their resolved-argument boundary.
+  Implementations convert arguments to identities and use the shared registry.
+  The existing structural array/tuple/`Fn` forms remain language intrinsics;
+  named registered functions return nominal result identities.
+
+- [ ] **Step 1: Reproduce the alias mismatch.** Add
+  `type_function_alias_runtime_checking_import_parity` using existing APIs:
+  register `i32` as `Integer`; compile and construct
+  `sheet s { cell n = (|r: RangeInclusive(Integer)| 1)(0..=1); }`.
+  Assert success in `ModuleCompiler`, `AdamParser`, projected checking and
+  exported/imported checking. Use canonical `i32` spelling as a positive control.
+- [ ] **Step 2: Run the RED fixture.** Run `cargo test -p adam-lang --test
+  nonexecuting_checking type_function_alias_runtime_checking_import_parity`.
+  Require the runtime-success assertion to fail before production edits;
+  a fixture/link error is not the parity reproduction.
+- [ ] **Step 3: Implement the interfaces.** Use borrowed name/slice lookups and
+  standard maps for finite overload sets. Declare built-in constructor
+  signatures from their concrete argument/result descriptors once, shared
+  with runtime lookup and checking projection. Remove argument-name matching
+  and parsing display names to infer applications. Register custom applications
+  explicitly; migrate directly dependent fixtures/guides.
+- [ ] **Step 4: Add contract tests.** In `checking_environment.rs` and the
+  type-function module, add `type_function_identity_and_overload_contract`:
+  aliases select the same result; distinct nominal and nested shape arguments
+  remain distinct; zero/multiple operands and nested applications work for
+  registered signatures; wrong arity/unknown identity fail; identical
+  registrations are idempotent and different results for one key are errors.
+  Count host emitter/resolver callbacks and assert zero during projection,
+  export/import, and checking.
+- [ ] **Step 5: Serialize explicit signatures.** Remap their references during
+  canonicalization and validate all references, shapes, names, duplicates,
+  and limits. Add required `typeFunctions` wire data and advance schema/checker
+  contracts to the exact values above. Test reversed registration order,
+  malformed references/conflicts, older-version rejection, and imported alias
+  parity in `checking_metadata.rs`. Never infer missing signatures on import.
+- [ ] **Step 6: Verify GREEN and regressions.** Rerun the RED command, then
+  `cargo test -p cel-parser -p adam-lang -p adam-lsp` and
+  `cargo clippy -p cel-parser -p adam-lang -p adam-lsp --all-targets -- -D warnings`.
+  Inspect actual counts/warnings; run strict changed-library docs.
+- [ ] **Step 7: Commit and review.** Format, inspect scoped changes, commit
+  with the required trailer, and obtain a fresh scoped spec/quality review.
+  Fix in-scope findings before Task 10. Do not push this intermediate snapshot.
+
+### Task 10: Preserve Adam storage membership through metadata
+
+**Depends on:** Task 9's type-function/catalog interfaces and reviewed commit.
+
+**Files:** Adam checking environment, artifacts, and consumer files above;
+existing `adam-lang/tests/{nonexecuting_checking,checking_metadata,
+registered_checking}.rs`, `adam-lsp/tests/{application_metadata,modules}.rs`,
+and directly dependent native-binding fixtures.
+
+**Interfaces consumed:** Task 9's `TypeIdentity`, type-function signatures,
+version 2 catalog descriptions; existing CEL `HostTypeBinding`.
+
+**Interfaces produced:**
+
+- `adam_lang::checking::AdamCheckingEnvironment` owns a CEL
+  `CheckingEnvironment` and sorted explicit Adam-registered catalog leaf IDs.
+- `AdamCheckingEnvironment::from_parts(cel: CheckingEnvironment,
+  cell_types: Vec<u32>) -> Result<Self, MetadataError>`.
+- `AdamCheckingEnvironment::cel(&self) -> &CheckingEnvironment` and
+  `AdamCheckingEnvironment::cell_types(&self) -> &[u32]`.
+  Do not hide the boundary behind `Deref` or an implicit capability fallback.
+- Expose the existing CEL reference conversion as
+  `CheckingEnvironment::type_reference(&self, ty: &Ty)
+  -> Option<CheckingType>`; reject foreign catalog ownership.
+- `checking_environment(&TypeRegistry, &OpLookup)
+  -> Result<AdamCheckingEnvironment, MetadataError>`.
+- `checking_environment_with_binding(&TypeRegistry, &OpLookup)
+  -> Result<(AdamCheckingEnvironment, HostTypeBinding), MetadataError>`.
+- `import_checking_metadata(&str, &EnvironmentIdentity)
+  -> Result<AdamCheckingEnvironment, MetadataError>`.
+  Keep the exporter registration-based. All Adam `*_with_environment` APIs
+  explicitly take `&AdamCheckingEnvironment`; CEL expression APIs take
+  `environment.cel()`. Native bindings refer to that inner CEL catalog.
+- Version 2's wire `environment` contains the CEL description plus required
+  `cellTypes` references; it never includes runtime bindings or executable code.
+  Task 9's intermediate version 2 artifact is not a published compatibility target.
+
+- [ ] **Step 1: Reproduce storage acceptance.** Add
+  `adam_storage_membership_runtime_checking_import_parity` with
+  `sheet s { cell r = 0..10; }` and
+  `sheet s { cell r: [Range(i32)] = []: [Range(i32)]; }`.
+  Default runtime compilation/construction and complete projected/imported
+  checking must all reject. Add explicit `Range<i32>` registration and
+  `sheet s { cell n = 1 filter 0..=10; }` acceptance controls.
+- [ ] **Step 2: Run RED.** Run `cargo test -p adam-lang --test
+  nonexecuting_checking adam_storage_membership_runtime_checking_import_parity`
+  before implementation. Require missing-checker-error assertions to fail,
+  not runtime/control setup.
+- [ ] **Step 3: Implement membership and migrate consumers.** Collect actual
+  registry leaf membership during projection, translate with the finished
+  catalog/binding, and keep it separate from CEL capabilities/default facts.
+  Reuse executable storage-shape rules recursively, including callable shapes.
+  Missing membership in authoritative mode is a definite error; unavailable
+  application membership stays incomplete. Known independent capability/type
+  errors survive unresolved siblings. Migrate every Adam/LSP/native caller
+  explicitly; do not create a permissive wrapper adapter.
+- [ ] **Step 4: Complete strict artifacts.** Serialize validated membership
+  references beside CEL facts. Test unknown/duplicate membership IDs,
+  cross-catalog misuse, malformed function references, and strict old-format
+  rejection. Preserve all size/depth bounds, pins, and replacement semantics.
+  Assert an operation signature introducing a leaf cannot register it as an
+  Adam cell; test known storage errors beside unresolved annotation leaves.
+- [ ] **Step 5: Pin native/editor behavior.** Extend existing native/import
+  tests to require the matching inner-catalog binding. Through LSP metadata
+  fixtures assert registered and unregistered ranges, generic aliases, and
+  incomplete metadata agree with library outcomes. Retain failed-refresh URI
+  ownership and independent diagnostics. Update affected host examples,
+  library contracts, guides, tracked knowledge, and wire fixtures in this task.
+- [ ] **Step 6: Verify GREEN and regressions.** Rerun the RED command; run
+  `cargo test -p cel-parser -p adam-lang -p adam-lsp`,
+  relevant all-target Clippy and strict library docs. Build `adam-lsp`, then
+  run extension `npm run compile` and `npm test` when its fixtures change.
+- [ ] **Step 7: Commit and review.** Format, commit with the required trailer,
+  and obtain a fresh scoped spec/quality review. Resolve findings before the
+  publication gate. Include the approved type-function alias example and
+  scalar/nested storage rejection evidence in the report.
+
+### Task 11: Validate and publish semantic parity repairs
+
+**Depends on:** reviewed Tasks 9 and 10.
+
+**Files:** dated handoff, this plan/design as needed, tracked knowledge with
+stale source anchors, session-local review/validation evidence, and PR #310.
+
+**Interfaces:** unchanged application/revision settings and snapshot protocol;
+final schema/checker contract 2; explicit Adam environment and CEL type functions.
+
+- [ ] Update the dated handoff with both HIGH finding dispositions, explicit
+  user approval, schema regeneration requirements, and actual scoped evidence.
+  Commit all requested changes, including uncommitted Scout memories.
+- [ ] Run all 13 commands in the existing full validation gate at one clean
+  unchanged final HEAD. Preserve complete logs/counts and reject unexpected
+  warnings; do not substitute historical runs or installed-package tests.
+- [ ] Push under existing authorization. Verify PR/local HEAD equality,
+  reply with evidence to comments `4804741255` and `4804741269`, and resolve
+  their threads only after confirmed repairs.
+- [ ] Run the complete required local Talos workflow on the full pushed PR
+  diff against its actual base. Challenge all candidates; publish even a
+  zero-finding COMMENT review and verify saved SHA/body/counts/anchors.
+  Fetch all review bodies for suppressed/new findings; repair verified issues.
+- [ ] Update PR body and ledger with actual final results. Archive owned SDD
+  evidence before any exact-directory cleanup; preserve the worktree.
+  Reconcile all delegated and parent Doing IDs. Do not close the parent while
+  implementation, review, validation, or publication remains unfinished.
