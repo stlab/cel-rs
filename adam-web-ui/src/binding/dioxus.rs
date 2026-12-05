@@ -1,8 +1,8 @@
 //! Binds scope-owned reactive handles to the single reviewed transaction owner.
 //!
 //! Initialize with [`use_sheet`], pass [`SheetHandle::cell`] to bound controls,
-//! and match [`SheetEvent::outcome`] at the host boundary. Only the host restores
-//! rejected candidates. All access remains on the owning Dioxus event loop.
+//! and match [`SheetEvent::outcome`] at the host boundary. Hosts retain committed
+//! groups from [`SheetEvent::change`]. All access stays on the owning event loop.
 use super::*;
 use crate::{BuildError, Labels};
 use ::dioxus::prelude::*;
@@ -35,7 +35,7 @@ struct HandleState {
     owner: RefCell<SheetOwner>,
     instance: Cell<u64>,
     on_outcome: EventHandler<SheetEvent>,
-    pending_outcomes: RefCell<VecDeque<HostOutcome>>,
+    pending_outcomes: RefCell<VecDeque<(HostOutcome, Option<ModelChange>)>>,
     draining_outcomes: Cell<bool>,
 }
 
@@ -49,7 +49,7 @@ impl Drop for OutcomeDrainGuard<'_> {
     }
 }
 
-/// Shares a scope-owned model; copying a handle does not copy its model or journal.
+/// Shares a scope-owned model; copying a handle does not copy its model.
 ///
 /// Signals track accepted publications, while checked borrows reject reentrancy.
 /// Handles make no `Send` or `Sync` promise and expire with their Dioxus scope.
@@ -65,26 +65,19 @@ pub struct SheetHandle {
 /// Delivers a structured outcome after all enclosing model borrows end.
 ///
 /// # Examples
-/// ```
-/// use adam_web_ui::binding::{SheetEvent, HostOutcome, BindingError};
-/// fn outcome(event: SheetEvent) {
-///     if matches!(event.outcome, HostOutcome::Rejected(_))
-///         && matches!(event.sheet.inspect(|_, _| ()), Err(BindingError::Unavailable))
-///     {
-///         let _ = event.sheet.restore_accepted(); // The host chooses recovery.
-///     }
-/// }
-/// ```
+/// See [`use_sheet`] for installing a callback.
 pub struct SheetEvent {
     /// Addresses the owner without circular callback initialization.
     pub sheet: SheetHandle,
-    /// Preserves acceptance, recorder failure, validation and fatal categories.
+    /// Preserves acceptance, recorder failure, rejection, and fatal categories.
     pub outcome: HostOutcome,
+    /// Describes a publication, including a commit whose recorder failed.
+    pub change: Option<ModelChange>,
 }
 
 /// Initializes one owner per mounted hook, including cached construction failure.
 ///
-/// Later factory/key prop changes do not replace the owner; call [`SheetHandle::replace`].
+/// Later factory or option changes do not replace the owner; call [`SheetHandle::replace`].
 ///
 /// # Errors
 /// Returns independently owned construction diagnostics without a partial model.
@@ -99,7 +92,7 @@ pub struct SheetEvent {
 /// fn app() -> Element {
 ///     let factory: ModelFactory = Rc::new(||
 ///         build_sheet("sheet s { cell x: i32 = 1; }", "s.adm2"));
-///     match use_sheet(factory, "s/v1".into(), EventHandler::new(|_| {})) {
+///     match use_sheet(factory, SheetOptions::default(), EventHandler::new(|_| {})) {
 ///         Ok(sheet) => rsx! { EditNumber { bind: sheet.cell("x") } },
 ///         Err(error) => rsx! { pre { "{error:?}" } },
 ///     }
@@ -107,10 +100,10 @@ pub struct SheetEvent {
 /// ```
 pub fn use_sheet(
     factory: ModelFactory,
-    schema_key: String,
+    options: SheetOptions,
     on_outcome: EventHandler<SheetEvent>,
 ) -> Result<SheetHandle, Rc<BuildError>> {
-    use_hook(move || SheetHandle::new(factory, schema_key, on_outcome).map_err(Rc::new))
+    use_hook(move || SheetHandle::new(factory, options, on_outcome).map_err(Rc::new))
 }
 
 impl SheetHandle {
@@ -127,24 +120,27 @@ impl SheetHandle {
     /// See [`use_sheet`]; `SheetHandle::new` uses the same arguments inside a hook.
     pub fn new(
         factory: ModelFactory,
-        schema_key: String,
+        options: SheetOptions,
         on_outcome: EventHandler<SheetEvent>,
     ) -> Result<Self, BuildError> {
         Ok(Self::from_owner(
-            SheetOwner::new(factory, schema_key)?,
+            SheetOwner::new(factory()?, options)?,
             on_outcome,
         ))
     }
 
     /// Adopts an owner without rebuilding or duplicating its model.
     ///
-    /// Call in a mounted Dioxus scope; this transfers its journal, recordings and
-    /// availability state. A discarded or retired owner stays unavailable.
+    /// Call in a mounted Dioxus scope; this transfers recordings and availability,
+    /// and starts history at the installed state. A retired owner stays unavailable.
+    ///
+    /// - Complexity: Checkpoint reset and prior-history destruction when history has steps.
     ///
     /// # Examples
     /// See [`SheetOwner`] for construction; inside a hook call
     /// `SheetHandle::from_owner(owner, EventHandler::new(|_| {}))`.
-    pub fn from_owner(owner: SheetOwner, on_outcome: EventHandler<SheetEvent>) -> Self {
+    pub fn from_owner(mut owner: SheetOwner, on_outcome: EventHandler<SheetEvent>) -> Self {
+        owner.begin_installation();
         Self {
             state: Signal::new(Rc::new(HandleState {
                 owner: RefCell::new(owner),
@@ -172,8 +168,18 @@ impl SheetHandle {
     ///
     /// - Complexity: O(q) callback work for q queued outcomes.
     fn emit(&self, outcome: HostOutcome) {
+        self.emit_change(outcome, None);
+    }
+
+    /// Queues a state transition for delivery after every owner borrow ends.
+    ///
+    /// - Complexity: Queued callback work.
+    fn emit_change(&self, outcome: HostOutcome, change: Option<ModelChange>) {
         let state = self.state();
-        state.pending_outcomes.borrow_mut().push_back(outcome);
+        state
+            .pending_outcomes
+            .borrow_mut()
+            .push_back((outcome, change));
         self.drain_outcomes();
     }
 
@@ -194,12 +200,13 @@ impl SheetHandle {
                 drop(owner);
                 state.pending_outcomes.borrow_mut().pop_front()
             };
-            let Some(outcome) = outcome else {
+            let Some((outcome, change)) = outcome else {
                 break;
             };
             state.on_outcome.call(SheetEvent {
                 sheet: *self,
                 outcome,
+                change,
             });
         }
     }
@@ -232,7 +239,7 @@ impl SheetHandle {
     /// Submits an ordered group and delivers each structured outcome to the host.
     ///
     /// Reentrant access rejects without invoking the transaction. Rejections that
-    /// discard a candidate retire its bindings; recovery installs a new instance.
+    /// discard a candidate retire its bindings. Conversion rejection preserves them.
     /// Reentrant outcomes wait until every enclosing owner borrow ends, then drain
     /// in submission order without recursive callback invocation.
     ///
@@ -254,65 +261,108 @@ impl SheetHandle {
                 HostOutcome::Rejected(HostRejection::Binding(BindingError::ReentrantMutation))
             }
         };
+        let change = (!edits.is_empty()
+            && matches!(
+                outcome,
+                HostOutcome::Accepted | HostOutcome::RecordingFailed(_)
+            ))
+        .then(|| ModelChange::Committed {
+            transactions: vec![edits.to_vec()],
+            origin,
+        });
         self.publish();
-        self.emit(outcome);
+        self.emit_change(outcome, change);
     }
 
-    /// Restores accepted aspirations only at the host's explicit request.
+    /// Returns whether history can navigate backward.
     ///
     /// # Errors
-    /// Returns typed reconstruction, fatal retirement, or reentrancy errors.
-    ///
-    /// - Complexity: Factory, journal replay, publication, and queued callback cost.
+    /// Returns availability or reentrancy errors.
     ///
     /// # Examples
-    /// See [`SheetEvent`] for explicit host recovery.
-    pub fn restore_accepted(&self) -> Result<(), BuildError> {
+    /// See [`use_sheet`]; enable `SheetOptions::history` to retain checkpoints.
+    pub fn can_undo(&self) -> Result<bool, BindingError> {
+        let _ = self.revision.read();
+        let state = self.state();
+        let result = state
+            .owner
+            .try_borrow()
+            .map_err(|_| BindingError::ReentrantMutation)
+            .and_then(|owner| owner.can_undo());
+        self.drain_outcomes();
+        result
+    }
+
+    /// Returns whether history can navigate forward.
+    ///
+    /// # Errors
+    /// Returns availability or reentrancy errors.
+    ///
+    /// # Examples
+    /// See [`Self::can_undo`].
+    pub fn can_redo(&self) -> Result<bool, BindingError> {
+        let _ = self.revision.read();
+        let state = self.state();
+        let result = state
+            .owner
+            .try_borrow()
+            .map_err(|_| BindingError::ReentrantMutation)
+            .and_then(|owner| owner.can_redo());
+        self.drain_outcomes();
+        result
+    }
+
+    /// Publishes the preceding checkpoint without committing or recording writes.
+    ///
+    /// # Errors
+    /// Returns availability, publication, or reentrancy errors.
+    ///
+    /// - Complexity: History navigation, publication, and queued callback costs.
+    ///
+    /// # Examples
+    /// See [`Self::can_undo`]; `sheet.undo()` returns false at the start.
+    pub fn undo(&self) -> Result<bool, BindingError> {
+        self.navigate(HistoryDirection::Undo)
+    }
+
+    /// Publishes the following checkpoint without committing or recording writes.
+    ///
+    /// # Errors
+    /// Returns availability, publication, or reentrancy errors.
+    ///
+    /// - Complexity: History navigation, publication, and queued callback costs.
+    ///
+    /// # Examples
+    /// See [`Self::undo`].
+    pub fn redo(&self) -> Result<bool, BindingError> {
+        self.navigate(HistoryDirection::Redo)
+    }
+
+    /// Delivers successful history navigation after releasing the mutable borrow.
+    ///
+    /// - Complexity: History navigation, publication, and queued callback costs.
+    fn navigate(&self, direction: HistoryDirection) -> Result<bool, BindingError> {
         let state = self.state();
         let result = match state.owner.try_borrow_mut() {
             Ok(mut owner) => {
-                let result = owner.restore_accepted();
-                state.instance.set(next_instance());
-                Some(result)
-            }
-            Err(_) => None,
-        };
-        if let Some(result) = result {
-            self.publish();
-            self.drain_outcomes();
-            result
-        } else {
-            self.drain_outcomes();
-            Err(build_busy())
-        }
-    }
-
-    /// Borrows the single accepted journal, including after rejection or retirement.
-    ///
-    /// # Errors
-    /// Returns `ReentrantMutation` without invoking `f` while a mutation owns it.
-    /// Writes attempted inside `f` likewise reject without changing the journal.
-    /// Outcomes submitted inside `f` reach the host after `f` returns.
-    ///
-    /// - Complexity: O(1) plus callback and queued outcome delivery cost; does not
-    ///   copy history.
-    ///
-    /// # Examples
-    /// See [`use_sheet`]; `sheet.with_accepted_state(|s| s.transactions.len())`
-    /// returns the number of accepted groups.
-    pub fn with_accepted_state<R>(
-        &self,
-        f: impl FnOnce(&RecoveryState) -> R,
-    ) -> Result<R, BindingError> {
-        let state = self.state();
-        let result = match state.owner.try_borrow() {
-            Ok(owner) => {
-                let result = f(owner.accepted_state());
-                drop(owner);
-                Ok(result)
+                let result = match direction {
+                    HistoryDirection::Undo => owner.undo(),
+                    HistoryDirection::Redo => owner.redo(),
+                };
+                if owner.inspect(|_, _| ()).is_err() {
+                    state.instance.set(next_instance());
+                }
+                result
             }
             Err(_) => Err(BindingError::ReentrantMutation),
         };
+        if matches!(result, Ok(true)) {
+            self.publish();
+            self.emit_change(
+                HostOutcome::Accepted,
+                Some(ModelChange::Navigated(direction)),
+            );
+        }
         self.drain_outcomes();
         result
     }
@@ -354,14 +404,18 @@ impl SheetHandle {
     /// - Complexity: Source analysis, encoded bytes, and queued callback cost.
     ///
     /// # Examples
-    /// See [`use_sheet`]; `sheet.capture(&["x"])` selects the named result.
-    pub fn capture(&self, result_keys: &[&str]) -> Result<Recording, CaptureError> {
+    /// See [`use_sheet`]; `sheet.capture("s/v1", &["x"])` selects the named result.
+    pub fn capture(
+        &self,
+        schema_key: &str,
+        result_keys: &[&str],
+    ) -> Result<Recording, CaptureError> {
         let state = self.state();
         let result = state
             .owner
             .try_borrow()
             .map_err(|_| capture_busy())
-            .and_then(|owner| owner.capture(result_keys));
+            .and_then(|owner| owner.capture(schema_key, result_keys));
         self.drain_outcomes();
         result
     }
@@ -374,14 +428,18 @@ impl SheetHandle {
     /// - Complexity: Capture cost, selected-key bytes, and queued callback cost.
     ///
     /// # Examples
-    /// See [`use_sheet`]; `sheet.start_recording(&["x"])` starts action capture.
-    pub fn start_recording(&self, result_keys: &[&str]) -> Result<(), CaptureError> {
+    /// See [`use_sheet`]; `sheet.start_recording("s/v1".into(), &["x"])` starts capture.
+    pub fn start_recording(
+        &self,
+        schema_key: String,
+        result_keys: &[&str],
+    ) -> Result<(), CaptureError> {
         let state = self.state();
         let result = state
             .owner
             .try_borrow_mut()
             .map_err(|_| capture_busy())
-            .and_then(|mut owner| owner.start_recording(result_keys));
+            .and_then(|mut owner| owner.start_recording(schema_key, result_keys));
         self.drain_outcomes();
         result
     }
@@ -445,12 +503,12 @@ impl SheetHandle {
     ///   callback cost.
     ///
     /// # Examples
-    /// See [`use_sheet`]; `sheet.replace(factory, "s/v2".into())` replaces explicitly.
-    pub fn replace(&self, factory: ModelFactory, schema_key: String) -> Result<(), BuildError> {
+    /// See [`use_sheet`]; `sheet.replace(factory, SheetOptions::default())` replaces explicitly.
+    pub fn replace(&self, factory: ModelFactory, options: SheetOptions) -> Result<(), BuildError> {
         let state = self.state();
         let result = match state.owner.try_borrow_mut() {
             Ok(mut owner) => match replacement_allowed(&owner) {
-                Ok(()) => match SheetOwner::new(factory, schema_key) {
+                Ok(()) => match factory().and_then(|built| SheetOwner::new(built, options)) {
                     Ok(replacement) => {
                         *owner = replacement;
                         state.instance.set(next_instance());
@@ -458,7 +516,7 @@ impl SheetHandle {
                     }
                     Err(error) => Err(error),
                 },
-                Err(error) => Err(BuildError::Recovery(Box::new(HostRejection::Binding(
+                Err(error) => Err(BuildError::Publication(Box::new(HostRejection::Binding(
                     error,
                 )))),
             },
@@ -466,6 +524,7 @@ impl SheetHandle {
         };
         if result.is_ok() {
             self.publish();
+            self.emit_change(HostOutcome::Accepted, Some(ModelChange::Installed));
         }
         self.drain_outcomes();
         result
@@ -479,17 +538,18 @@ impl SheetHandle {
     /// Returns candidate availability, fatal retirement, or reentrancy errors
     /// without replacing the current owner.
     ///
-    /// - Complexity: Old model/history destruction, O(1) owner transfer, and queued
-    ///   callback cost.
+    /// - Complexity: Old model/history destruction, optional checkpoint reset,
+    ///   and queued callback cost.
     ///
     /// # Examples
     /// See [`Self::from_owner`]; `sheet.install(owner)` installs a validated load.
-    pub fn install(&self, candidate: SheetOwner) -> Result<(), BindingError> {
+    pub fn install(&self, mut candidate: SheetOwner) -> Result<(), BindingError> {
         let state = self.state();
         let result = match candidate.inspect(|_, _| ()) {
             Ok(()) => match state.owner.try_borrow_mut() {
                 Ok(mut owner) => match replacement_allowed(&owner) {
                     Ok(()) => {
+                        candidate.begin_installation();
                         *owner = candidate;
                         state.instance.set(next_instance());
                         Ok(())
@@ -502,6 +562,7 @@ impl SheetHandle {
         };
         if result.is_ok() {
             self.publish();
+            self.emit_change(HostOutcome::Accepted, Some(ModelChange::Installed));
         }
         self.drain_outcomes();
         result
@@ -519,18 +580,20 @@ impl SheetHandle {
     ///
     /// # Examples
     /// See [`Self::capture`]; pass its recording to
-    /// `sheet.playback(factory, "s/v1".into(), &recording)`.
+    /// `sheet.playback(factory, "s/v1".into(), &recording, SheetOptions::default())`.
     pub fn playback(
         &self,
         factory: ModelFactory,
         schema_key: String,
         recording: &Recording,
+        options: SheetOptions,
     ) -> Result<(), PlaybackError> {
         let state = self.state();
         let result = match state.owner.try_borrow_mut() {
             Ok(mut owner) => match replacement_allowed(&owner) {
-                Ok(()) => match SheetOwner::playback(factory, schema_key, recording) {
-                    Ok(playback) => {
+                Ok(()) => match SheetOwner::playback(factory, schema_key, recording, options) {
+                    Ok(mut playback) => {
+                        playback.begin_installation();
                         *owner = playback;
                         state.instance.set(next_instance());
                         Ok(())
@@ -543,6 +606,7 @@ impl SheetHandle {
         };
         if result.is_ok() {
             self.publish();
+            self.emit_change(HostOutcome::Accepted, Some(ModelChange::Installed));
         }
         self.drain_outcomes();
         result
@@ -668,7 +732,7 @@ impl CellBinding {
 
 /// Wraps checked owner contention in the construction/recovery error channel.
 fn build_busy() -> BuildError {
-    BuildError::Recovery(Box::new(HostRejection::Binding(
+    BuildError::Publication(Box::new(HostRejection::Binding(
         BindingError::ReentrantMutation,
     )))
 }

@@ -6,7 +6,8 @@
 
 use adam_graph_ui::{GraphView, to_graph_data};
 use adam_web_ui::binding::{
-    BindingError, HostOutcome, ModelFactory, RecoveryState, SheetEvent, SheetHandle, use_sheet,
+    CellEdit, HostOutcome, ModelChange, ModelFactory, SheetEvent, SheetHandle, SheetOptions,
+    use_sheet,
 };
 use adam_web_ui::components::Theme;
 use adam_web_ui::{InspectorPresentation, Renderer, SheetInspector, build_sheet};
@@ -16,6 +17,81 @@ use wasm_bindgen::prelude::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Retains invalid commits and committed recorder failures without journaling navigation.
+    #[test]
+    fn document_journal_follows_committed_events() {
+        /// Mounts the production boundary policy with a recorder-only encoding failure.
+        fn host() -> Element {
+            let state = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Boundary::default())));
+            let callback = state.clone();
+            let captures = std::rc::Rc::new(std::cell::Cell::new(0));
+            let fail_at = std::rc::Rc::new(std::cell::Cell::new(usize::MAX));
+            let count = captures.clone();
+            let fail = fail_at.clone();
+            let sheet = use_sheet(
+                std::rc::Rc::new(move || {
+                    let mut built = build_sheet(
+                        "sheet s { cell x: i32 = 1 require { x < 10, limit; }; }",
+                        "journal.adm2",
+                    )?;
+                    let id = built.keys["x"];
+                    let count = count.clone();
+                    let fail = fail.clone();
+                    built.labels.cells.get_mut(&id).unwrap().capture = Box::new(move |parsed| {
+                        count.set(count.get() + 1);
+                        if count.get() == fail.get() {
+                            Err(adam_web_ui::input::InputError::UnsupportedEditor(
+                                "recorder".into(),
+                            ))
+                        } else {
+                            Ok(parsed.read::<i32>(id).unwrap().to_string())
+                        }
+                    });
+                    Ok(built)
+                }),
+                SheetOptions { history: true },
+                EventHandler::new(move |event| {
+                    handle_outcome(
+                        &mut callback.borrow_mut(),
+                        event,
+                        "root",
+                        "source",
+                        "journal.adm2",
+                        |_| panic!("nonfatal events must not persist"),
+                    );
+                }),
+            )
+            .unwrap();
+            use_hook(move || {
+                sheet.cell("x").submit("20".into());
+                assert!(!sheet.cell("x").view().unwrap().flags.requirements_valid);
+                assert!(sheet.undo().unwrap());
+                assert!(sheet.redo().unwrap());
+                fail_at.set(captures.get() + 3);
+                sheet.start_recording("journal/v1".into(), &["x"]).unwrap();
+                sheet.cell("x").submit("7".into());
+                sheet.cell("x").submit("bad".into());
+                sheet.apply(&[], adam_web_ui::binding::UpdateOrigin::User);
+                assert!(sheet.last_recording().is_none());
+                let state = state.borrow();
+                assert!(!state.closed);
+                assert_eq!(state.transactions.len(), 2);
+                assert_eq!(state.transactions[0][0].canonical, "20");
+                assert_eq!(state.transactions[1][0].canonical, "7");
+                let json: serde_json::Value = serde_json::from_str(
+                    &recovery_json(&state, "root", "source", "journal.adm2").unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    json["recovery"]["transactions"].as_array().unwrap().len(),
+                    2
+                );
+            });
+            rsx! {}
+        }
+        VirtualDom::new(host).rebuild_in_place();
+    }
 
     /// Renders the real book root without starting a browser renderer.
     ///
@@ -64,14 +140,16 @@ mod tests {
         /// Mounts an external graph over either a live or deliberately discarded owner.
         fn host(unavailable: bool) -> Element {
             let sheet = use_sheet(
-                std::rc::Rc::new(|| build_sheet("sheet s { cell x: i32 = 1; }", "s.adm2")),
-                "s/v1".into(),
+                std::rc::Rc::new(|| {
+                    build_sheet("sheet s { cell x: i32 = 1; out y := 10 / x; }", "s.adm2")
+                }),
+                SheetOptions::default(),
                 EventHandler::new(|_| {}),
             )
             .unwrap();
             use_hook(move || {
                 if unavailable {
-                    sheet.cell("x").submit("bad".into());
+                    sheet.cell("x").submit("0".into());
                 }
             });
             let source_id = use_memo(|| "s.adm2".to_string());
@@ -85,9 +163,9 @@ mod tests {
         }
     }
 
-    /// Rejection restores aspirations and a fatal root cannot retire its equal-named peer.
+    /// Conversion rejection preserves aspirations and fatal roots leave their peers live.
     #[test]
-    fn independent_boundaries_restore_then_retire_only_the_failing_root() {
+    fn independent_boundaries_retire_only_the_failing_root() {
         use std::{cell::RefCell, rc::Rc};
         type Observed = Rc<
             RefCell<
@@ -111,7 +189,7 @@ mod tests {
                         "same.adm2",
                     )
                 }),
-                "same/v1".into(),
+                SheetOptions { history: true },
                 EventHandler::new(move |event| {
                     handle_outcome(
                         &mut state.borrow_mut(),
@@ -145,6 +223,7 @@ mod tests {
             &mut boundary.borrow_mut(),
             SheetEvent {
                 sheet,
+                change: None,
                 outcome: HostOutcome::RecordingFailed(
                     adam_web_ui::binding::CaptureError::UnnamedSource,
                 ),
@@ -162,7 +241,7 @@ mod tests {
         assert!(boundary.borrow().closed);
         assert!(sheet.inspect(|_, _| ()).is_err());
         assert_eq!(saved.borrow().len(), 1);
-        assert!(saved.borrow()[0].contains("same/v1"));
+        assert!(saved.borrow()[0].contains("same.adm2"));
         peer.cell("x").submit("4".into());
         assert_eq!(peer.cell("x").view().unwrap().text, "4");
         assert!(!second.borrow().as_ref().unwrap().1.borrow().closed);
@@ -245,9 +324,9 @@ mod tests {
         }
     }
 
-    /// A failed restoration reports its typed diagnostic, saves once, and never retries.
+    /// Conversion rejection leaves the root editable without reconstruction or persistence.
     #[test]
-    fn restoration_failure_closes_the_boundary_without_recursive_retry() {
+    fn conversion_rejection_keeps_boundary_open_without_reconstruction() {
         use std::{
             cell::{Cell, RefCell},
             rc::Rc,
@@ -273,7 +352,7 @@ mod tests {
             let boundary = state.clone();
             let sheet = use_sheet(
                 factory,
-                "same/v1".into(),
+                SheetOptions::default(),
                 EventHandler::new(move |event| {
                     handle_outcome(
                         &mut boundary.borrow_mut(),
@@ -303,22 +382,23 @@ mod tests {
         dom.rebuild_in_place();
         let (sheet, boundary) = observed.borrow().as_ref().unwrap().clone();
         sheet.cell("x").submit("invalid".into());
-        assert!(boundary.borrow().closed);
+        assert!(!boundary.borrow().closed);
         assert!(
             boundary
                 .borrow()
                 .message
                 .as_deref()
                 .unwrap()
-                .contains("expected `:` or `=`")
+                .contains("invalid")
         );
-        assert_eq!((builds.get(), saves.get()), (2, 1));
+        assert_eq!((builds.get(), saves.get()), (1, 0));
         handle_outcome(
             &mut boundary.borrow_mut(),
             SheetEvent {
                 sheet,
+                change: None,
                 outcome: HostOutcome::Rejected(adam_web_ui::binding::HostRejection::Binding(
-                    BindingError::Unavailable,
+                    adam_web_ui::binding::BindingError::Unavailable,
                 )),
             },
             "root",
@@ -326,7 +406,7 @@ mod tests {
             "same.adm2",
             |_| panic!("no persistence retry"),
         );
-        assert_eq!((builds.get(), saves.get()), (2, 1));
+        assert_eq!((builds.get(), saves.get()), (1, 0));
     }
 
     /// Equal DOM names in different publication documents retain distinct recovery records.
@@ -365,7 +445,7 @@ fn handle_graph_failure(
         adam_graph_ui::GraphFailure::Runtime(_) | adam_graph_ui::GraphFailure::Unavailable => {
             let saved = sheet
                 .ok_or_else(|| "Accepted journal unavailable".to_string())
-                .and_then(|sheet| recovery_json(sheet, root, source, name))
+                .and_then(|_| recovery_json(state, root, source, name))
                 .and_then(|json| persist(&json));
             finish_shutdown(state, message, saved);
         }
@@ -417,7 +497,7 @@ fn Root(props: RootProps) -> Element {
             )
         }
     });
-    let initialized = use_sheet(factory, props.name.clone(), on_outcome);
+    let initialized = use_sheet(factory, SheetOptions::default(), on_outcome);
     let source_name = use_memo({
         let name = props.name.clone();
         move || name.clone()
@@ -478,6 +558,8 @@ fn Root(props: RootProps) -> Element {
 /// Owns one root's irreversible shutdown state and visible diagnostics.
 #[derive(Default)]
 struct Boundary {
+    /// Retains actual committed groups independently of the mutable model.
+    transactions: Vec<Vec<CellEdit>>,
     /// Forbids subsequent recovery, mutation handling, and graph installation.
     closed: bool,
     /// Survives editor and graph unmount independently of their model.
@@ -496,7 +578,16 @@ struct RecoveryDocument<'a> {
     /// Retains diagnostic provenance.
     name: &'a str,
     /// Retains schema identity and accepted aspiration groups, not effective recordings.
-    recovery: &'a RecoveryState,
+    recovery: RecoveryState<'a>,
+}
+
+/// Borrows host-owned schema identity and transaction groups for serialization.
+#[derive(serde::Serialize)]
+struct RecoveryState<'a> {
+    /// Identifies the host's schema and codec contract.
+    schema_key: &'a str,
+    /// Preserves ordered aspirations and propagation boundaries.
+    transactions: &'a [Vec<CellEdit>],
 }
 
 /// Serializes the accepted journal without reading a failed candidate or cloning history.
@@ -504,24 +595,18 @@ struct RecoveryDocument<'a> {
 /// # Errors
 /// Returns unavailable journal or serialization diagnostics.
 /// - Complexity: O(source and accepted journal bytes) time and storage.
-fn recovery_json(
-    sheet: SheetHandle,
-    root: &str,
-    source: &str,
-    name: &str,
-) -> Result<String, String> {
-    sheet
-        .with_accepted_state(|recovery| {
-            serde_json::to_string(&RecoveryDocument {
-                version: 1,
-                root,
-                source,
-                name,
-                recovery,
-            })
-        })
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
+fn recovery_json(state: &Boundary, root: &str, source: &str, name: &str) -> Result<String, String> {
+    serde_json::to_string(&RecoveryDocument {
+        version: 1,
+        root,
+        source,
+        name,
+        recovery: RecoveryState {
+            schema_key: name,
+            transactions: &state.transactions,
+        },
+    })
+    .map_err(|error| error.to_string())
 }
 
 /// Writes accepted recovery state synchronously before child scopes unmount.
@@ -578,11 +663,11 @@ fn finish_shutdown(state: &mut Boundary, message: String, saved: Result<(), Stri
     adam_web_ui::diagnostics::report_error(state.message.as_deref().expect("shutdown diagnostic"));
 }
 
-/// Handles one root's outcomes with explicit recovery and no recursive retry.
+/// Journals committed groups and handles one root's outcomes without reconstruction.
 ///
 /// Fatal propagation persists only accepted provenance and aspirations. Recording
-/// failure is accepted and never rolls back. Restoration failure closes the root.
-/// - Complexity: Diagnostic/serialization bytes plus restoration cost on rejection.
+/// failure is accepted and never rolls back.
+/// - Complexity: Diagnostic/serialization bytes and transferred groups.
 fn handle_outcome(
     state: &mut Boundary,
     event: SheetEvent,
@@ -594,26 +679,20 @@ fn handle_outcome(
     if state.closed {
         return;
     }
+    if let Some(ModelChange::Committed { transactions, .. }) = event.change {
+        state.transactions.extend(transactions);
+    }
     match event.outcome {
         HostOutcome::Accepted => state.message = None,
         HostOutcome::Rejected(error) => {
-            let restore = matches!(
-                event.sheet.inspect(|_, _| ()),
-                Err(BindingError::Unavailable)
+            state.message = Some(
+                adam_web_ui::BuildError::Publication(Box::new(error)).render(&Renderer::plain()),
             );
-            state.message =
-                Some(adam_web_ui::BuildError::Recovery(Box::new(error)).render(&Renderer::plain()));
-            if restore && let Err(error) = event.sheet.restore_accepted() {
-                let saved =
-                    recovery_json(event.sheet, root, source, name).and_then(|json| persist(&json));
-                finish_shutdown(state, error.render(&Renderer::plain()), saved);
-            }
         }
         HostOutcome::Fatal(error) => {
             let message =
                 adam_web_ui::BuildError::Runtime(Box::new(error)).render(&Renderer::plain());
-            let saved =
-                recovery_json(event.sheet, root, source, name).and_then(|json| persist(&json));
+            let saved = recovery_json(state, root, source, name).and_then(|json| persist(&json));
             finish_shutdown(state, message, saved);
         }
         HostOutcome::RecordingFailed(error) => {

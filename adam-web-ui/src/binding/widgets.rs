@@ -1,7 +1,7 @@
 //! Adapts model-independent controls to exact, instance-owned cell bindings.
 //!
 //! Use [`EditNumber`], [`EditText`], [`CheckBox`] and [`EditSlider`] inside
-//! [`crate::components::Theme`]. Controls report errors; only the host restores.
+//! [`crate::components::Theme`]. Controls report errors; hosts choose failure policy.
 use super::*;
 use crate::{
     components::{Checkbox, Input, Label, NumericEditor, NumericSlider},
@@ -219,8 +219,8 @@ pub fn EditText(
 
 /// Binds a controlled Boolean without guessing its value from a click or stale display.
 ///
-/// Rejected edits retire their model installation; explicit host restoration
-/// remounts controls so native and primitive checked state return to acceptance.
+/// Conversion rejection preserves the live installation. Explicit installation
+/// changes remount controls so native and primitive checked state match the model.
 ///
 /// - Complexity: O(named cells + label/style bytes) per render or edit.
 ///

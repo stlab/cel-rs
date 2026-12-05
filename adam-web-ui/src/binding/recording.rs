@@ -1,7 +1,8 @@
-//! Persists exact effective sources independently of aspiration-preserving recovery.
+//! Persists exact effective sources independently of host-owned document journals.
 //!
 //! Use [`super::SheetOwner::capture`] after acceptance, serialize [`Recording`]
-//! with serde, and pass it to [`super::SheetOwner::playback`] with the same schema.
+//! with serde, and pass it to [`super::SheetOwner::playback`] with an explicit
+//! matching schema key and installation options.
 
 use super::{BindingError, CellEdit, HostRejection};
 use crate::{BuildError, BuiltSheet, RuntimeFailure, input::InputError};

@@ -18,8 +18,8 @@ use adam_web_ui::binding::SheetOwner;
 use adam_web_ui::{
     BuildError, Renderer, ScalarCodec,
     binding::{
-        CellEdit, CheckBox, EditNumber, EditSlider, EditText, HostOutcome, HostRejection,
-        ModelFactory, PlaybackError, Recording, RecoveryState, SheetEvent, SheetHandle,
+        CellEdit, CheckBox, EditNumber, EditSlider, EditText, HostOutcome, ModelChange,
+        ModelFactory, PlaybackError, Recording, SheetEvent, SheetHandle, SheetOptions,
         UpdateOrigin, use_sheet,
     },
     components::Theme,
@@ -142,8 +142,6 @@ fn demo_factory() -> anyhow::Result<ModelFactory> {
 enum Policy {
     /// Reports acceptance, configuration/input errors, and accepted recording failures.
     Report,
-    /// Explicitly reconstructs the last accepted aspirations.
-    Restore,
     /// Persists accepted recovery inputs and terminates without reconstruction.
     Terminate,
 }
@@ -151,16 +149,28 @@ enum Policy {
 /// Selects recovery for discarded model rejections, never for input/configuration errors.
 fn policy(outcome: &HostOutcome) -> Policy {
     match outcome {
-        HostOutcome::Rejected(HostRejection::Validation(_) | HostRejection::Mutation(_)) => {
-            Policy::Restore
-        }
         HostOutcome::Fatal(_) => Policy::Terminate,
-        HostOutcome::Accepted
-        | HostOutcome::RecordingFailed(_)
-        | HostOutcome::Rejected(HostRejection::Input(_) | HostRejection::Binding(_)) => {
+        HostOutcome::Accepted | HostOutcome::RecordingFailed(_) | HostOutcome::Rejected(_) => {
             Policy::Report
         }
     }
+}
+
+/// Owns this example document's schema and committed ordered aspirations.
+#[derive(Serialize)]
+struct RecoveryState {
+    /// Identifies the selected schema and scalar codec contract.
+    schema_key: String,
+    /// Retains actual committed groups independently of the mutable model.
+    transactions: Vec<Vec<CellEdit>>,
+}
+
+/// Creates the empty journal used before the first transaction.
+fn new_journal() -> Signal<RecoveryState> {
+    Signal::new(RecoveryState {
+        schema_key: SCHEMA.into(),
+        transactions: Vec::new(),
+    })
 }
 
 /// Borrows accepted source/configuration and ordered aspirations for durable recovery.
@@ -273,7 +283,7 @@ fn finish_fatal(diagnostic: &str, persistence: anyhow::Result<()>, fatal: Signal
 /// - Complexity: Diagnostic rendering and recovery persistence cost.
 fn report_build(
     error: BuildError,
-    sheet: SheetHandle,
+    _sheet: SheetHandle,
     mut status: Signal<String>,
     fatal: Signal<Option<String>>,
 ) {
@@ -284,10 +294,7 @@ fn report_build(
     if is_fatal {
         finish_fatal(
             &message,
-            sheet
-                .with_accepted_state(save_recovery)
-                .map_err(anyhow::Error::from)
-                .and_then(|saved| saved),
+            save_recovery(&consume_context::<Signal<RecoveryState>>().peek()),
             fatal,
         );
     }
@@ -299,12 +306,18 @@ fn report_build(
 /// already accepted, so this handler does not undo its publication or history.
 /// - Complexity: Diagnostic rendering and optional reconstruction/persistence cost.
 fn handle_event(event: SheetEvent, mut status: Signal<String>, fatal: Signal<Option<String>>) {
+    if let Some(ModelChange::Committed { transactions, .. }) = event.change {
+        consume_context::<Signal<RecoveryState>>()
+            .write()
+            .transactions
+            .extend(transactions);
+    }
     let action = policy(&event.outcome);
     let message = match event.outcome {
         HostOutcome::Accepted => "Accepted".into(),
         HostOutcome::RecordingFailed(error) => format!("Accepted; recording stopped: {error:?}"),
         HostOutcome::Rejected(error) => {
-            BuildError::Recovery(Box::new(error)).render(&Renderer::plain())
+            BuildError::Publication(Box::new(error)).render(&Renderer::plain())
         }
         HostOutcome::Fatal(error) => {
             BuildError::Runtime(Box::new(error)).render(&Renderer::plain())
@@ -314,18 +327,9 @@ fn handle_event(event: SheetEvent, mut status: Signal<String>, fatal: Signal<Opt
     status.set(message.clone());
     match action {
         Policy::Report => {}
-        Policy::Restore => {
-            if let Err(error) = event.sheet.restore_accepted() {
-                report_build(error, event.sheet, status, fatal);
-            }
-        }
         Policy::Terminate => finish_fatal(
             &message,
-            event
-                .sheet
-                .with_accepted_state(save_recovery)
-                .map_err(anyhow::Error::from)
-                .and_then(|saved| saved),
+            save_recovery(&consume_context::<Signal<RecoveryState>>().peek()),
             fatal,
         ),
     }
@@ -345,9 +349,12 @@ fn report_playback(
             report_build(BuildError::Runtime(Box::new(error)), sheet, status, fatal)
         }
         PlaybackError::Build(error) => report_build(error, sheet, status, fatal),
-        PlaybackError::Rejected(error) => {
-            report_build(BuildError::Recovery(Box::new(error)), sheet, status, fatal)
-        }
+        PlaybackError::Rejected(error) => report_build(
+            BuildError::Publication(Box::new(error)),
+            sheet,
+            status,
+            fatal,
+        ),
         error => {
             let message = format!("Playback rejected: {error:?}");
             eprintln!("{message}");
@@ -360,7 +367,7 @@ fn report_playback(
 ///
 /// - Complexity: Effective-source capture cost.
 fn start_recording(sheet: SheetHandle, mut status: Signal<String>) {
-    match sheet.start_recording(&[]) {
+    match sheet.start_recording(SCHEMA.into(), &[]) {
         Ok(()) => status.set("Recording accepted user actions".into()),
         Err(error) => status.set(format!("Cannot record: {error:?}")),
     }
@@ -374,7 +381,7 @@ fn capture_recording(
     mut captured: Signal<Option<Rc<Recording>>>,
     mut status: Signal<String>,
 ) {
-    match sheet.capture(&[]) {
+    match sheet.capture(SCHEMA, &[]) {
         Ok(recording) => {
             captured.set(Some(Rc::new(recording)));
             status.set("Captured effective sources".into());
@@ -390,24 +397,37 @@ fn play_recording(
     sheet: SheetHandle,
     factory: ModelFactory,
     captured: Signal<Option<Rc<Recording>>>,
+    mut journal: Signal<RecoveryState>,
     mut status: Signal<String>,
     fatal: Signal<Option<String>>,
 ) {
     let recording = captured.read().as_ref().cloned();
     if let Some(recording) = recording {
-        match sheet.playback(factory, SCHEMA.into(), &recording) {
-            Ok(()) => status.set("Fresh playback; zero user recordings".into()),
+        match sheet.playback(
+            factory,
+            SCHEMA.into(),
+            &recording,
+            SheetOptions { history: true },
+        ) {
+            Ok(()) => {
+                let mut journal = journal.write();
+                journal.transactions.clear();
+                if !recording.values.is_empty() {
+                    journal.transactions.push(recording.values.clone());
+                }
+                status.set("Fresh playback; zero user recordings".into());
+            }
             Err(error) => report_playback(error, sheet, status, fatal),
         }
     }
 }
 
-/// Requests explicit accepted-aspiration restoration and reports reconstruction errors.
+/// Navigates to the preceding checkpoint and reports navigation errors.
 ///
-/// - Complexity: Factory and accepted-history replay cost.
-fn restore_accepted(sheet: SheetHandle, status: Signal<String>, fatal: Signal<Option<String>>) {
-    if let Err(error) = sheet.restore_accepted() {
-        report_build(error, sheet, status, fatal);
+/// - Complexity: Checkpoint restore and publication cost.
+fn undo(sheet: SheetHandle, mut status: Signal<String>) {
+    if let Err(error) = sheet.undo() {
+        status.set(error.to_string());
     }
 }
 
@@ -416,6 +436,7 @@ fn restore_accepted(sheet: SheetHandle, status: Signal<String>, fatal: Signal<Op
 /// - Complexity: Named-cell publication plus child rendering cost per revision.
 #[component]
 fn App() -> Element {
+    let journal = use_context_provider(new_journal);
     let factory = use_hook(|| demo_factory().map_err(Rc::new));
     let factory = match factory {
         Ok(factory) => factory,
@@ -429,7 +450,7 @@ fn App() -> Element {
     let captured = use_signal::<Option<Rc<Recording>>>(|| None);
     let sheet = match use_sheet(
         factory.clone(),
-        SCHEMA.into(),
+        SheetOptions { history: true },
         EventHandler::new(move |event| handle_event(event, status, fatal)),
     ) {
         Ok(sheet) => sheet,
@@ -455,7 +476,7 @@ fn App() -> Element {
     if let Some(message) = fatal.read().as_ref() {
         return rsx! { pre { role: "alert", "{message}" } };
     }
-    let history = sheet.with_accepted_state(|accepted| accepted.transactions.len());
+    let history = journal.read().transactions.len();
     rsx! {
         Theme {
             main { style: "max-width:48rem;padding:2rem;margin:auto;display:grid;gap:1rem",
@@ -472,8 +493,8 @@ fn App() -> Element {
                     button { id: "record", onclick: move |_| start_recording(sheet, status), "Start recording" }
                     button { id: "capture", onclick: move |_| capture_recording(sheet, captured, status), "Capture" }
                     button { id: "playback", disabled: captured.read().is_none(),
-                        onclick: move |_| play_recording(sheet, factory.clone(), captured, status, fatal), "Fresh playback" }
-                    button { id: "restore", onclick: move |_| restore_accepted(sheet, status, fatal), "Restore accepted inputs" }
+                        onclick: move |_| play_recording(sheet, factory.clone(), captured, journal, status, fatal), "Fresh playback" }
+                    button { id: "undo", onclick: move |_| undo(sheet, status), "Undo" }
                 }
                 p { id: "history", "Accepted input groups: {history:?}" }
                 p { id: "recording-count", "Last user recording: {sheet.last_recording().is_some()}" }
@@ -498,16 +519,25 @@ fn App() -> Element {
 /// - Complexity: Compilation, three transactions, and persistence cost.
 #[cfg(not(target_arch = "wasm32"))]
 fn fatal_check(factory: ModelFactory) -> anyhow::Result<()> {
-    let mut owner = SheetOwner::new(factory, SCHEMA.into())
+    let mut owner = factory()
+        .and_then(|built| SheetOwner::new(built, SheetOptions::default()))
         .map_err(|error| anyhow::anyhow!("{}", error.render(&Renderer::plain())))?;
+    let mut journal = RecoveryState {
+        schema_key: SCHEMA.into(),
+        transactions: Vec::new(),
+    };
     for (key, canonical) in [("area", "24"), ("limited", "20"), ("divisor", "0")] {
-        let outcome = owner.apply(
-            &[CellEdit {
-                key: key.into(),
-                canonical: canonical.into(),
-            }],
-            UpdateOrigin::User,
-        );
+        let edits = vec![CellEdit {
+            key: key.into(),
+            canonical: canonical.into(),
+        }];
+        let outcome = owner.apply(&edits, UpdateOrigin::User);
+        if matches!(
+            outcome,
+            HostOutcome::Accepted | HostOutcome::RecordingFailed(_)
+        ) {
+            journal.transactions.push(edits);
+        }
         if policy(&outcome) == Policy::Terminate {
             if let HostOutcome::Fatal(error) = outcome {
                 eprintln!(
@@ -515,7 +545,7 @@ fn fatal_check(factory: ModelFactory) -> anyhow::Result<()> {
                     BuildError::Runtime(Box::new(error)).render(&Renderer::plain())
                 );
             }
-            terminate(save_recovery(owner.accepted_state()));
+            terminate(save_recovery(&journal));
         }
         anyhow::ensure!(
             matches!(outcome, HostOutcome::Accepted),
@@ -568,6 +598,7 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use adam_web_ui::binding::HostRejection;
     use adam_web_ui::binding::{CellEdit, HostOutcome, SheetOwner, UpdateOrigin};
 
     /// Reports whether browser recovery succeeded without hiding the fatal diagnostic.
@@ -589,19 +620,21 @@ mod tests {
         status: Signal<String>,
         captured: Signal<Option<Rc<Recording>>>,
         fatal: Signal<Option<String>>,
+        journal: Signal<RecoveryState>,
     }
 
     /// Mounts the example's real host policy without starting a renderer.
     ///
     /// - Complexity: Fixture compilation and initialization cost.
     fn host() -> Element {
+        let journal = use_context_provider(new_journal);
         let slot: Rc<std::cell::RefCell<Option<Host>>> = consume_context();
         let status = use_signal(String::new);
         let captured = use_signal(|| None);
         let fatal = use_signal(|| None);
         let sheet = use_sheet(
             demo_factory().unwrap(),
-            SCHEMA.into(),
+            SheetOptions { history: true },
             EventHandler::new(move |event| handle_event(event, status, fatal)),
         )
         .unwrap();
@@ -610,11 +643,12 @@ mod tests {
             status,
             captured,
             fatal,
+            journal,
         });
         rsx! {}
     }
 
-    /// Exercises the application callback, action controls, and explicit restore boundary.
+    /// Exercises the application callback, action controls, and explicit undo boundary.
     #[test]
     fn demo_host_actions_and_error_reporting() {
         let slot = Rc::new(std::cell::RefCell::new(None::<Host>));
@@ -626,6 +660,7 @@ mod tests {
             mut status,
             mut captured,
             fatal,
+            journal,
         } = slot.borrow().unwrap();
         start_recording(sheet, status);
         assert!(status.peek().contains("Recording"));
@@ -634,45 +669,72 @@ mod tests {
         capture_recording(sheet, captured, status);
         assert!(captured.peek().is_some());
         assert!(sheet.last_recording().is_some());
-        play_recording(sheet, demo_factory().unwrap(), captured, status, fatal);
+        play_recording(
+            sheet,
+            demo_factory().unwrap(),
+            captured,
+            journal,
+            status,
+            fatal,
+        );
         assert_eq!(sheet.cell("width").view().unwrap().text, "8");
         assert!(sheet.last_recording().is_none());
+        assert_eq!(
+            journal.peek().transactions,
+            vec![captured.peek().as_ref().unwrap().values.clone()]
+        );
         assert!(status.peek().contains("zero"));
         sheet.apply(&[edit("area", "200")], UpdateOrigin::User);
-        assert!(status.peek().contains("area_limit"));
+        assert_eq!(sheet.cell("area").view().unwrap().text, "200");
+        assert!(!sheet.cell("area").view().unwrap().flags.requirements_valid);
         assert!(sheet.inspect(|_, _| ()).is_ok());
-        assert_eq!(sheet.cell("area").view().unwrap().text, "24");
+        assert_eq!(sheet.cell("area").view().unwrap().text, "200");
         sheet.apply(&[edit("area", "invalid")], UpdateOrigin::User);
-        assert!(sheet.inspect(|_, _| ()).is_err());
+        assert!(sheet.inspect(|_, _| ()).is_ok());
         let rejected = status.peek().clone();
         start_recording(sheet, status);
-        assert!(status.peek().contains("Cannot record"));
+        assert!(status.peek().contains("Recording"));
         capture_recording(sheet, captured, status);
-        assert!(status.peek().contains("Capture failed"));
-        restore_accepted(sheet, status, fatal);
+        assert!(status.peek().contains("Captured"));
+        undo(sheet, status);
         assert!(sheet.inspect(|_, _| ()).is_ok());
+        assert_eq!(journal.peek().transactions.len(), 2);
         assert!(!rejected.is_empty());
         captured.set(None);
         status.set("unchanged".into());
-        play_recording(sheet, demo_factory().unwrap(), captured, status, fatal);
+        play_recording(
+            sheet,
+            demo_factory().unwrap(),
+            captured,
+            journal,
+            status,
+            fatal,
+        );
         assert_eq!(&*status.peek(), "unchanged");
         captured.set(Some(Rc::new(Recording {
             schema_key: "wrong".into(),
             values: vec![],
         })));
-        play_recording(sheet, demo_factory().unwrap(), captured, status, fatal);
+        play_recording(
+            sheet,
+            demo_factory().unwrap(),
+            captured,
+            journal,
+            status,
+            fatal,
+        );
         assert!(status.peek().contains("SchemaMismatch"));
-        let mut rejected_owner = SheetOwner::new(demo_factory().unwrap(), SCHEMA.into()).unwrap();
+        let mut rejected_owner =
+            SheetOwner::new(demo_factory().unwrap()().unwrap(), SheetOptions::default()).unwrap();
         let HostOutcome::Rejected(rejection) =
-            rejected_owner.apply(&[edit("area", "200")], UpdateOrigin::User)
+            rejected_owner.apply(&[edit("area", "invalid")], UpdateOrigin::User)
         else {
-            panic!("fixture must reject its named area requirement");
+            panic!("fixture must reject the malformed area input");
         };
         report_playback(PlaybackError::Rejected(rejection), sheet, status, fatal);
-        assert!(status.peek().contains(" --> sheet_binding.adm2"));
-        assert!(status.peek().contains("area_limit"));
+        assert!(!status.peek().is_empty());
         report_build(
-            BuildError::Recovery(Box::new(HostRejection::Binding(
+            BuildError::Publication(Box::new(HostRejection::Binding(
                 adam_web_ui::binding::BindingError::UnknownKey("missing".into()),
             ))),
             sheet,
@@ -683,6 +745,7 @@ mod tests {
         handle_event(
             SheetEvent {
                 sheet,
+                change: None,
                 outcome: HostOutcome::RecordingFailed(
                     adam_web_ui::binding::CaptureError::UnnamedSource,
                 ),
@@ -701,11 +764,11 @@ mod tests {
     #[test]
     fn demo_recording_replays_selected_root() {
         let factory = demo_factory().unwrap();
-        let mut owner = SheetOwner::new(factory.clone(), SCHEMA.into()).unwrap();
+        let mut owner = SheetOwner::new(factory().unwrap(), SheetOptions::default()).unwrap();
         assert_eq!(text(&owner, "width"), "4");
         assert_eq!(text(&owner, "height"), "3");
         assert_eq!(text(&owner, "area"), "12");
-        owner.start_recording(&[]).unwrap();
+        owner.start_recording(SCHEMA.into(), &[]).unwrap();
         assert!(matches!(
             owner.apply(&[edit("area", "24")], UpdateOrigin::User),
             HostOutcome::Accepted
@@ -716,15 +779,24 @@ mod tests {
             HostOutcome::Accepted
         ));
         assert_eq!(text(&owner, "limited"), "10");
-        assert_eq!(owner.accepted_state().transactions[1][0].canonical, "20");
-        let recording = owner.capture(&[]).unwrap();
+        assert_eq!(
+            owner
+                .inspect(|parsed, _| *parsed
+                    .source::<i32>(parsed.cell_names["limited"].0)
+                    .unwrap())
+                .unwrap(),
+            20
+        );
+        let recording = owner.capture(SCHEMA, &[]).unwrap();
         assert!(
             recording
                 .values
                 .iter()
                 .any(|e| e.key == "limited" && e.canonical == "10")
         );
-        let replayed = SheetOwner::playback(factory, SCHEMA.into(), &recording).unwrap();
+        let replayed =
+            SheetOwner::playback(factory, SCHEMA.into(), &recording, SheetOptions::default())
+                .unwrap();
         assert_eq!(text(&replayed, "width"), "8");
         assert_eq!(text(&replayed, "area"), "24");
         assert_eq!(text(&replayed, "limited"), "10");
@@ -734,7 +806,11 @@ mod tests {
     /// Retains aspirations across filtering and rejects a named requirement before publication.
     #[test]
     fn demo_filter_requirement_and_conditional_contract() {
-        let mut owner = SheetOwner::new(demo_factory().unwrap(), SCHEMA.into()).unwrap();
+        let mut owner = SheetOwner::new(
+            demo_factory().unwrap()().unwrap(),
+            SheetOptions { history: true },
+        )
+        .unwrap();
         assert!(matches!(
             owner.apply(&[edit("limited", "20")], UpdateOrigin::User),
             HostOutcome::Accepted
@@ -745,23 +821,28 @@ mod tests {
             HostOutcome::Accepted
         ));
         assert_eq!(text(&owner, "limited"), "20");
-        assert!(
-            matches!(owner.apply(&[edit("area", "200")], UpdateOrigin::User),
-            HostOutcome::Rejected(adam_web_ui::binding::HostRejection::Validation(issues))
-            if issues.iter().any(|issue| issue.requirement.as_deref() == Some("area_limit")))
-        );
-        assert_eq!(owner.accepted_state().transactions.len(), 2);
-        assert_eq!(text(&owner, "area"), "12");
-        assert!(owner.inspect(|_, _| ()).is_err());
-        owner.restore_accepted().unwrap();
+        assert!(matches!(
+            owner.apply(&[edit("area", "200")], UpdateOrigin::User),
+            HostOutcome::Accepted
+        ));
+        assert_eq!(text(&owner, "area"), "200");
+        assert!(owner.inspect(|_, _| ()).is_ok());
+        assert!(owner.undo().unwrap());
         assert_eq!(text(&owner, "limited"), "20");
         assert!(matches!(
             owner.apply(&[edit("width", "0")], UpdateOrigin::User),
-            HostOutcome::Rejected(HostRejection::Validation(issues))
-            if issues.iter().any(|issue| issue.requirement.as_deref() == Some("positive_width"))
+            HostOutcome::Accepted
         ));
-        assert_eq!(owner.accepted_state().transactions.len(), 2);
-        owner.restore_accepted().unwrap();
+        assert!(
+            !owner
+                .views()
+                .iter()
+                .find(|view| view.key == "width")
+                .unwrap()
+                .flags
+                .requirements_valid
+        );
+        assert!(owner.undo().unwrap());
         assert!(matches!(
             owner.apply(
                 &[edit("rectangle", "false"), edit("area", "24")],
@@ -775,7 +856,8 @@ mod tests {
     /// Keeps exact application scalar codecs separate from the language registry.
     #[test]
     fn demo_application_scalar_round_trips() {
-        let mut owner = SheetOwner::new(demo_factory().unwrap(), SCHEMA.into()).unwrap();
+        let mut owner =
+            SheetOwner::new(demo_factory().unwrap()().unwrap(), SheetOptions::default()).unwrap();
         assert_eq!(text(&owner, "badge"), "7");
         assert!(matches!(
             owner.apply(&[edit("badge", "42")], UpdateOrigin::User),
@@ -787,7 +869,7 @@ mod tests {
         assert!(decode_badge("4294967296").is_err());
     }
 
-    /// Chooses recovery only for model rejection and keeps recording failure accepted.
+    /// Terminates only on fatal propagation and serializes host-owned aspirations.
     #[test]
     fn demo_failure_policy_and_recovery_document() {
         use adam_web_ui::binding::{BindingError, HostRejection};
@@ -810,10 +892,10 @@ mod tests {
             )),
             Policy::Report
         );
-        let mut owner = SheetOwner::new(demo_factory().unwrap(), SCHEMA.into()).unwrap();
+        let mut owner =
+            SheetOwner::new(demo_factory().unwrap()().unwrap(), SheetOptions::default()).unwrap();
         let rejected = owner.apply(&[edit("area", "200")], UpdateOrigin::User);
-        assert_eq!(policy(&rejected), Policy::Restore);
-        owner.restore_accepted().unwrap();
+        assert_eq!(policy(&rejected), Policy::Report);
         owner.apply(&[edit("limited", "20")], UpdateOrigin::User);
         let fatal = owner.apply(&[edit("divisor", "0")], UpdateOrigin::User);
         assert_eq!(policy(&fatal), Policy::Terminate);
@@ -822,11 +904,15 @@ mod tests {
         };
         assert_eq!(
             policy(&HostOutcome::Rejected(HostRejection::Mutation(error))),
-            Policy::Restore
+            Policy::Report
         );
         assert_eq!(text(&owner, "limited"), "10");
         let mut bytes = Vec::new();
-        write_recovery(&mut bytes, owner.accepted_state()).unwrap();
+        let journal = RecoveryState {
+            schema_key: SCHEMA.into(),
+            transactions: vec![vec![edit("limited", "20")]],
+        };
+        write_recovery(&mut bytes, &journal).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["transactions"][0][0]["canonical"], "20");
         assert_eq!(json["root"], "demo");
@@ -837,7 +923,7 @@ mod tests {
         assert_eq!(json["transactions"].as_array().unwrap().len(), 1);
         assert!(json.get("values").is_none());
         assert!(
-            write_recovery(&mut &mut [][..], owner.accepted_state())
+            write_recovery(&mut &mut [][..], &journal)
                 .unwrap_err()
                 .is_io()
         );

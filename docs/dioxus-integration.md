@@ -28,9 +28,8 @@ slider's numeric entry.
 3. Enter `24` in **Area**. **Width** becomes `8`; **Height** stays `3`.
 4. Enter `24,5` in **Area**. That control explicitly uses `de-DE`, so the comma
    is a decimal separator. **Width** becomes approximately `8.166666666666666`.
-5. Enter `200` in **Area**. The named `area_limit` requirement rejects the
-   candidate before publication. The status shows the source diagnostic, and the
-   host explicitly restores the last accepted inputs.
+5. Enter `200` in **Area**. The value publishes with a false `area_limit`
+   requirement. The model stays editable. Select **Undo** to restore `24,5`.
 
 To serve the example with the Dioxus CLI, run the VS Code task
 `web-ui: serve (desktop)` or `web-ui: serve (web)`. The web task also
@@ -87,7 +86,7 @@ use adam_web_ui::{
     BuildError, Renderer, ScalarCodec,
     binding::{
         CellEdit, CheckBox, EditNumber, EditSlider, EditText, HostOutcome,
-        HostRejection, ModelFactory, PlaybackError, Recording, RecoveryState,
+        ModelChange, ModelFactory, PlaybackError, Recording, SheetOptions,
         SheetEvent, SheetHandle, UpdateOrigin, use_sheet,
     },
     components::Theme,
@@ -156,7 +155,7 @@ explicit operation. The application passes its handler to the hook:
 ```rust
 use_sheet(
     factory.clone(),
-    SCHEMA.into(),
+    SheetOptions { history: true },
     EventHandler::new(move |event| handle_event(event, status, fatal)),
 )
 ```
@@ -189,21 +188,29 @@ editable because the relationship can reverse direction. Forced or disconnected
 inputs disable their controls; explicit `out` cells are read-only.
 `CellBinding::view` exposes these flags and diagnostics. Unknown names,
 incompatible controls, and missing exact codecs report configuration errors.
+`requirements_valid` reports transitive requirement validity independently of
+editor writability and filter-diagnostic styling. Requirement failures publish
+their authored labels in `CellView::issues`, including in the initial state.
 
 The example's host policy distinguishes these outcomes:
 
 | Outcome | Application action |
 | --- | --- |
-| `Accepted` | Keep the coherent publication and accepted history. |
+| `Accepted` | Keep the coherent publication. Move any committed groups from `event.change` into the host document journal. |
 | `RecordingFailed` | Report the stopped recorder. Keep the newly accepted model, publication, and history. |
 | `Rejected(Input)` or `Rejected(Binding)` | Report the input/configuration problem without automatic reconstruction. |
-| `Rejected(Validation)` or `Rejected(Mutation)` | Report owned source diagnostics, then explicitly call `restore_accepted`. Report restoration errors too. |
+| `Rejected(Mutation)` | Report owned source diagnostics. The failed model is discarded and cannot be inspected or restored. |
 | `Fatal` | Report the owned runtime diagnostic and attempt accepted recovery persistence. On desktop, exit nonzero; in a browser, replace the controls with a fatal error and persistence status. Never restore, retry, or replace the retired model. |
 
-A rejected owner transaction preserves accepted views and history but makes live
-inspection unavailable until explicit restoration. After an input error, use
-**Restore accepted inputs** before further model edits. A draft error reported
-by a control before a transaction need not discard the model.
+Every edit converts before the first write. Conversion rejection preserves
+publication, live inspection, and redo. An actual mutating error discards the
+model without checkpoint rollback or reconstruction.
+
+History is opt-in. `undo` and `redo` return `Ok(false)` at an endpoint or without
+history, and report an error when the model is unavailable. Navigation emits
+`ModelChange::Navigated`, not committed writes or recordings. Empty applies and
+rejections carry no committed change. `RecordingFailed` still carries the
+already-committed groups; journal those groups exactly once.
 
 ## Verify conditional and filter behavior
 
@@ -216,19 +223,18 @@ The filter starts with **Limited aspiration** `5` and **Ceiling** `10`.
 Enter `20` in **Limited aspiration**: the effective value is `10`, while accepted
 history retains `20`. Raise **Ceiling** to `30`: the effective value becomes
 `20`, demonstrating the retained aspiration. The `positive_width` requirement
-also rejects nonpositive width; `area_limit` requires **Area** at most `100`.
-Requirements are language diagnostics; this binding's host transaction policy
-uses false requirements to reject publication.
+requires positive width; `area_limit` requires **Area** at most `100`.
+False requirements are editable model states, not rejected transactions.
 
 ## Capture and replay effective sources
 
 1. Restart the example to get `width = 4`, `height = 3`, `area = 12`.
 2. Select **Start recording**, then enter `24` in **Area** and `20` in
    **Limited aspiration**.
-3. Select **Capture**. `sheet.capture(&[])` captures all contributing effective
+3. Select **Capture**. `sheet.capture(SCHEMA, &[])` captures all contributing effective
    sources. You can instead select result keys such as `&["area"]`.
 4. Change **Area** to `30`, then select **Fresh playback**. The host calls
-   `sheet.playback(factory, SCHEMA.into(), &recording)` on a fresh factory
+   `sheet.playback(factory, SCHEMA.into(), &recording, SheetOptions { history: true })` on a fresh factory
    instance. **Area** returns to `24`, **Width** to `8`, and **Limited aspiration**
    to `10`. The fresh owner has zero user recordings.
 
@@ -261,11 +267,11 @@ a window. Expect exit status `1`. The JSON contains the module source, file name
 module/root selection, schema key, and those two accepted ordered transactions.
 It excludes the rejected divisor edit.
 
-Recovery data differs from an effective-source recording. The example borrows
-the owner's one accepted journal through
-`with_accepted_state(|accepted| save_recovery(accepted))`, handling its
-`Result` as well as persistence errors. Ordered groups preserve recency and
-unclamped aspirations. The document contains no closures or runtime IDs.
+Recovery data differs from an effective-source recording. The host owns its
+serializable journal and moves `ModelChange::Committed` transaction groups into
+it after the model borrow ends. It persists that journal without reading a
+failed model. Ordered groups preserve recency and unclamped aspirations.
+The document contains no closures or runtime IDs.
 The host must supply trusted operation/type/codec registrations when rebuilding
 in a later process; JSON does not contain executable application code.
 The example writes recovery inputs but does not automatically load them.
@@ -273,23 +279,27 @@ Remove or archive the recovery file or localStorage entry after examining it.
 
 ## Keep ownership on the event loop
 
-Each owner and its `Rc` factory stay on the owning UI/event-loop thread; none
+Each owner and host construction factory stay on the UI/event-loop thread; neither
 promises `Send` or `Sync`. Marshal worker results back to that owner before model
 access. Thread confinement and reentrancy are different constraints: even on one
-thread, a second mutation or journal access during a held mutation borrow reports
+thread, a second mutation or inspection during a held mutation borrow reports
 `ReentrantMutation`.
 
 `inspect` borrows only a live accepted model for a read-only projection.
-`with_accepted_state` borrows history even after rejection or fatal retirement.
-Do not mutate from either borrow callback. Outcomes raised during a borrow wait
+The binding owner retains no document journal or reconstruction factory.
+Do not mutate from an inspection callback. Outcomes raised during a borrow wait
 until all enclosing owner borrows end, then reach the host in order. Host outcome
-callbacks can read or mutate the handle and explicitly restore recoverable state.
+callbacks can read or mutate the handle.
 
-Successful replacement, restoration, and playback retire prior installation
+Successful replacement, installation, and playback retire prior installation
 bindings. Reacquire `sheet.cell(...)` during rendering rather than retaining
-callbacks from an old installation. If your load path already owns a validated
+callbacks from an old installation. If your load path already owns an initialized
 `SheetOwner`, use `SheetHandle::from_owner` or `install` to transfer it rather
 than constructing a duplicate live model.
+`SheetOwner::new` takes `BuiltSheet` and `SheetOptions`; `replace` takes a factory
+and options and constructs once. Every installation starts a new history.
+Recording is separate: pass schema identity explicitly to `capture` and
+`start_recording`. No recording API reconstructs a failed owner.
 
 Run the public-API example tests to verify the fixture and host contracts:
 

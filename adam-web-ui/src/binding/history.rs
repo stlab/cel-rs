@@ -12,16 +12,12 @@ use adam_rs::{Sheet, SheetCheckpoint};
 ///
 /// - Precondition: All sheet arguments refer to the sheet used at construction,
 ///   with unchanged structure and no mutating-operation error.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct SheetHistory {
     // The sequence is nonempty and cursor always indexes its current checkpoint.
     checkpoints: Vec<SheetCheckpoint>,
     cursor: usize,
 }
 
-// [knowledge] Remove these temporary dead-code allowances when SheetOwner adopts
-// checkpoint history in the next ownership task.
-#[cfg_attr(not(test), allow(dead_code))]
 impl SheetHistory {
     /// Captures the initial sheet state without propagating.
     ///

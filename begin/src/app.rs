@@ -8,7 +8,9 @@ use crate::recovery::HostBoundary;
 use adam_graph_ui::GraphView;
 use adam_graph_ui::to_graph_data;
 use adam_web_ui::SheetInspector;
-use adam_web_ui::binding::{BindingError, HostOutcome, SheetEvent, SheetHandle, SheetOwner};
+use adam_web_ui::binding::{
+    BindingError, HostOutcome, SheetEvent, SheetHandle, SheetOptions, SheetOwner,
+};
 use adam_web_ui::components::{Button, ButtonVariant, Separator, Switch, Theme};
 use adam_web_ui::{Renderer, build_sheet};
 
@@ -34,53 +36,36 @@ struct LiveSheet {
 /// - Complexity: O(source/name bytes) storage plus construction/publication.
 fn build_owner(source: &str, name: &str) -> Result<SheetOwner, adam_web_ui::BuildError> {
     if current_boundary().is_some_and(HostBoundary::is_fatal) {
-        return Err(adam_web_ui::BuildError::Recovery(Box::new(
+        return Err(adam_web_ui::BuildError::Publication(Box::new(
             adam_web_ui::binding::HostRejection::Binding(BindingError::RetiredInstance),
         )));
     }
-    let source = source.to_string();
-    let name = name.to_string();
-    let schema = name.clone();
-    SheetOwner::new(
-        std::rc::Rc::new(move || build_sheet(&source, &name)),
-        schema,
-    )
+    SheetOwner::new(build_sheet(source, name)?, SheetOptions::default())
 }
 
-/// Reports structured host outcomes and restores only a recoverably discarded model.
+/// Journals committed groups and reports outcomes without consulting failed models.
 ///
 /// Fatal outcomes leave the owner retired; recorder failure retains accepted state.
 ///
-/// - Complexity: Diagnostic bytes plus explicit reconstruction cost on rejection.
+/// - Complexity: Diagnostic bytes and transferred committed groups.
 pub(crate) fn sheet_outcome(event: SheetEvent) {
     let boundary = try_consume_context::<HostBoundary>();
     if boundary.is_some_and(HostBoundary::is_fatal) {
         return;
     }
+    if let Some(boundary) = boundary {
+        boundary.changed(event.change);
+    }
     match event.outcome {
-        HostOutcome::Accepted => {
-            if let Some(boundary) = boundary {
-                boundary.accept();
-            }
-        }
+        HostOutcome::Accepted => {}
         HostOutcome::Rejected(error) => {
-            let error = adam_web_ui::BuildError::Recovery(Box::new(error));
+            let error = adam_web_ui::BuildError::Publication(Box::new(error));
             adam_web_ui::diagnostics::report_error(&error.render(&Renderer::plain()));
-            if matches!(
-                event.sheet.inspect(|_, _| ()),
-                Err(BindingError::Unavailable)
-            ) && let Err(error) = event.sheet.restore_accepted()
-            {
-                report_build_error(&error);
-            }
         }
         HostOutcome::Fatal(error) => {
             report_build_error(&adam_web_ui::BuildError::Runtime(Box::new(error)));
         }
         HostOutcome::RecordingFailed(error) => {
-            if let Some(boundary) = boundary {
-                boundary.accept();
-            }
             adam_web_ui::diagnostics::report_error(&format!("{error:?}"))
         }
     }

@@ -1,14 +1,15 @@
-//! Parses, initializes, and validates adam-lang sheets before returning them.
+//! Parses and initializes Adam sheets, retaining nonfatal requirement diagnostics.
 
 use crate::labels::{
     Labels, Renderer, format_adam_error, format_module_diagnostic, format_parse_error_at,
-    format_source_labels, format_validation_issue, labels_from_cell_names,
+    labels_from_cell_names,
 };
 use adam_lang::{
     AdamParser, ModuleDiagnostic, ParsedSheet, SheetDiagnostics, SourceLabel, TypeRegistry,
 };
 use adam_rs::{CellId, Error};
 use indexmap::IndexMap;
+#[cfg(test)]
 use std::collections::HashMap;
 
 /// A runtime mutation error with independently owned source diagnostics.
@@ -36,7 +37,7 @@ pub struct RuntimeFailure {
 ///
 /// # Examples
 ///
-/// See [`BuildError::Validation`] for the construction result that contains issues.
+/// See [`crate::binding::CellView::issues`] for published requirement diagnostics.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidationIssue {
     /// Stable public name or authored label of the affected cell.
@@ -49,7 +50,7 @@ pub struct ValidationIssue {
     pub message: String,
 }
 
-/// A sheet that parsed, propagated successfully, and passed its requirements.
+/// A sheet that parsed and propagated successfully, including false requirements.
 ///
 /// The key map starts with public root names. A host may add keys for private
 /// cells after it configures its model.
@@ -70,7 +71,7 @@ pub struct BuiltSheet {
     pub file_name: String,
 }
 
-/// A construction or restoration failure that never owns a candidate sheet.
+/// A construction or publication failure that never owns a candidate sheet.
 ///
 /// # Examples
 ///
@@ -82,8 +83,8 @@ pub struct BuiltSheet {
 /// ```
 #[derive(Debug)]
 pub enum BuildError {
-    /// A typed host replay or publication failure, without a candidate model.
-    Recovery(Box<crate::binding::HostRejection>),
+    /// A typed publication failure, without a candidate model.
+    Publication(Box<crate::binding::HostRejection>),
     /// A lexical or syntactic error with its source text and display name.
     Parse {
         /// The parser's typed error.
@@ -99,15 +100,6 @@ pub enum BuildError {
     Module(ModuleDiagnostic),
     /// A fatal initial runtime propagation error.
     Runtime(Box<RuntimeFailure>),
-    /// Requirements that evaluated to false after propagation.
-    Validation {
-        /// False requirements with their owning source labels.
-        issues: Vec<ValidationIssue>,
-        /// Source owners used to restrict the root display-name override.
-        diagnostics: Box<SheetDiagnostics>,
-        /// Requested display name for the anonymous root source.
-        file_name: String,
-    },
 }
 
 impl BuildError {
@@ -125,21 +117,9 @@ impl BuildError {
     /// ```
     pub fn render(&self, renderer: &Renderer) -> String {
         match self {
-            Self::Recovery(rejection) => match rejection.as_ref() {
+            Self::Publication(rejection) => match rejection.as_ref() {
                 crate::binding::HostRejection::Input(error) => error.to_string(),
                 crate::binding::HostRejection::Binding(error) => error.to_string(),
-                crate::binding::HostRejection::Validation(issues) => issues
-                    .iter()
-                    .map(|issue| {
-                        format_source_labels(
-                            &format!("{}: {}", issue.key, issue.message),
-                            &issue.labels,
-                            None,
-                            renderer,
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
                 crate::binding::HostRejection::Mutation(failure) => {
                     let source = failure.diagnostics.anonymous_source();
                     format_adam_error(
@@ -168,15 +148,6 @@ impl BuildError {
                     renderer,
                 )
             }
-            Self::Validation {
-                issues,
-                diagnostics,
-                file_name,
-            } => issues
-                .iter()
-                .map(|issue| format_validation_issue(issue, diagnostics, file_name, renderer))
-                .collect::<Vec<_>>()
-                .join("\n"),
         }
     }
 }
@@ -218,14 +189,14 @@ pub fn type_registry() -> TypeRegistry {
     types
 }
 
-/// Parses and initializes a sheet, returning only a fully valid candidate.
+/// Parses and initializes a sheet, including false requirements.
 ///
 /// `file_name` supplies the display name for diagnostics; it does not locate
 /// the source text.
 ///
 /// # Errors
 ///
-/// Returns a parse, module, propagation, or requirement-validation failure.
+/// Returns a parse, module, or propagation failure.
 /// Propagation errors retain their typed `adam_rs::Error` and independent
 /// diagnostics. No error variant contains the failed candidate.
 ///
@@ -243,7 +214,7 @@ pub fn build_sheet(source: &str, file_name: &str) -> Result<BuiltSheet, BuildErr
     build_sheet_at(source, file_name, 1)
 }
 
-/// Builds and validates an embedded sheet while retaining its file line origin.
+/// Initializes an embedded sheet while retaining its file line origin.
 ///
 /// Source text and parser spans remain unchanged.
 /// - Precondition: `start_line` is one-based.
@@ -252,7 +223,7 @@ pub fn build_sheet(source: &str, file_name: &str) -> Result<BuiltSheet, BuildErr
 ///   Retaining the scalar origin adds O(1) time and space per source.
 ///
 /// # Errors
-/// Returns syntax, checking, construction, runtime or validation failures without
+/// Returns syntax, checking, construction, or runtime failures without
 /// publishing a candidate sheet.
 ///
 /// # Examples
@@ -301,15 +272,14 @@ fn module_diagnostic(error: &cel_parser::ParseError) -> Option<&ModuleDiagnostic
     None
 }
 
-/// Propagates an explicitly selected parsed root and returns it only if valid.
+/// Propagates an explicitly selected root, retaining false requirements and filter diagnostics.
 ///
 /// Capture diagnostics before mutation. If propagation fails, discard the
 /// unspecified candidate and return only its typed error and owned metadata.
 ///
 /// # Errors
 ///
-/// Returns a runtime or validation error when initial propagation fails or a
-/// requirement evaluates to false.
+/// Returns a runtime error when initial propagation fails.
 ///
 /// - Complexity: O(m) metadata snapshot cost plus propagation and validation
 ///   work, where m is the retained metadata size.
@@ -345,14 +315,6 @@ fn initialize_sheet_with_file_name(
         .collect();
     match parsed.propagate() {
         Ok(()) => {
-            let issues = validation_issues(&parsed);
-            if !issues.is_empty() {
-                return Err(BuildError::Validation {
-                    issues,
-                    file_name: display_file_name(&diagnostics, requested_file_name),
-                    diagnostics: Box::new(diagnostics),
-                });
-            }
             parsed.clear_changed();
             Ok(BuiltSheet {
                 file_name: display_file_name(&diagnostics, requested_file_name),
@@ -388,6 +350,7 @@ fn display_file_name(diagnostics: &SheetDiagnostics, requested_file_name: Option
 ///
 /// - Complexity: O(c + r) time and O(v) output space for cells c, requirements r,
 ///   and violations v.
+#[cfg(test)]
 pub(crate) fn validation_issues(parsed: &ParsedSheet) -> Vec<ValidationIssue> {
     let names: HashMap<_, _> = parsed
         .cell_names
@@ -434,17 +397,13 @@ pub(crate) fn validation_issues(parsed: &ParsedSheet) -> Vec<ValidationIssue> {
 mod tests {
     use super::*;
 
-    /// Renders rejected syntax, checking, runtime and validation at the supplied origin.
+    /// Renders rejected syntax, checking, and runtime failures at the supplied origin.
     #[test]
     fn build_sheet_at_renders_each_failure_stage() {
         for (source, expected_line) in [
             ("sheet s { cell x: ; }", 100),
             ("\nsheet s { cell x: Unknown; }", 101),
             ("sheet s {\nout x: i64 := 1i64 / 0i64;\n}", 101),
-            (
-                "\nsheet s { cell x: i64 = -1i64 require { x > 0i64, positive; }; }",
-                101,
-            ),
         ] {
             let error = build_sheet_at(source, "loan.rs", 100).err().unwrap();
             let rendered = error.render(&Renderer::plain());
@@ -526,19 +485,15 @@ mod tests {
         assert!(rendered.contains("s.adm2"), "{rendered}");
     }
 
-    /// Rejects a candidate when a requirement is false after propagation.
+    /// Retains false requirements and their source labels after successful propagation.
     #[test]
     fn construction_rejects_initial_requirement_violation() {
         let result = build_sheet(
             "sheet s { cell x: i64 = -1i64 require { x > 0i64, positive; }; }",
             "s.adm2",
         );
-        let Err(error) = result else {
-            panic!("false initial requirement must reject construction");
-        };
-        let BuildError::Validation { issues, .. } = &error else {
-            panic!("false initial requirement must be Validation");
-        };
+        let built = result.unwrap();
+        let issues = validation_issues(&built.parsed);
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].key, "x");
         assert_eq!(issues[0].requirement.as_deref(), Some("positive"));
@@ -552,23 +507,32 @@ mod tests {
             "validation issue should retain its authored requirement source"
         );
         assert!(
-            error
-                .render(&Renderer::plain())
-                .contains("requirement `positive` evaluated to false")
+            crate::labels::format_validation_issue(
+                &issues[0],
+                &built.diagnostics,
+                &built.file_name,
+                &Renderer::plain()
+            )
+            .contains("requirement `positive` evaluated to false")
         );
     }
 
     /// Validation diagnostics use the requested root display name.
     #[test]
     fn validation_diagnostic_uses_requested_file_name() {
-        let error = build_sheet(
+        let built = build_sheet(
             "sheet s { cell x: i64 = -1i64 require { x > 0i64, positive; }; }",
             "s.adm2",
         )
-        .err()
-        .expect("false requirement rejects construction");
+        .unwrap();
 
-        let rendered = error.render(&Renderer::plain());
+        let issues = validation_issues(&built.parsed);
+        let rendered = crate::labels::format_validation_issue(
+            &issues[0],
+            &built.diagnostics,
+            &built.file_name,
+            &Renderer::plain(),
+        );
         assert!(rendered.contains("s.adm2"), "{rendered}");
     }
 

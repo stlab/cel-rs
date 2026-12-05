@@ -610,6 +610,7 @@ pub fn format_adam_error(
 /// Renders one false requirement with its owning source labels.
 ///
 /// - Complexity: O(n + l) source and label bytes, excluding snippet rendering.
+#[cfg(test)]
 pub(crate) fn format_validation_issue(
     issue: &crate::build::ValidationIssue,
     diagnostics: &SheetDiagnostics,
