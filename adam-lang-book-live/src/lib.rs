@@ -4,13 +4,12 @@
 //! `docs/superpowers/plans/2026-08-27-live-adam-book-examples.md`'s Task 8 spike); there is no
 //! shared state between them.
 
+use adam_graph_ui::{GraphView, to_graph_data};
 use adam_web_ui::binding::{
     BindingError, HostOutcome, ModelFactory, RecoveryState, SheetEvent, SheetHandle, use_sheet,
 };
 use adam_web_ui::components::Theme;
-use adam_web_ui::{
-    GraphView, InspectorPresentation, Renderer, SheetInspector, build_sheet, to_graph_data,
-};
+use adam_web_ui::{InspectorPresentation, Renderer, SheetInspector, build_sheet};
 use dioxus::prelude::*;
 use wasm_bindgen::prelude::*;
 
@@ -192,7 +191,7 @@ mod tests {
     /// Graph input/transport errors stay recoverable; discarded graph candidates close once.
     #[test]
     fn graph_failure_classification_controls_only_its_boundary() {
-        use adam_web_ui::graph::GraphFailure;
+        use adam_graph_ui::GraphFailure;
         for error in [
             GraphFailure::InvalidInput("bounds".into()),
             GraphFailure::Transport("wire".into()),
@@ -351,7 +350,7 @@ mod tests {
 /// - Complexity: O(d + j) for diagnostic and serialized journal bytes.
 fn handle_graph_failure(
     state: &mut Boundary,
-    error: adam_web_ui::graph::GraphFailure,
+    error: adam_graph_ui::GraphFailure,
     sheet: Option<SheetHandle>,
     root: &str,
     source: &str,
@@ -363,16 +362,15 @@ fn handle_graph_failure(
     }
     let message = error.to_string();
     match error {
-        adam_web_ui::graph::GraphFailure::Runtime(_)
-        | adam_web_ui::graph::GraphFailure::Unavailable => {
+        adam_graph_ui::GraphFailure::Runtime(_) | adam_graph_ui::GraphFailure::Unavailable => {
             let saved = sheet
                 .ok_or_else(|| "Accepted journal unavailable".to_string())
                 .and_then(|sheet| recovery_json(sheet, root, source, name))
                 .and_then(|json| persist(&json));
             finish_shutdown(state, message, saved);
         }
-        adam_web_ui::graph::GraphFailure::InvalidInput(_)
-        | adam_web_ui::graph::GraphFailure::Transport(_) => {
+        adam_graph_ui::GraphFailure::InvalidInput(_)
+        | adam_graph_ui::GraphFailure::Transport(_) => {
             state.message = Some(message);
         }
     }
@@ -428,7 +426,7 @@ fn Root(props: RootProps) -> Element {
     let graph_error = use_callback({
         let initialized = initialized.clone();
         let props = props.clone();
-        move |error: adam_web_ui::graph::GraphFailure| {
+        move |error: adam_graph_ui::GraphFailure| {
             handle_graph_failure(
                 &mut boundary.write(),
                 error,
@@ -632,7 +630,7 @@ fn BookGraph(
     graph_id: String,
     sheet: adam_web_ui::binding::SheetHandle,
     source_id: Memo<String>,
-    on_error: EventHandler<adam_web_ui::graph::GraphFailure>,
+    on_error: EventHandler<adam_graph_ui::GraphFailure>,
 ) -> Element {
     let snapshot = sheet.inspect(|parsed, labels| to_graph_data(parsed, labels));
     match snapshot {
@@ -647,9 +645,9 @@ fn BookGraph(
 #[component]
 fn AcceptedGraph(
     graph_id: String,
-    snapshot: adam_web_ui::GraphData,
+    snapshot: adam_graph_ui::GraphData,
     source_id: Memo<String>,
-    on_error: EventHandler<adam_web_ui::graph::GraphFailure>,
+    on_error: EventHandler<adam_graph_ui::GraphFailure>,
 ) -> Element {
     let data = use_memo(use_reactive((&snapshot,), |(snapshot,)| snapshot));
     rsx! { GraphView { graph_id, data, source_id, external_container: true,

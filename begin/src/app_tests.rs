@@ -532,9 +532,9 @@ fn graph_transport_and_invalid_input_are_not_fatal() {
         let boundary = use_context_provider(HostBoundary::new);
         use_hook(move || {
             for error in [
-                adam_web_ui::graph::GraphFailure::InvalidInput("bad bounds".into()),
-                adam_web_ui::graph::GraphFailure::Transport("bad wire".into()),
-                adam_web_ui::graph::GraphFailure::Unavailable,
+                adam_graph_ui::GraphFailure::InvalidInput("bad bounds".into()),
+                adam_graph_ui::GraphFailure::Transport("bad wire".into()),
+                adam_graph_ui::GraphFailure::Unavailable,
             ] {
                 graph_outcome(error);
                 assert!(!boundary.is_fatal());

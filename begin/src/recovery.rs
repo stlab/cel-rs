@@ -403,9 +403,7 @@ mod tests {
                         let adam_web_ui::BuildError::Runtime(failure) = error else {
                             panic!("runtime fixture required");
                         };
-                        crate::app::graph_outcome(adam_web_ui::graph::GraphFailure::Runtime(
-                            failure,
-                        ));
+                        crate::app::graph_outcome(adam_graph_ui::GraphFailure::Runtime(failure));
                     } else {
                         crate::app::report_build_error(&error);
                     }

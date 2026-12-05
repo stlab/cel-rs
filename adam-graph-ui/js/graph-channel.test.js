@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 import { describe, it } from "vitest";
-const { runGraphChannel } = require("../../adam-web-ui/src/graph/channel.js");
+const { runGraphChannel } = require("../src/channel.js");
 const { createChannel } = require("../assets/graph.js");
 
 /**

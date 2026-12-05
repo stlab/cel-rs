@@ -10,7 +10,7 @@
     "vite": "7.3.6"
   },
   "scripts": {
-    "test": "vitest run"
+    "test": "node --test js/*.test.mjs"
   },
   "devDependencies": {
     "vitest": "4.1.11"

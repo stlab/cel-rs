@@ -5,11 +5,11 @@ use dioxus::prelude::*;
 use crate::example_source::{ActiveSource, SourceOrigin, available_examples, load_example_source};
 use crate::graph_legend::GraphLegend;
 use crate::recovery::HostBoundary;
-use adam_web_ui::GraphView;
+use adam_graph_ui::GraphView;
+use adam_graph_ui::to_graph_data;
 use adam_web_ui::SheetInspector;
 use adam_web_ui::binding::{BindingError, HostOutcome, SheetEvent, SheetHandle, SheetOwner};
 use adam_web_ui::components::{Button, ButtonVariant, Separator, Switch, Theme};
-use adam_web_ui::to_graph_data;
 use adam_web_ui::{Renderer, build_sheet};
 
 /// The example [`App`] loads on launch, absent any other selection.
@@ -110,9 +110,9 @@ pub(crate) fn report_build_error(error: &adam_web_ui::BuildError) -> String {
 /// Forwards graph propagation to the application boundary without treating transport as fatal.
 ///
 /// - Complexity: Diagnostic and fatal persistence bytes.
-pub(crate) fn graph_outcome(error: adam_web_ui::graph::GraphFailure) {
+pub(crate) fn graph_outcome(error: adam_graph_ui::GraphFailure) {
     match error {
-        adam_web_ui::graph::GraphFailure::Runtime(failure) => {
+        adam_graph_ui::GraphFailure::Runtime(failure) => {
             report_build_error(&adam_web_ui::BuildError::Runtime(failure));
         }
         error => adam_web_ui::diagnostics::report_error(&error.to_string()),
@@ -524,10 +524,10 @@ fn LiveApp(
     rsx! {
         document::Link { rel: "icon", r#type: "image/x-icon", href: asset!("/public/favicon.ico") }
         document::Link { rel: "stylesheet", href: asset!("/assets/app-shell.css") }
-        document::Link { rel: "stylesheet", href: asset!("/assets/graph.css") }
+        document::Link { rel: "stylesheet", href: adam_graph_ui::GRAPH_STYLES }
         document::Link { rel: "stylesheet", href: asset!("/assets/inspector.css") }
-        document::Script { src: asset!("/assets/d3.v7.min.js") }
-        document::Script { src: asset!("/assets/graph.js") }
+        document::Script { src: adam_graph_ui::D3_SCRIPT }
+        document::Script { src: adam_graph_ui::GRAPH_SCRIPT }
         document::Script { src: asset!("/assets/open_file.js") }
 
         Theme {
@@ -609,7 +609,7 @@ fn LiveApp(
 #[component]
 fn AcceptedGraph(
     graph_id: Signal<String>,
-    snapshot: adam_web_ui::GraphData,
+    snapshot: adam_graph_ui::GraphData,
     source_id: Memo<String>,
 ) -> Element {
     let data = use_memo(use_reactive((&snapshot,), |(snapshot,)| snapshot));
