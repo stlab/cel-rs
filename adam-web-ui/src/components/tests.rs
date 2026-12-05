@@ -17,6 +17,8 @@ use std::{
 thread_local! {
     /// Retains renderer-owned channels independently of component implementation state.
     static SOURCES: RefCell<HashMap<usize, Rc<RefCell<SourceQueue>>>> = RefCell::default();
+    /// Retains the upstream primitive's document-level pointer transport.
+    static POINTER_SOURCE: RefCell<Option<Rc<RefCell<SourceQueue>>>> = const { RefCell::new(None) };
 }
 
 /// Models the renderer's ordered JSON eval transport, including display/reset delivery.
@@ -139,6 +141,11 @@ impl Gate {
 impl Document for NodeDocument {
     /// Runs locale code with a single JSON message transport.
     fn eval(&self, script: String) -> Eval {
+        if script.contains("window.addEventListener('pointerdown'") {
+            let source = Rc::new(RefCell::new(SourceQueue::default()));
+            POINTER_SOURCE.with(|slot| *slot.borrow_mut() = Some(source.clone()));
+            return Eval::new(self.owner.insert(Box::new(SourceReply(source))));
+        }
         if script.starts_with("/* adam-control-styles */") {
             return Eval::new(self.owner.insert(Box::new(Reply(
                 None,
@@ -492,11 +499,17 @@ async fn mounted_binding_groups_repeated_steps_and_undo_discards_dirty_draft() {
 
 /// Dispatches a pointer boundary to a mounted gesture wrapper.
 fn pointer(dom: &VirtualDom, id: ElementId, name: &'static str) {
+    pointer_at(dom, id, name, 0.0);
+}
+
+/// Dispatches a primary pointer at a viewport coordinate to the real upstream handler.
+fn pointer_at(dom: &VirtualDom, id: ElementId, name: &'static str, x: f64) {
     dioxus_html::set_event_converter(Box::new(dioxus_html::SerializedHtmlEventConverter));
     let mut data = serde_json::to_value(dioxus_html::SerializedMouseData::default()).unwrap();
     let serde_json::Value::Object(fields) = serde_json::json!({
         "pointer_id":1, "width":1.0, "height":1.0, "pressure":0.0, "tangential_pressure":0.0,
         "tilt_x":0, "tilt_y":0, "twist":0, "pointer_type":"mouse", "is_primary":true,
+        "client_x":x, "client_y":0.0, "button":0, "buttons":1,
     }) else {
         unreachable!("pointer fields form an object")
     };
@@ -510,6 +523,200 @@ fn pointer(dom: &VirtualDom, id: ElementId, name: &'static str) {
         ),
         id,
     );
+}
+
+/// Supplies a fixed viewport rectangle without replacing slider behavior.
+struct SliderBacking;
+
+impl dioxus_html::RenderedElementBacking for SliderBacking {
+    /// Exposes the renderer backing for downcasts.
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    /// Reports a 100-pixel track so coordinates equal the 0..100 domain.
+    fn get_client_rect(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = dioxus_html::MountedResult<dioxus_html::geometry::PixelsRect>,
+                >,
+        >,
+    > {
+        Box::pin(async {
+            Ok(dioxus_html::geometry::PixelsRect::from_size(
+                dioxus_html::geometry::PixelsSize::new(100.0, 10.0),
+            ))
+        })
+    }
+}
+
+/// Forwards serialized events while providing renderer geometry for mount events.
+struct SliderEventConverter;
+
+/// Generates unchanged serialized conversions for non-mount events.
+macro_rules! serialized_conversions {
+    ($($method:ident => $data:ident),* $(,)?) => {$(
+        /// Converts renderer data through the standard serialized adapter.
+        fn $method(&self, event: &dioxus_html::PlatformEventData) -> dioxus_html::$data {
+            dioxus_html::HtmlEventConverter::$method(&dioxus_html::SerializedHtmlEventConverter, event)
+        }
+    )*};
+}
+
+impl dioxus_html::HtmlEventConverter for SliderEventConverter {
+    /// Supplies geometry to the upstream movement hook.
+    fn convert_mounted_data(&self, _: &dioxus_html::PlatformEventData) -> MountedData {
+        MountedData::new(SliderBacking)
+    }
+
+    serialized_conversions! {
+        convert_animation_data => AnimationData, convert_cancel_data => CancelData,
+        convert_clipboard_data => ClipboardData, convert_composition_data => CompositionData,
+        convert_drag_data => DragData, convert_focus_data => FocusData,
+        convert_form_data => FormData, convert_image_data => ImageData,
+        convert_keyboard_data => KeyboardData, convert_media_data => MediaData,
+        convert_mouse_data => MouseData, convert_pointer_data => PointerData,
+        convert_resize_data => ResizeData, convert_scroll_data => ScrollData,
+        convert_selection_data => SelectionData, convert_toggle_data => ToggleData,
+        convert_touch_data => TouchData, convert_transition_data => TransitionData,
+        convert_visible_data => VisibleData, convert_wheel_data => WheelData,
+    }
+}
+
+/// Delivers the document's pointer movement stream to the upstream primitive.
+fn pointer_frame(action: &str, x: f64) {
+    POINTER_SOURCE.with(|slot| {
+        let source = slot.borrow().as_ref().unwrap().clone();
+        let mut source = source.borrow_mut();
+        source
+            .frames
+            .push_back(serde_json::json!([action, [1, x, 0.0]]));
+        if let Some(waker) = source.waker.take() {
+            waker.wake();
+        }
+    });
+}
+
+/// Mounts the first upstream slider's geometry and returns its group and thumb.
+fn mount_slider(dom: &VirtualDom, mutations: &dioxus::core::Mutations) -> (ElementId, ElementId) {
+    let group = mutations
+        .edits
+        .iter()
+        .find_map(|m| match m {
+            Mutation::NewEventListener { name, id } if name == "resize" => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    let thumb = mutations
+        .edits
+        .iter()
+        .find_map(|m| match m {
+            Mutation::SetAttribute {
+                name: "aria-valuenow",
+                id,
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    dioxus_html::set_event_converter(Box::new(SliderEventConverter));
+    dom.runtime().handle_event(
+        "mounted",
+        Event::new(
+            Rc::new(dioxus_html::PlatformEventData::new(Box::new(()))),
+            false,
+        ),
+        group,
+    );
+    (group, thumb)
+}
+
+/// Cancels actual pointer-driven values without committing rollback echoes or losing redo.
+#[tokio::test]
+async fn mounted_slider_pointer_escape_retires_drag_and_preserves_redo() {
+    use crate::binding::ModelChange;
+    let observed = Rc::new(RefCell::new(Observed::default()));
+    let mut dom = VirtualDom::new(overlapping_slider_host);
+    dom.provide_root_context(observed.clone());
+    dom.provide_root_context(Rc::new(NodeDocument::default()) as Rc<dyn Document>);
+    let mutations = dom.rebuild_to_vec();
+    let (mut group, mut thumb) = mount_slider(&dom, &mutations);
+    let wrapper = mutations
+        .edits
+        .iter()
+        .find_map(|m| match m {
+            Mutation::NewEventListener { name, id } if name == "pointercancel" => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    settle(&mut dom).await;
+    let sheet = observed.borrow().sheet.unwrap();
+    pointer_at(&dom, group, "pointerdown", 20.0);
+    settle(&mut dom).await;
+    pointer_frame("move", 65.0);
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "65");
+    assert!(!sheet.can_undo().unwrap());
+    pointer_frame("up", 65.0);
+    pointer(&dom, wrapper, "pointerup");
+    settle(&mut dom).await;
+    assert!(sheet.undo().unwrap());
+    let mutations = dom.render_immediate_to_vec();
+    if mutations
+        .edits
+        .iter()
+        .any(|m| matches!(m, Mutation::NewEventListener { name, .. } if name == "resize"))
+    {
+        (group, thumb) = mount_slider(&dom, &mutations);
+    }
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+    assert!(!sheet.can_undo().unwrap());
+    assert!(sheet.can_redo().unwrap());
+    pointer_at(&dom, group, "pointerdown", 20.0);
+    settle(&mut dom).await;
+    pointer_frame("move", 45.0);
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "45");
+    assert!(!sheet.can_undo().unwrap());
+    assert!(sheet.can_redo().unwrap());
+    slider_key(&dom, thumb, "keydown", Key::Escape);
+    settle(&mut dom).await;
+    slider_key(&dom, wrapper, "keyup", Key::Escape);
+    settle(&mut dom).await;
+    assert_eq!(
+        sheet.cell("x").view().unwrap().text,
+        "1",
+        "Escape reopened the preview"
+    );
+    assert!(!sheet.can_undo().unwrap());
+    assert!(sheet.can_redo().unwrap());
+    pointer_frame("move", 80.0);
+    settle(&mut dom).await;
+    pointer_frame("up", 80.0);
+    pointer(&dom, wrapper, "pointerup");
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
+    assert!(!sheet.can_undo().unwrap());
+    assert!(sheet.can_redo().unwrap());
+    assert!(matches!(
+        observed.borrow().changes.last(),
+        Some(ModelChange::GestureCancelled)
+    ));
+    assert!(sheet.redo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "65");
+    let mutations = dom.render_immediate_to_vec();
+    let (_, thumb) = mount_slider(&dom, &mutations);
+    settle(&mut dom).await;
+    slider_key(&dom, thumb, "keydown", Key::ArrowUp);
+    settle(&mut dom).await;
+    slider_key(&dom, thumb, "keyup", Key::ArrowUp);
+    settle(&mut dom).await;
+    assert_eq!(sheet.cell("x").view().unwrap().text, "66");
+    assert!(sheet.undo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "65");
 }
 
 /// Mounts two separately owned sliders for the same history-enabled cell.
@@ -582,7 +789,7 @@ async fn mounted_same_key_slider_overlap_cannot_preview_or_finish_owner_gesture(
                 _ => None,
             })
             .collect();
-        let sliders: Vec<_> = mutations
+        let mut sliders: Vec<_> = mutations
             .edits
             .iter()
             .filter_map(|m| match m {
@@ -660,6 +867,20 @@ async fn mounted_same_key_slider_overlap_cannot_preview_or_finish_owner_gesture(
         ));
         assert!(sheet.last_recording().is_some());
         assert!(sheet.undo().unwrap());
+        sliders = dom
+            .render_immediate_to_vec()
+            .edits
+            .iter()
+            .filter_map(|m| match m {
+                Mutation::SetAttribute {
+                    name: "aria-valuenow",
+                    id,
+                    ..
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sliders.len(), 2);
         settle(&mut dom).await;
         assert_eq!(sheet.cell("x").view().unwrap().text, "1");
         assert!(!sheet.can_undo().unwrap());

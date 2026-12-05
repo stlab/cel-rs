@@ -1101,7 +1101,8 @@ fn slider_effect(value: f64, kind: NumberKind, blocked: bool) -> UiEffect {
 /// Composes the official slider with the exact editor and shared canonical callbacks.
 ///
 /// Wide integers, absent bounds and values outside the handle domain retain only
-/// the editor. Bounds never rewrite the visible model value.
+/// the editor. Bounds never rewrite the visible model value. A changed
+/// `reset_revision` retires the slider's pointer interaction along with the draft.
 ///
 /// - Complexity: O(value + draft + range + locale bytes) per transition.
 ///
@@ -1138,7 +1139,7 @@ pub fn NumericSlider(props: NumericEditorProps) -> Element {
     let gesture = use_gesture(props.on_gesture, disabled, readonly, props.reset_revision);
     rsx! {
         div { class: Styles::slider,
-            if let Some(domain) = domain {
+            if domain.is_some() {
               div {
                 style: "display: contents",
                 onpointerdown: move |_| gesture.call(GesturePhase::Begin),
@@ -1148,7 +1149,9 @@ pub fn NumericSlider(props: NumericEditorProps) -> Element {
                 onkeyup: move |_| gesture.call(GesturePhase::Commit),
                 onkeydown: move |event| if event.key() == Key::Escape { gesture.call(GesturePhase::Cancel); },
                 onfocusout: move |_| gesture.call(GesturePhase::Commit),
-                Slider {
+                for domain in domain {
+                  Slider {
+                    key: "{props.reset_revision}",
                     value: Some(domain.value), min: domain.min, max: domain.max, step: domain.step,
                     disabled: (props.disabled)() || (props.readonly)(),
                     label: Some(props.label.clone()),
@@ -1161,6 +1164,7 @@ pub fn NumericSlider(props: NumericEditorProps) -> Element {
                             },
                             UiEffect::Report(error) => on_error.call(error),
                             UiEffect::None => {}
+                          }
                         }
               }
                     },
