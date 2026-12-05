@@ -1,7 +1,8 @@
 //! Owning source identities for diagnostics across module collections.
 //!
-//! A location retains its immutable file name and text even after its source map
-//! is dropped. Native definitions use labels with no location.
+//! A location retains its immutable file name, text, and one-based starting line
+//! even after its source map is dropped. Spans remain relative to that text.
+//! Native definitions use labels with no location.
 //!
 //! ```
 //! use adam_lang::{SourceMap, SourceLabel, SourceLocation};
@@ -21,11 +22,12 @@ use std::rc::Rc;
 
 use cel_parser::SourceSpan;
 
-/// Retains one immutable file name and its complete source text.
+/// Retains an immutable file name, complete source text, and one-based line origin.
 #[derive(Debug)]
 struct SourceFile {
     file_name: String,
     text: String,
+    start_line: u32,
 }
 
 /// Identifies and owns one source independently of its collection's lifetime.
@@ -73,6 +75,17 @@ impl SourceId {
     pub fn text(&self) -> &str {
         &self.file.text
     }
+
+    /// Returns the one-based file line corresponding to the first line of retained text.
+    ///
+    /// # Examples
+    /// ```
+    /// let source = adam_lang::SourceMap::new().insert_at("loan.rs", "a / b", 100);
+    /// assert_eq!(source.start_line(), 100);
+    /// ```
+    pub fn start_line(&self) -> u32 {
+        self.file.start_line
+    }
 }
 
 /// Collects immutable source owners in insertion order without filesystem IO.
@@ -106,10 +119,30 @@ impl SourceMap {
     ///
     /// See the [module example](self).
     pub fn insert(&mut self, file_name: &str, text: &str) -> SourceId {
+        self.insert_at(file_name, text, 1)
+    }
+
+    /// Copies source text into a new immutable owner with its file line origin.
+    ///
+    /// Spans refer to the unmodified text, starting at relative line one.
+    /// Repeated insertions create distinct identities.
+    /// - Precondition: `start_line` is one-based.
+    /// - Complexity: O(f + t) time and space for file name bytes f and text bytes t,
+    ///   plus amortized O(1) collection insertion.
+    ///
+    /// # Examples
+    /// ```
+    /// let source = adam_lang::SourceMap::new().insert_at("loan.rs", "\na / b", 100);
+    /// assert_eq!(source.text(), "\na / b");
+    /// assert_eq!(source.start_line(), 100);
+    /// ```
+    pub fn insert_at(&mut self, file_name: &str, text: &str, start_line: u32) -> SourceId {
+        debug_assert!(start_line > 0);
         let id = SourceId {
             file: Rc::new(SourceFile {
                 file_name: file_name.into(),
                 text: text.into(),
+                start_line,
             }),
             index: self.sources.len(),
         };
@@ -148,7 +181,7 @@ impl SourceMap {
 /// See the [module example](self).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceLocation {
-    /// Owns the file name and text to which `span` refers.
+    /// Owns the file name, text, and line origin to which `span` refers.
     pub source: SourceId,
     /// Identifies the region within the retained source text.
     pub span: SourceSpan,
@@ -238,5 +271,26 @@ impl std::error::Error for ModuleDiagnostic {
     /// Borrows the retained original error, if this diagnostic wraps a construction failure.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.cause.as_ref().map(ModuleCause::as_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Keeps each owner's immutable origin and text after its collection is dropped.
+    #[test]
+    fn source_origins_preserve_identity_and_relative_text() {
+        let mut sources = SourceMap::new();
+        let embedded = sources.insert_at("loan.rs", "\na / b", 100);
+        let separate = sources.insert_at("loan.rs", "\na / b", 200);
+        let ordinary = sources.insert("sheet.adm2", "sheet app {}");
+        assert_ne!(embedded, separate);
+        assert_eq!(sources.get(&embedded), Some(&embedded));
+        drop(sources);
+        assert_eq!(embedded.start_line(), 100);
+        assert_eq!(separate.start_line(), 200);
+        assert_eq!(ordinary.start_line(), 1);
+        assert_eq!(embedded.text(), "\na / b");
     }
 }

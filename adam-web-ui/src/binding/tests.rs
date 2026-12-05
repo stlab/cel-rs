@@ -149,7 +149,7 @@ fn recording_alias_uses_first_registered_key() {
 #[test]
 fn recording_private_custom_and_wide_values_round_trip() {
     /// Holds a host-defined scalar that has no display or parsing implementation.
-    #[derive(Debug, PartialEq)]
+    #[derive(Clone, Debug, PartialEq)]
     struct Token(u8);
     let factory: ModelFactory = Rc::new(|| {
         let mut built = build_sheet(
@@ -699,7 +699,12 @@ fn all_primitive_codecs_round_trip_exactly() {
     /// Checks capture/prepare against an independently supplied canonical value.
     fn check<T>(value: T, canonical: &str)
     where
-        T: std::any::Any + std::fmt::Display + std::str::FromStr + PartialEq + std::fmt::Debug,
+        T: std::any::Any
+            + Clone
+            + std::fmt::Display
+            + std::str::FromStr
+            + PartialEq
+            + std::fmt::Debug,
         T::Err: std::fmt::Display + 'static,
     {
         let mut sheet = adam_rs::Sheet::new();
@@ -737,7 +742,7 @@ fn all_primitive_codecs_round_trip_exactly() {
 #[test]
 fn custom_scalar_codec_preserves_values() {
     /// Holds a custom application scalar.
-    #[derive(Debug, PartialEq)]
+    #[derive(Clone, Debug, PartialEq)]
     struct Token(u8);
     let mut sheet = adam_rs::Sheet::new();
     let id = sheet.add_cell(Token(7));
@@ -869,7 +874,7 @@ fn published_flags_follow_model_capabilities() {
 #[test]
 fn unsupported_named_scalar_is_not_omitted() {
     /// Represents a host-defined scalar without a registered codec.
-    #[derive(PartialEq)]
+    #[derive(Clone, PartialEq)]
     struct Opaque;
     let factory = Rc::new(|| {
         let mut built = model()?;

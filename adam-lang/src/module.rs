@@ -173,6 +173,34 @@ impl ModuleSet {
         file_name: &str,
         source: &str,
     ) -> Result<(), ModuleDiagnostic> {
+        self.insert_source_at(path, file_name, source, 1)
+    }
+
+    /// Parses a source module with an immutable file line origin without executing expressions.
+    ///
+    /// A rejected insertion leaves existing declarations unchanged. Its diagnostic
+    /// retains the rejected text and origin without adding it to the collection.
+    /// Spans remain relative to the supplied text.
+    /// - Precondition: `start_line` is one-based.
+    /// - Complexity: O(n) source and AST size, excluding embedded CEL parsing.
+    ///
+    /// # Errors
+    /// Rejects malformed syntax or a second source file for the same module.
+    ///
+    /// # Examples
+    /// ```
+    /// let mut modules = adam_lang::ModuleSet::new();
+    /// modules.insert_source_at("app".parse()?, "loan.rs", "sheet app {}", 100)?;
+    /// # Ok::<(), adam_lang::ModuleDiagnostic>(())
+    /// ```
+    pub fn insert_source_at(
+        &mut self,
+        path: ModulePath,
+        file_name: &str,
+        source: &str,
+        start_line: u32,
+    ) -> Result<(), ModuleDiagnostic> {
+        debug_assert!(start_line > 0);
         if let Some(index) = self.indices.get(&path)
             && self.entries[*index].source.is_some()
         {
@@ -182,11 +210,11 @@ impl ModuleSet {
         }
         let parsed = AdamAstParser::new()
             .parse_module_str(source)
-            .map_err(|error| rejected_source_error(file_name, source, &error))?;
+            .map_err(|error| rejected_source_error(file_name, source, start_line, &error))?;
         if let Some(error) = parsed.errors.first() {
-            return Err(rejected_source_error(file_name, source, error));
+            return Err(rejected_source_error(file_name, source, start_line, error));
         }
-        let owner = self.sources.insert(file_name, source);
+        let owner = self.sources.insert_at(file_name, source, start_line);
         let entry = self.entry(path);
         entry.source = Some(owner.clone());
         for item in parsed.items {
@@ -346,15 +374,17 @@ fn parse_error(source: &SourceId, error: &crate::ParseError) -> ModuleDiagnostic
     diagnostic
 }
 
-/// Owns rejected text exclusively through the returned diagnostic's genuine labels.
+/// Retains rejected text and its line origin through the returned diagnostic's labels.
 ///
+/// - Precondition: `start_line` is one-based.
 /// - Complexity: O(f + t + l) file name, source text and diagnostic label bytes.
 fn rejected_source_error(
     file_name: &str,
     text: &str,
+    start_line: u32,
     error: &crate::ParseError,
 ) -> ModuleDiagnostic {
-    let owner = SourceMap::new().insert(file_name, text);
+    let owner = SourceMap::new().insert_at(file_name, text, start_line);
     parse_error(&owner, error)
 }
 
@@ -373,23 +403,33 @@ mod tests {
             .insert_template("app".parse().unwrap(), "helper", template)
             .unwrap();
         let mut retained_error = None;
-        for revision in 0..8usize {
+        for revision in 0..8u32 {
             let source = if revision % 2 == 0 {
                 format!("sheet broken( // revision {revision}")
             } else {
                 format!("sheet broken {{ cell x: ; }} // revision {revision}")
             };
             let error = modules
-                .insert_source(
+                .insert_source_at(
                     "app".parse().unwrap(),
                     &format!("rejected-{revision}.adm2"),
                     &source,
+                    100 + revision,
                 )
                 .unwrap_err();
             assert_eq!(
                 modules.sources.sources().len(),
                 0,
                 "failed revision {revision} retained"
+            );
+            assert_eq!(
+                error.labels[0]
+                    .location
+                    .as_ref()
+                    .unwrap()
+                    .source
+                    .start_line(),
+                100 + revision,
             );
             retained_error = Some(error);
         }
@@ -408,6 +448,7 @@ mod tests {
         let error = retained_error.unwrap();
         let location = error.labels[0].location.as_ref().unwrap();
         assert_eq!(location.source.file_name(), "rejected-7.adm2");
+        assert_eq!(location.source.start_line(), 107);
         assert_eq!(
             location.source.text(),
             "sheet broken { cell x: ; } // revision 7"

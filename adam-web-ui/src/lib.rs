@@ -20,11 +20,12 @@ pub mod labels;
 mod scale_rem;
 
 pub use build::{
-    BuildError, BuiltSheet, RuntimeFailure, ValidationIssue, build_sheet, initialize_sheet,
+    BuildError, BuiltSheet, RuntimeFailure, ValidationIssue, build_sheet, build_sheet_at,
+    initialize_sheet,
 };
 pub use inspector::{InspectorPresentation, SheetInspector};
 pub use labels::{
     CaptureFn, CellMeta, ExactRangeFn, Labels, PrepareFn, PreparedWrite, Renderer, ScalarCodec,
-    format_adam_error, format_module_diagnostic, format_parse_error, format_rounded,
-    labels_from_cell_names,
+    format_adam_error, format_module_diagnostic, format_parse_error, format_parse_error_at,
+    format_rounded, labels_from_cell_names,
 };

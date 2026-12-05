@@ -1,7 +1,7 @@
 //! Parses, initializes, and validates adam-lang sheets before returning them.
 
 use crate::labels::{
-    Labels, Renderer, format_adam_error, format_module_diagnostic, format_parse_error,
+    Labels, Renderer, format_adam_error, format_module_diagnostic, format_parse_error_at,
     format_source_labels, format_validation_issue, labels_from_cell_names,
 };
 use adam_lang::{
@@ -92,6 +92,8 @@ pub enum BuildError {
         source: String,
         /// The display name used for the diagnostic header.
         name: String,
+        /// The one-based file line corresponding to the first line of `source`.
+        start_line: u32,
     },
     /// A module compilation or instantiation diagnostic.
     Module(ModuleDiagnostic),
@@ -153,7 +155,8 @@ impl BuildError {
                 error,
                 source,
                 name,
-            } => format_parse_error(error, source, name, renderer),
+                start_line,
+            } => format_parse_error_at(error, source, name, *start_line, renderer),
             Self::Module(error) => format_module_diagnostic(error, renderer),
             Self::Runtime(failure) => {
                 let source = failure.diagnostics.anonymous_source();
@@ -237,8 +240,35 @@ pub fn type_registry() -> TypeRegistry {
 /// assert!(built.keys.contains_key("width"));
 /// ```
 pub fn build_sheet(source: &str, file_name: &str) -> Result<BuiltSheet, BuildError> {
+    build_sheet_at(source, file_name, 1)
+}
+
+/// Builds and validates an embedded sheet while retaining its file line origin.
+///
+/// Source text and parser spans remain unchanged.
+/// - Precondition: `start_line` is one-based.
+/// - Complexity: Parsing, compilation, construction and propagation costs of
+///   [`build_sheet`], plus O(m) retained metadata bytes.
+///
+/// # Errors
+/// Returns syntax, checking, construction, runtime or validation failures without
+/// publishing a candidate sheet.
+///
+/// # Examples
+/// ```
+/// let built = adam_web_ui::build_sheet_at(
+///     "sheet app { cell x: i32 = 7; }", "loan.rs", 100,
+/// ).unwrap();
+/// assert_eq!(built.diagnostics.anonymous_source().unwrap().start_line(), 100);
+/// ```
+pub fn build_sheet_at(
+    source: &str,
+    file_name: &str,
+    start_line: u32,
+) -> Result<BuiltSheet, BuildError> {
+    debug_assert!(start_line > 0);
     let mut parser = AdamParser::new(type_registry(), op_lookup());
-    let parsed = match parser.parse_str(source) {
+    let parsed = match parser.parse_str_at(source, file_name, start_line) {
         Ok(p) => p,
         Err(error) => {
             if let Some(module) = module_diagnostic(&error) {
@@ -248,6 +278,7 @@ pub fn build_sheet(source: &str, file_name: &str) -> Result<BuiltSheet, BuildErr
                 error: Box::new(error),
                 source: source.to_owned(),
                 name: file_name.to_owned(),
+                start_line,
             });
         }
     };
@@ -401,6 +432,75 @@ pub(crate) fn validation_issues(parsed: &ParsedSheet) -> Vec<ValidationIssue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Renders rejected syntax, checking, runtime and validation at the supplied origin.
+    #[test]
+    fn build_sheet_at_renders_each_failure_stage() {
+        for (source, expected_line) in [
+            ("sheet s { cell x: ; }", 100),
+            ("\nsheet s { cell x: Unknown; }", 101),
+            ("sheet s {\nout x: i64 := 1i64 / 0i64;\n}", 101),
+            (
+                "\nsheet s { cell x: i64 = -1i64 require { x > 0i64, positive; }; }",
+                101,
+            ),
+        ] {
+            let error = build_sheet_at(source, "loan.rs", 100).err().unwrap();
+            let rendered = error.render(&Renderer::plain());
+            assert!(
+                rendered.contains(&format!("loan.rs:{expected_line}:")),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("<input>"), "{rendered}");
+        }
+    }
+
+    /// Maps the first raw-literal content line to its actual Rust source line after formatting.
+    #[test]
+    fn build_sheet_at_maps_adjacent_raw_literal_line() {
+        let start_line = line!() + 1;
+        let source = r#"sheet invalid { cell x: ; }
+"#;
+        let error = build_sheet_at(source, file!(), start_line).err().unwrap();
+        let rendered = error.render(&Renderer::plain());
+        assert!(
+            rendered.contains(&format!("{}:{start_line}:", file!())),
+            "{rendered}"
+        );
+    }
+
+    /// Retains the embedded origin on successful construction and defaults ordinary files to one.
+    #[test]
+    fn build_sheet_at_retains_successful_source_origin() {
+        let source = "sheet s { cell x: i32 = 7; }";
+        let built = build_sheet_at(source, "loan.rs", 100).unwrap();
+        assert_eq!(
+            built.diagnostics.anonymous_source().unwrap().start_line(),
+            100
+        );
+        assert_eq!(*built.parsed.read::<i32>(built.keys["x"]).unwrap(), 7);
+        let built = build_sheet(source, "ordinary.adm2").unwrap();
+        let owner = built.diagnostics.anonymous_source().unwrap();
+        assert_eq!(owner.start_line(), 1);
+        assert_eq!(owner.file_name(), "ordinary.adm2");
+    }
+
+    /// Retains the origin when rendering a parser failure with no owning module labels.
+    #[test]
+    fn build_error_parse_fallback_retains_origin() {
+        let source = "sheet {}";
+        let error = adam_lang::AdamAstParser::new()
+            .parse_str(source)
+            .unwrap_err();
+        let error = BuildError::Parse {
+            error: Box::new(error),
+            source: source.into(),
+            name: "fallback.rs".into(),
+            start_line: 500,
+        };
+        let rendered = error.render(&Renderer::plain());
+        assert!(rendered.contains("fallback.rs:500:"), "{rendered}");
+    }
 
     /// Rejects a candidate when its first propagation fails.
     #[test]
