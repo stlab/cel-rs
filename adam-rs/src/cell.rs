@@ -68,6 +68,8 @@ pub(crate) struct CellData {
     /// Type-erased equality: returns `true` iff both arguments hold equal values of the
     /// cell's registered type. Captured at `add_cell` time from the concrete `T: PartialEq`.
     pub(crate) eq_fn: fn(&dyn Any, &dyn Any) -> bool,
+    /// Clones a value of the cell's registered type into independent owned storage.
+    pub(crate) clone_fn: fn(&dyn Any) -> Box<dyn Any>,
     /// This cell's filter, if one is attached via `Sheet::add_filter`. At most one per
     /// cell.
     pub(crate) filter: Option<FilterData>,
@@ -90,9 +92,57 @@ impl CellData {
     }
 }
 
+/// Clones the contained value into independent type-erased storage.
+///
+/// - Precondition: `value` contains `T`, whose clone preserves equality and
+///   shares no mutable represented state with its source.
+/// - Complexity: The concrete value's clone cost and result storage.
+pub(crate) fn clone_value<T: Any + Clone>(value: &dyn Any) -> Box<dyn Any> {
+    debug_assert!(value.is::<T>());
+    Box::new(
+        value
+            .downcast_ref::<T>()
+            .expect("clone_value: type matches registration")
+            .clone(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keeps nested mutable values independent when cloning through type erasure.
+    #[test]
+    fn clone_value_is_independent() {
+        let original = vec![vec![1_i32]];
+        let mut copy = clone_value::<Vec<Vec<i32>>>(&original)
+            .downcast::<Vec<Vec<i32>>>()
+            .unwrap();
+        copy[0].push(2);
+        assert_eq!(original, vec![vec![1]]);
+        assert_eq!(*copy, vec![vec![1, 2]]);
+        let mut original = original;
+        original[0].push(3);
+        assert_eq!(*copy, vec![vec![1, 2]]);
+        assert_eq!(original, vec![vec![1, 3]]);
+    }
+
+    /// Registers clone adapters for both ordinary and source cells.
+    #[test]
+    fn registered_clone_values_are_independent() {
+        let mut sheet = crate::Sheet::new();
+        let ordinary = sheet.add_cell(vec![vec![1_i32]]);
+        let source = sheet.add_source(vec![vec![1_i32]]);
+        for id in [ordinary, source] {
+            let data = &sheet.cells[id];
+            let mut copy = (data.clone_fn)(data.source.as_ref())
+                .downcast::<Vec<Vec<i32>>>()
+                .unwrap();
+            copy[0].push(2);
+            assert_eq!(sheet.read::<Vec<Vec<i32>>>(id).unwrap(), &vec![vec![1]]);
+            assert_eq!(*copy, vec![vec![1, 2]]);
+        }
+    }
 
     #[test]
     /// Checks source/derived precedence and the explicit-strength bit boundary.
@@ -106,6 +156,7 @@ mod tests {
             changed: false,
             adj: vec![],
             eq_fn: |a, b| a.downcast_ref::<i32>() == b.downcast_ref::<i32>(),
+            clone_fn: clone_value::<i32>,
             filter: None,
             kind: CellKind::Cell,
             requirements: Vec::new(),
@@ -123,6 +174,10 @@ mod tests {
         let y: i32 = 99;
         assert!((data.eq_fn)(&x, &x));
         assert!(!(data.eq_fn)(&x, &y));
+        assert_eq!(
+            (data.clone_fn)(data.source.as_ref()).downcast_ref::<i32>(),
+            Some(&42)
+        );
         data.derived = Some(Box::new(99_i32));
         assert_eq!(data.effective().downcast_ref::<i32>(), Some(&99));
         assert_eq!(data.source.downcast_ref::<i32>(), Some(&42));

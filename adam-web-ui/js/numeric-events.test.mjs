@@ -36,6 +36,126 @@ function mount(value = "12", start = 0, end = value.length) {
     return {field, frames, source, writes};
 }
 
+test("Enter commits, Escape cancels, and repeated arrows form one released gesture", () => {
+    const {field, frames, source} = mount();
+    field.fire("keydown", {key:"Enter"});
+    field.fire("keydown", {key:"ArrowUp"});
+    field.fire("keydown", {key:"ArrowUp", repeat:true});
+    field.fire("keyup", {key:"ArrowUp"});
+    field.fire("keydown", {key:"Escape"});
+    assert.deepEqual(frames.map(frame=>frame.action),
+        ["ready","commit","gesture_begin","up","up","gesture_commit","escape"]);
+    field.fire("compositionstart");
+    field.fire("keydown", {key:"Enter",isComposing:true});
+    assert.equal(frames.at(-1).action, "start");
+    source.close();
+});
+
+test("slider values share release ordering and stale epochs cannot submit", () => {
+    const field = new Field(), wrapper = new Field(), window = new Field();
+    field.closest = () => wrapper;
+    wrapper.closest = () => wrapper;
+    wrapper.contains = node => node === wrapper;
+    wrapper.getAttribute = () => "false";
+    field.ownerDocument = {defaultView:window};
+    const frames = [];
+    const source = createNumericSource(field, "1", frame => frames.push(frame));
+    wrapper.fire("pointerdown", {pointerId:7,button:0});
+    source.receive({kind:"slider",epoch:"0",value:"20"});
+    window.fire("pointerup", {pointerId:7});
+    source.receive({kind:"slider",epoch:"0",value:"65"});
+    assert.deepEqual(frames.map(f => [f.action,f.value]),
+        [["ready","12"],["gesture_begin","12"],["slider","20"],
+         ["gesture_commit","12"],["slider","65"]]);
+    source.receive({kind:"reset",epoch:"1",value:"30",disabled:false,readonly:false});
+    const reset = frames.length;
+    source.receive({kind:"slider",epoch:"0",value:"80"});
+    assert.equal(frames.length, reset);
+    source.receive({kind:"reset",epoch:"2",value:"30",disabled:false,readonly:true});
+    source.receive({kind:"slider",epoch:"2",value:"80"});
+    assert.equal(frames.at(-1).action, "ready");
+    source.close();
+});
+
+test("slider arrows bypass upstream callbacks and group repeats, acceleration and blur", () => {
+    const field = new Field(), wrapper = new Field(), window = new Field();
+    field.closest = () => wrapper;
+    wrapper.closest = () => wrapper;
+    wrapper.contains = node => node === wrapper;
+    field.ownerDocument = {defaultView:window};
+    const frames = [];
+    const source = createNumericSource(field, "1", frame => frames.push(frame));
+    let upstreamKeys = 0;
+    wrapper.addEventListener("keydown", () => upstreamKeys++);
+    wrapper.fire("keydown", {key:"ArrowRight"});
+    wrapper.fire("keydown", {key:"ArrowRight",repeat:true});
+    window.fire("keyup", {key:"ArrowRight"});
+    assert.equal(upstreamKeys, 0);
+    assert.deepEqual(frames.map(f=>f.action),
+        ["ready","gesture_begin","up","up","gesture_commit"]);
+    wrapper.fire("keydown", {key:"ArrowLeft",shiftKey:true});
+    wrapper.fire("focusout");
+    assert.deepEqual(frames.slice(5).map(f=>f.action),
+        ["gesture_begin",...Array(10).fill("down"),"gesture_commit"]);
+    wrapper.fire("keydown", {key:"ArrowUp"});
+    wrapper.fire("keydown", {key:"Escape"});
+    window.fire("keyup", {key:"ArrowUp"});
+    assert.equal(frames.at(-1).action, "escape");
+    source.receive({kind:"reset",epoch:"1",value:"30",disabled:false,readonly:false});
+    window.fire("keyup", {key:"ArrowUp"});
+    assert.equal(frames.at(-1).action, "ready");
+    source.close();
+});
+
+test("slider release outside its wrapper commits only its active pointer", () => {
+    const field = new Field();
+    const wrapper = new Field();
+    const window = new Field();
+    field.closest = selector => selector === "[data-adam-slider]" ? wrapper : null;
+    wrapper.closest = () => wrapper;
+    wrapper.contains = node => node === wrapper;
+    wrapper.getAttribute = () => "false";
+    field.ownerDocument = {defaultView: window};
+    const frames = [];
+    const source = createNumericSource(field, "1", frame => frames.push(frame));
+    wrapper.closest = () => null;
+    wrapper.fire("pointerdown", {pointerId: 7, button: 0});
+    window.fire("pointerup", {pointerId: 7});
+    assert.deepEqual(frames.map(f => f.action), ["ready"]);
+    wrapper.closest = () => wrapper;
+    wrapper.fire("pointerdown", {pointerId: 7, button: 1});
+    window.fire("pointerup", {pointerId: 7});
+    assert.deepEqual(frames.map(f => f.action), ["ready"]);
+    wrapper.fire("pointerdown", {pointerId: 7, button: 0});
+    window.fire("pointerup", {pointerId: 8});
+    assert.deepEqual(frames.map(f => f.action), ["ready", "gesture_begin"]);
+    window.fire("pointerup", {pointerId: 7});
+    assert.equal(frames.at(-1).action, "gesture_commit");
+    const committed = frames.length;
+    window.fire("pointerup", {pointerId: 7});
+    assert.equal(frames.length, committed);
+    wrapper.fire("pointerdown", {pointerId: 7, button: 0});
+    source.receive({kind:"reset", epoch:"1", value:"12", disabled:false, readonly:false});
+    window.fire("pointerup", {pointerId: 7});
+    assert.equal(frames.at(-1).action, "ready");
+    wrapper.fire("pointerdown", {pointerId: 7, button: 0});
+    window.fire("pointercancel", {pointerId: 7});
+    assert.equal(frames.at(-1).action, "escape");
+    wrapper.fire("pointerdown", {pointerId: 8, button: 0});
+    wrapper.fire("lostpointercapture", {pointerId: 7});
+    assert.equal(frames.at(-1).action, "gesture_begin");
+    wrapper.fire("lostpointercapture", {pointerId: 8});
+    assert.equal(frames.at(-1).action, "escape");
+    wrapper.fire("pointerdown", {pointerId: 9, button: 0});
+    wrapper.fire("focusout");
+    assert.equal(frames.at(-1).action, "gesture_commit");
+    source.close();
+    const closed = frames.length;
+    wrapper.fire("pointerdown", {pointerId: 7, button: 0});
+    window.fire("pointerup", {pointerId: 7});
+    assert.equal(frames.length, closed);
+});
+
 test("delayed post-end final never submits captured numeric intermediate", async () => {
     const {field, source, writes} = mount();
     field.fire("compositionstart", {}, "12", 0, 2);

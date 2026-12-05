@@ -1,13 +1,13 @@
 //! Preserves graph error classification at the application boundary.
 //!
 //! Match `GraphFailure::Runtime` before choosing a shutdown policy.
-use crate::{Renderer, RuntimeFailure};
+use adam_web_ui::{Renderer, RuntimeFailure};
 
 /// Distinguishes malformed requests, channel errors, and fatal model propagation.
 ///
 /// # Examples
 /// ```
-/// use adam_web_ui::graph::GraphFailure;
+/// use adam_graph_ui::GraphFailure;
 /// let error = GraphFailure::InvalidInput("invalid viewport".into());
 /// assert!(error.to_string().contains("viewport"));
 /// ```
@@ -39,7 +39,7 @@ impl std::fmt::Display for GraphFailure {
             Self::InvalidInput(message) | Self::Transport(message) => f.write_str(message),
             Self::Runtime(failure) => {
                 let source = failure.diagnostics.anonymous_source();
-                f.write_str(&crate::labels::format_adam_error(
+                f.write_str(&adam_web_ui::format_adam_error(
                     &failure.error,
                     &failure.diagnostics,
                     source.map_or("", adam_lang::SourceId::text),
@@ -64,13 +64,13 @@ mod tests {
         assert!(!GraphFailure::InvalidInput("bad bounds".into()).stops_channel());
         assert!(!GraphFailure::Transport("bad wire".into()).stops_channel());
         assert!(GraphFailure::Unavailable.stops_channel());
-        let error = crate::build_sheet(
+        let error = adam_web_ui::build_sheet(
             "sheet s { cell divisor: i32 = 0; out result: i32 := 10 / divisor; }",
             "graph-failure.adm2",
         )
         .err()
         .unwrap();
-        let crate::BuildError::Runtime(failure) = error else {
+        let adam_web_ui::BuildError::Runtime(failure) = error else {
             panic!("runtime fixture");
         };
         assert!(GraphFailure::Runtime(failure).stops_channel());

@@ -590,7 +590,12 @@ pub fn format_adam_error(
         && let Error::MethodFailed { error, .. } = e
         && error.downcast_ref::<SpanContext>().is_some()
     {
-        return error.format_rustc_style(source, file_name, 1, renderer);
+        return error.format_rustc_style(
+            source,
+            file_name,
+            diagnostics.anonymous_source().unwrap().start_line(),
+            renderer,
+        );
     }
     format_source_labels(
         &runtime_message(e),
@@ -605,6 +610,7 @@ pub fn format_adam_error(
 /// Renders one false requirement with its owning source labels.
 ///
 /// - Complexity: O(n + l) source and label bytes, excluding snippet rendering.
+#[cfg(test)]
 pub(crate) fn format_validation_issue(
     issue: &crate::build::ValidationIssue,
     diagnostics: &SheetDiagnostics,
@@ -676,6 +682,31 @@ pub fn format_parse_error(
     file_name: &str,
     renderer: &Renderer,
 ) -> String {
+    format_parse_error_at(error, source, file_name, 1, renderer)
+}
+
+/// Formats owning parser labels or a source-free fallback at its file line origin.
+///
+/// Each owning label uses its own source origin, independently of `start_line`.
+/// The supplied origin applies only when no owning locations exist.
+/// - Precondition: `start_line` is one-based.
+/// - Complexity: O(h + n + l) cause depth h, source bytes n and label bytes l.
+///
+/// # Examples
+/// ```
+/// let error = adam_lang::AdamAstParser::new().parse_str("sheet {}").unwrap_err();
+/// let text = adam_web_ui::format_parse_error_at(&error, "sheet {}", "loan.rs", 100,
+///     &adam_web_ui::Renderer::plain());
+/// assert!(text.contains("loan.rs:100:"));
+/// ```
+pub fn format_parse_error_at(
+    error: &cel_parser::ParseError,
+    source: &str,
+    file_name: &str,
+    start_line: u32,
+    renderer: &Renderer,
+) -> String {
+    debug_assert!(start_line > 0);
     let diagnostic =
         std::iter::successors(std::error::Error::source(error), |error| error.source())
             .find_map(|cause| cause.downcast_ref::<adam_lang::ModuleDiagnostic>());
@@ -696,7 +727,7 @@ pub fn format_parse_error(
             renderer,
         );
     }
-    error.format_rustc_style(source, file_name, 1, renderer)
+    error.format_rustc_style(source, file_name, start_line, renderer)
 }
 
 /// Includes the concrete innermost cause when a span context hides its message.
@@ -719,6 +750,7 @@ fn diagnostic_message(error: &adam_lang::ModuleDiagnostic) -> String {
 /// Renders owning labels in first-source order, retaining span-free context.
 ///
 /// Only `display_source`'s exact owner receives the supplied display name.
+/// Each owner supplies its own line origin; spans remain relative to its text.
 /// Empty labels return the message unchanged.
 /// - Complexity: Expected O(n + l) time and O(n + l) space for source bytes n
 ///   and label bytes l, excluding the existing snippet renderer.
@@ -750,7 +782,7 @@ pub(crate) fn format_source_labels(
             &spans,
             source.text(),
             file_name,
-            1,
+            source.start_line(),
             renderer,
         ));
     }
@@ -773,8 +805,8 @@ mod tests {
     #[test]
     fn labels_render_owned_files_and_native_context() {
         let mut sources = adam_lang::SourceMap::new();
-        let definition = sources.insert("definition.adm2", "a / b");
-        let invocation = sources.insert("caller.adm2", "relationship divide(a: a, b: b);");
+        let definition = sources.insert_at("loan.rs", "a / b", 100);
+        let invocation = sources.insert_at("caller.rs", "\nrelationship divide(a: a, b: b);", 200);
         let labels = vec![
             adam_lang::SourceLabel {
                 location: Some(adam_lang::SourceLocation {
@@ -786,7 +818,7 @@ mod tests {
             adam_lang::SourceLabel {
                 location: Some(adam_lang::SourceLocation {
                     source: invocation,
-                    span: cel_parser::SourceSpan::new(1, 0, 1, 31),
+                    span: cel_parser::SourceSpan::new(2, 0, 2, 31),
                 }),
                 label: "component use".into(),
             },
@@ -797,8 +829,8 @@ mod tests {
         ];
         let rendered = format_source_labels("division by zero", &labels, None, &Renderer::plain());
         for expected in [
-            "definition.adm2:1:3",
-            "caller.adm2:1:1",
+            "loan.rs:100:3",
+            "caller.rs:201:1",
             "a / b",
             "component use",
             "native definition",
@@ -806,6 +838,72 @@ mod tests {
             assert!(rendered.contains(expected), "{rendered}");
         }
         assert!(!rendered.contains('\u{1b}'));
+    }
+
+    /// Applies a fallback origin once to both primary and secondary relative spans.
+    #[test]
+    fn labels_render_source_free_parse_error_at() {
+        let original = adam_lang::AdamAstParser::new()
+            .parse_str("sheet {}")
+            .unwrap_err();
+        let error =
+            cel_parser::ParseError::new("invalid pair", original.span()).with_secondary(vec![
+                SpanLabel {
+                    span: cel_parser::SourceSpan::new(2, 0, 2, 1),
+                    label: "second operand".into(),
+                },
+            ]);
+        let rendered = format_parse_error_at(
+            &error,
+            "sheet {}\nb",
+            "fallback.rs",
+            300,
+            &Renderer::plain(),
+        );
+        assert!(rendered.contains("fallback.rs:300:"), "{rendered}");
+        assert!(rendered.contains("301 | b"), "{rendered}");
+        assert!(rendered.contains("second operand"), "{rendered}");
+    }
+
+    /// Uses an owning source's origin instead of adding a caller's fallback offset.
+    #[test]
+    fn labels_render_parse_owner_origin_without_double_offset() {
+        let source = "\nsheet app { cell x: Unknown; }";
+        let error =
+            adam_lang::AdamParser::new(adam_lang::TypeRegistry::new(), cel_parser::OpLookup::new())
+                .parse_str_at(source, "loan.rs", 100)
+                .unwrap_err();
+        for rendered in [
+            format_parse_error_at(&error, source, "display.rs", 900, &Renderer::plain()),
+            format_parse_error(&error, source, "display.rs", &Renderer::plain()),
+        ] {
+            assert!(rendered.contains("display.rs:101:"), "{rendered}");
+            assert!(!rendered.contains("loan.rs:"), "{rendered}");
+        }
+    }
+
+    /// Applies the retained origin to a legacy runtime span without located error sites.
+    #[test]
+    fn labels_render_runtime_span_fallback_origin() {
+        let source = "\nsheet app {}";
+        let parsed =
+            adam_lang::AdamParser::new(adam_lang::TypeRegistry::new(), cel_parser::OpLookup::new())
+                .parse_str_at(source, "loan.rs", 100)
+                .unwrap();
+        let error = Error::MethodFailed {
+            error: anyhow::anyhow!("native failure")
+                .context(SpanContext::new(cel_parser::SourceSpan::new(2, 6, 2, 9))),
+            sites: vec![],
+        };
+        let rendered = format_adam_error(
+            &error,
+            &parsed.diagnostics(),
+            source,
+            "loan.rs",
+            &Renderer::plain(),
+        );
+        assert!(rendered.contains("loan.rs:101:"), "{rendered}");
+        assert!(rendered.contains("native failure"), "{rendered}");
     }
 
     /// Overrides only the anonymous root owner in a validation diagnostic.

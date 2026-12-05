@@ -626,10 +626,40 @@ impl AdamParser {
     /// # Examples
     /// See [`AdamParser`].
     pub fn parse_str(&mut self, source: &str) -> Result<ParsedSheet> {
+        self.parse_str_at(source, "<input>", 1)
+    }
+
+    /// Constructs the sole root with a retained file name and one-based file line origin.
+    ///
+    /// Spans remain relative to the unmodified text. Reusable definitions and inactive
+    /// branches check before construction, as in [`Self::parse_str`].
+    /// - Precondition: `start_line` is one-based.
+    /// - Complexity: Module compilation, native construction and combined validation;
+    ///   adapting a diagnostic additionally scans O(n) source tokens.
+    ///
+    /// # Errors
+    /// Returns syntax, checking, selection, construction or combined validation errors,
+    /// retaining the typed [`ParseError`] and its owning [`crate::ModuleDiagnostic`].
+    ///
+    /// # Examples
+    /// ```
+    /// let parsed = adam_lang::AdamParser::new(adam_lang::TypeRegistry::new(),
+    ///     cel_parser::OpLookup::new())
+    ///     .parse_str_at("sheet app { cell x: i32 = 7; }", "loan.rs", 100)?;
+    /// assert_eq!(parsed.diagnostics().anonymous_source().unwrap().start_line(), 100);
+    /// # Ok::<(), cel_parser::ParseError>(())
+    /// ```
+    pub fn parse_str_at(
+        &mut self,
+        source: &str,
+        file_name: &str,
+        start_line: u32,
+    ) -> Result<ParsedSheet> {
+        debug_assert!(start_line > 0);
         let path: crate::ModulePath = "input".parse().expect("fixed valid module path");
         let mut modules = crate::ModuleSet::new();
         modules
-            .insert_source(path.clone(), "<input>", source)
+            .insert_source_at(path.clone(), file_name, source, start_line)
             .map_err(|error| frontend_error(source, error))?;
         let compiled = crate::module::compile::compile(self.environment.clone(), modules)
             .map_err(|mut errors| frontend_error(source, errors.remove(0)))?;
@@ -743,6 +773,38 @@ mod tests {
     /// Creates an executable parser with built-in types and operations.
     fn parser() -> AdamParser {
         AdamParser::new(TypeRegistry::new(), OpLookup::new())
+    }
+
+    /// Retains an embedded origin without translating relative declaration spans.
+    #[test]
+    fn parse_str_at_retains_origin_and_relative_spans() {
+        let source = "\nsheet app {\n cell x: i32 = 7;\n}";
+        let parsed = parser().parse_str_at(source, "loan.rs", 100).unwrap();
+        let diagnostics = parsed.diagnostics();
+        let owner = diagnostics.anonymous_source().unwrap();
+        assert_eq!(owner.file_name(), "loan.rs");
+        assert_eq!(owner.start_line(), 100);
+        assert_eq!(owner.text(), source);
+        assert_eq!(parsed.cell_spans[&parsed.cell_names["x"].0].start.line, 3);
+    }
+
+    /// Retains rejected syntax and checked-source origins in owning error causes.
+    #[test]
+    fn parse_str_at_errors_keep_relative_owning_locations() {
+        for source in [
+            "\nsheet app { cell x: ; }",
+            "\nsheet app { cell x: Unknown; }",
+        ] {
+            let error = parser().parse_str_at(source, "loan.rs", 100).unwrap_err();
+            let diagnostic =
+                std::iter::successors(std::error::Error::source(&error), |cause| cause.source())
+                    .find_map(|cause| cause.downcast_ref::<crate::ModuleDiagnostic>())
+                    .unwrap();
+            let location = diagnostic.labels[0].location.as_ref().unwrap();
+            assert_eq!(location.source.start_line(), 100);
+            assert_eq!(location.source.file_name(), "loan.rs");
+            assert_eq!(location.span.start.line, 2);
+        }
     }
 
     /// Identifies a registered test leaf distinct from built-in integers.

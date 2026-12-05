@@ -433,43 +433,42 @@ fn rejected_reload_retains_accepted_edits_and_provenance() {
             );
             assert_eq!(displayed.peek().text, source.text);
             assert_eq!(sheet.cell("x").view().unwrap().text, "7");
-            assert_eq!(
-                sheet
-                    .with_accepted_state(|state| state.transactions.len())
-                    .unwrap(),
-                1
-            );
+            assert!(sheet.inspect(|_, _| ()).is_ok());
         });
         rsx! {}
     }
     VirtualDom::new(host).rebuild_in_place();
 }
 
-/// False requirements restore the accepted journal exactly once and retire old bindings.
+/// False requirements publish without rebuilding or retiring bindings.
 #[test]
-fn false_requirement_restores_accepted_history_once() {
-    /// Counts actual factory calls while the production callback handles rejection.
+fn false_requirement_commits_without_reconstruction() {
+    /// Counts construction while the production callback handles invalid commits.
     fn host() -> Element {
         use_hook(|| {
             let calls = Rc::new(Cell::new(0));
             let observed = calls.clone();
-            let owner = SheetOwner::new(Rc::new(move || {
+            let factory = move || {
                 observed.set(observed.get() + 1);
-                build_sheet("sheet s { source x: i32 = 1; source valid: bool = true require { x < 10, limit; }; }", "require.adm2")
-            }), "require/v1".into()).unwrap();
+                build_sheet(
+                    "sheet s { source x: i32 = 1; source valid: bool = true require { x < 10, limit; }; }",
+                    "require.adm2",
+                )
+            };
+            let owner =
+                SheetOwner::new(factory().unwrap(), SheetOptions { history: true }).unwrap();
             let sheet = SheetHandle::from_owner(owner, EventHandler::new(sheet_outcome));
             sheet.cell("x").submit("3".into());
             let old = sheet.cell("x");
             old.submit("20".into());
-            assert_eq!(calls.get(), 2);
+            assert_eq!(calls.get(), 1);
+            assert_eq!(sheet.cell("x").view().unwrap().text, "20");
+            assert!(sheet.undo().unwrap());
             assert_eq!(sheet.cell("x").view().unwrap().text, "3");
-            assert_eq!(
-                sheet.with_accepted_state(|s| s.transactions.len()).unwrap(),
-                1
-            );
+            assert!(sheet.redo().unwrap());
             old.submit("5".into());
-            assert_eq!(sheet.cell("x").view().unwrap().text, "3");
-            assert_eq!(calls.get(), 2);
+            assert_eq!(sheet.cell("x").view().unwrap().text, "5");
+            assert_eq!(calls.get(), 1);
         });
         rsx! {}
     }
@@ -487,7 +486,7 @@ fn recording_failure_keeps_accepted_transaction() {
             let observed = calls.clone();
             let captures = Rc::new(Cell::new(0));
             let owner = SheetOwner::new(
-                Rc::new(move || {
+                (move || -> Result<_, adam_web_ui::BuildError> {
                     observed.set(observed.get() + 1);
                     let mut built = build_sheet("sheet s { cell x: i32 = 1; }", "recording.adm2")?;
                     let id = built.keys["x"];
@@ -503,19 +502,19 @@ fn recording_failure_keeps_accepted_transaction() {
                         }
                     });
                     Ok(built)
-                }),
-                "recording/v1".into(),
+                })()
+                .unwrap(),
+                SheetOptions { history: true },
             )
             .unwrap();
             let sheet = SheetHandle::from_owner(owner, EventHandler::new(sheet_outcome));
-            sheet.start_recording(&["x"]).unwrap();
+            sheet
+                .start_recording("recording/v1".into(), &["x"])
+                .unwrap();
             sheet.cell("x").submit("7".into());
             assert!(sheet.inspect(|_, _| ()).is_ok());
             assert_eq!(sheet.cell("x").view().unwrap().text, "7");
-            assert_eq!(
-                sheet.with_accepted_state(|s| s.transactions.len()).unwrap(),
-                1
-            );
+            assert!(sheet.can_undo().unwrap());
             assert_eq!(calls.get(), 1);
             assert!(sheet.last_recording().is_none());
         });
@@ -532,9 +531,9 @@ fn graph_transport_and_invalid_input_are_not_fatal() {
         let boundary = use_context_provider(HostBoundary::new);
         use_hook(move || {
             for error in [
-                adam_web_ui::graph::GraphFailure::InvalidInput("bad bounds".into()),
-                adam_web_ui::graph::GraphFailure::Transport("bad wire".into()),
-                adam_web_ui::graph::GraphFailure::Unavailable,
+                adam_graph_ui::GraphFailure::InvalidInput("bad bounds".into()),
+                adam_graph_ui::GraphFailure::Transport("bad wire".into()),
+                adam_graph_ui::GraphFailure::Unavailable,
             ] {
                 graph_outcome(error);
                 assert!(!boundary.is_fatal());
@@ -545,35 +544,29 @@ fn graph_transport_and_invalid_input_are_not_fatal() {
     VirtualDom::new(host).rebuild_in_place();
 }
 
-/// A requested restoration failure reports the error without recursively retrying it.
+/// Invalid requirements never invoke the construction callback again.
 #[test]
-fn restoration_failure_does_not_retry_factory() {
+fn invalid_requirement_keeps_model_without_rebuilding() {
     /// Makes only the initial factory invocation succeed.
     fn host() -> Element {
         use_hook(|| {
             let calls = Rc::new(Cell::new(0));
             let observed = calls.clone();
-            let owner = SheetOwner::new(Rc::new(move || {
-                    observed.set(observed.get() + 1);
-                    let source = if observed.get() == 1 {
-                        "sheet s { source x: i32 = 1; source valid: bool = true require { x < 10, limit; }; }"
-                    } else {
-                        "sheet invalid { cell x }"
-                    };
-                    build_sheet(source, "restoration.adm2")
-                }), "restore/v1".into()).unwrap();
+            let factory = move || {
+                observed.set(observed.get() + 1);
+                let source = if observed.get() == 1 {
+                    "sheet s { source x: i32 = 1; source valid: bool = true require { x < 10, limit; }; }"
+                } else {
+                    "sheet invalid { cell x }"
+                };
+                build_sheet(source, "restoration.adm2")
+            };
+            let owner = SheetOwner::new(factory().unwrap(), SheetOptions::default()).unwrap();
             let sheet = SheetHandle::from_owner(owner, EventHandler::new(sheet_outcome));
             sheet.cell("x").submit("20".into());
-            assert_eq!(calls.get(), 2);
-            assert!(matches!(
-                sheet.inspect(|_, _| ()),
-                Err(BindingError::Unavailable)
-            ));
-            assert_eq!(sheet.cell("x").view().unwrap().text, "1");
-            assert_eq!(
-                sheet.with_accepted_state(|s| s.transactions.len()).unwrap(),
-                0
-            );
+            assert_eq!(calls.get(), 1);
+            assert!(sheet.inspect(|_, _| ()).is_ok());
+            assert_eq!(sheet.cell("x").view().unwrap().text, "20");
         });
         rsx! {}
     }

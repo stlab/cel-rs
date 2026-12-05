@@ -4,11 +4,11 @@
 //! Disposing a generation is terminal; unknown generations never create models.
 //!
 //! ```
-//! use adam_web_ui::graph::BridgeState;
+//! use adam_graph_ui::BridgeState;
 //! let mut bridge = BridgeState::default();
 //! bridge.start(1)?;
 //! bridge.dispose(1);
-//! # Ok::<(), adam_web_ui::graph::GraphFailure>(())
+//! # Ok::<(), adam_graph_ui::GraphFailure>(())
 //! ```
 
 use cel_euclid::{Point2D, Rect, Size2D};
@@ -25,7 +25,7 @@ type Result<T> = std::result::Result<T, GraphFailure>;
 ///
 /// # Examples
 /// ```
-/// # use adam_web_ui::graph::{ViewRequest, ViewAction};
+/// # use adam_graph_ui::{ViewRequest, ViewAction};
 /// let request = ViewRequest { generation: 1, revision: 1, sequence: 1,
 ///     bounds: [0.0, 0.0, 200.0, 100.0], viewport: [400.0, 300.0],
 ///     action: ViewAction::Fit };
@@ -51,7 +51,7 @@ pub struct ViewRequest {
 ///
 /// # Examples
 /// ```
-/// use adam_web_ui::graph::ViewMessage;
+/// use adam_graph_ui::ViewMessage;
 /// assert_eq!(serde_json::to_string(&ViewMessage::Start { generation: 1 })?,
 ///     r#"{"kind":"start","generation":1}"#);
 /// # Ok::<(), serde_json::Error>(())
@@ -80,7 +80,7 @@ pub enum ViewMessage {
 ///
 /// # Examples
 /// ```
-/// use adam_web_ui::graph::ViewReply;
+/// use adam_graph_ui::ViewReply;
 /// let reply = ViewReply::Failed { generation: 1, revision: 1, sequence: 1,
 ///     message: "invalid viewport".into() };
 /// assert!(serde_json::to_string(&reply)?.contains(r#""kind":"failed""#));
@@ -117,10 +117,10 @@ pub enum ViewReply {
 ///
 /// # Examples
 /// ```
-/// let mut bridge = adam_web_ui::graph::BridgeState::default();
+/// let mut bridge = adam_graph_ui::BridgeState::default();
 /// bridge.start(1)?;
 /// assert!(bridge.start(1).is_err());
-/// # Ok::<(), adam_web_ui::graph::GraphFailure>(())
+/// # Ok::<(), adam_graph_ui::GraphFailure>(())
 /// ```
 #[derive(Default)]
 pub struct BridgeState {
@@ -164,9 +164,9 @@ impl BridgeState {
     ///
     /// # Examples
     /// ```
-    /// use adam_web_ui::graph::{BridgeState, ViewMessage};
+    /// use adam_graph_ui::{BridgeState, ViewMessage};
     /// assert!(BridgeState::default().process(ViewMessage::Start { generation: 1 })?.is_none());
-    /// # Ok::<(), adam_web_ui::graph::GraphFailure>(())
+    /// # Ok::<(), adam_graph_ui::GraphFailure>(())
     /// ```
     pub fn process(&mut self, message: ViewMessage) -> Result<Option<ViewReply>> {
         match message {
@@ -191,9 +191,9 @@ impl BridgeState {
     ///
     /// # Examples
     /// ```
-    /// let mut bridge = adam_web_ui::graph::BridgeState::default();
+    /// let mut bridge = adam_graph_ui::BridgeState::default();
     /// bridge.start(1)?;
-    /// # Ok::<(), adam_web_ui::graph::GraphFailure>(())
+    /// # Ok::<(), adam_graph_ui::GraphFailure>(())
     /// ```
     pub fn start(&mut self, generation: u32) -> Result<()> {
         if !self.generation.is_none_or(|last| generation > last) {
@@ -223,12 +223,12 @@ impl BridgeState {
     ///
     /// # Examples
     /// ```
-    /// # use adam_web_ui::graph::{BridgeState, ViewAction, ViewRequest};
+    /// # use adam_graph_ui::{BridgeState, ViewAction, ViewRequest};
     /// let mut bridge = BridgeState::default();
     /// assert!(bridge.handle(ViewRequest { generation: 1, revision: 1, sequence: 1,
     ///     bounds: [0.0, 0.0, 1.0, 1.0], viewport: [100.0, 100.0],
     ///     action: ViewAction::Fit })?.is_none());
-    /// # Ok::<(), adam_web_ui::graph::GraphFailure>(())
+    /// # Ok::<(), adam_graph_ui::GraphFailure>(())
     /// ```
     pub fn handle(&mut self, request: ViewRequest) -> Result<Option<ViewReply>> {
         if self.generation != Some(request.generation) {
@@ -281,11 +281,11 @@ impl BridgeState {
     ///
     /// # Examples
     /// ```
-    /// let mut bridge = adam_web_ui::graph::BridgeState::default();
+    /// let mut bridge = adam_graph_ui::BridgeState::default();
     /// bridge.start(1)?;
     /// bridge.dispose(1);
     /// assert!(bridge.start(1).is_err());
-    /// # Ok::<(), adam_web_ui::graph::GraphFailure>(())
+    /// # Ok::<(), adam_graph_ui::GraphFailure>(())
     /// ```
     pub fn dispose(&mut self, generation: u32) {
         if self.generation == Some(generation) {
@@ -297,7 +297,7 @@ impl BridgeState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::{ViewAction, ViewTransform};
+    use crate::{ViewAction, ViewTransform};
 
     /// Invalid requests forward a typed cause while preserving the valid candidate.
     #[test]
@@ -457,7 +457,7 @@ mod tests {
     #[test]
     fn wire_fixtures_round_trip() {
         let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../begin/js/graph-protocol.json")).unwrap();
+            serde_json::from_str(include_str!("../js/graph-protocol.json")).unwrap();
         let mut state = BridgeState::default();
         for message in fixture["messages"].as_array().unwrap() {
             let parsed: ViewMessage = serde_json::from_value(message.clone()).unwrap();

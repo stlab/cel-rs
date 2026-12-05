@@ -1,15 +1,110 @@
 //! Adapts model-independent controls to exact, instance-owned cell bindings.
 //!
 //! Use [`EditNumber`], [`EditText`], [`CheckBox`] and [`EditSlider`] inside
-//! [`crate::components::Theme`]. Controls report errors; only the host restores.
+//! [`crate::components::Theme`]. Controls report errors; hosts choose failure policy.
 use super::*;
+use crate::components::number::{CommitPolicy, GesturePhase};
 use crate::{
     components::{Checkbox, Input, Label, NumericEditor, NumericSlider},
     input::InputError,
 };
 use ::dioxus::prelude::*;
 use dioxus_primitives::checkbox::CheckboxState;
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
+
+/// Distinguishes ordinary edits from admitted and rejected gesture participants.
+#[derive(Default, PartialEq)]
+enum GestureAdmission {
+    #[default]
+    Idle,
+    Admitted,
+    Rejected,
+}
+
+/// Gates one mounted control's values and terminal events by host admission.
+#[derive(Default)]
+struct NumericGesture {
+    revision: u64,
+    admission: GestureAdmission,
+}
+
+impl NumericGesture {
+    /// Discards participation when the host resets local interactions.
+    fn synchronize(&mut self, revision: u64) {
+        if self.revision != revision {
+            self.revision = revision;
+            self.admission = GestureAdmission::Idle;
+        }
+    }
+
+    /// Reserves a begin attempt or consumes an admitted terminal before host callbacks.
+    fn forward(&mut self, revision: u64, phase: GesturePhase) -> bool {
+        self.synchronize(revision);
+        match phase {
+            GesturePhase::Begin => {
+                if self.admission != GestureAdmission::Idle {
+                    return false;
+                }
+                self.admission = GestureAdmission::Rejected;
+                true
+            }
+            GesturePhase::Commit | GesturePhase::Cancel => {
+                std::mem::take(&mut self.admission) == GestureAdmission::Admitted
+            }
+        }
+    }
+
+    /// Admits the pending interaction only within its original reset revision.
+    fn admit(&mut self, revision: u64) {
+        if self.revision == revision && self.admission == GestureAdmission::Rejected {
+            self.admission = GestureAdmission::Admitted;
+        }
+    }
+
+    /// Accepts ordinary edits and admitted previews, but suppresses rejected previews.
+    fn accepts_value(&mut self, revision: u64) -> bool {
+        self.synchronize(revision);
+        self.admission != GestureAdmission::Rejected
+    }
+}
+
+#[cfg(test)]
+mod gesture_tests {
+    use super::*;
+
+    /// Suppresses rejected participants until their terminal without consuming another gesture.
+    #[test]
+    fn rejection_suppresses_values_and_both_terminals() {
+        for terminal in [GesturePhase::Commit, GesturePhase::Cancel] {
+            let mut gesture = NumericGesture::default();
+            assert!(gesture.accepts_value(0));
+            assert!(gesture.forward(0, GesturePhase::Begin));
+            assert!(!gesture.accepts_value(0));
+            assert!(!gesture.forward(0, GesturePhase::Begin));
+            assert!(!gesture.forward(0, terminal));
+            assert!(gesture.accepts_value(0));
+            assert!(!gesture.forward(0, terminal));
+        }
+    }
+
+    /// Consumes admitted terminals once and rejects admission replies from an older revision.
+    #[test]
+    fn admission_is_once_only_and_reset_scoped() {
+        let mut gesture = NumericGesture::default();
+        assert!(gesture.forward(1, GesturePhase::Begin));
+        gesture.admit(1);
+        assert!(gesture.accepts_value(1));
+        assert!(gesture.forward(1, GesturePhase::Commit));
+        assert!(!gesture.forward(1, GesturePhase::Cancel));
+        assert!(gesture.forward(1, GesturePhase::Begin));
+        assert!(gesture.accepts_value(2));
+        gesture.admit(1);
+        assert!(!gesture.forward(2, GesturePhase::Commit));
+        assert!(gesture.forward(2, GesturePhase::Begin));
+        gesture.admit(2);
+        assert!(gesture.forward(2, GesturePhase::Cancel));
+    }
+}
 
 /// Selects an editor capability without consulting a cell's source direction.
 #[derive(Clone, Copy, PartialEq)]
@@ -62,7 +157,7 @@ fn use_control_id(bind: &CellBinding) -> String {
 /// Binds an exact localized numeric editor to a named numeric cell.
 ///
 /// Drafts and native composition remain owned by [`NumericEditor`]. Only
-/// complete user aspirations submit; synchronization and blur never write.
+/// complete user aspirations submit; synchronization never writes.
 ///
 /// - Complexity: Publication lookup plus numeric control transition costs.
 ///
@@ -76,8 +171,22 @@ pub fn EditNumber(
     #[props(default)] style: String,
     #[props(default)] locale: Option<String>,
     #[props(default = "1".into())] step: String,
+    #[props(default)] commit_policy: CommitPolicy,
+    #[props(default)] fraction_digits: Option<u8>,
 ) -> Element {
-    numeric(bind, label, class, style, locale, step, false)
+    numeric(
+        bind,
+        label,
+        class,
+        style,
+        NumericOptions {
+            locale,
+            step,
+            slider: false,
+            commit_policy,
+            fraction_digits,
+        },
+    )
 }
 
 /// Binds slider and exact numeric entry without clamping aspirations in the widget.
@@ -98,8 +207,31 @@ pub fn EditSlider(
     #[props(default)] style: String,
     #[props(default)] locale: Option<String>,
     #[props(default = "1".into())] step: String,
+    #[props(default)] commit_policy: CommitPolicy,
+    #[props(default)] fraction_digits: Option<u8>,
 ) -> Element {
-    numeric(bind, label, class, style, locale, step, true)
+    numeric(
+        bind,
+        label,
+        class,
+        style,
+        NumericOptions {
+            locale,
+            step,
+            slider: true,
+            commit_policy,
+            fraction_digits,
+        },
+    )
+}
+
+/// Carries model-independent numeric presentation and interaction options.
+struct NumericOptions {
+    locale: Option<String>,
+    step: String,
+    slider: bool,
+    commit_policy: CommitPolicy,
+    fraction_digits: Option<u8>,
 }
 
 /// Selects one checked numeric implementation and keys it by model installation.
@@ -110,10 +242,15 @@ fn numeric(
     label: String,
     class: String,
     style: String,
-    locale: Option<String>,
-    step: String,
-    slider: bool,
+    options: NumericOptions,
 ) -> Element {
+    let NumericOptions {
+        locale,
+        step,
+        slider,
+        commit_policy,
+        fraction_digits,
+    } = options;
     let label = bind.label(label);
     let view = match bind
         .view()
@@ -126,7 +263,7 @@ fn numeric(
     rsx! { for (bind, label, class, style, locale, step) in
         std::iter::once((bind, label, class, style, locale, step)) {
         NumericBinding { key: "{bind.identity()}", bind, label, class, style, locale, step,
-            slider, kind: view.number_kind.expect("checked numeric capability") }
+            slider, commit_policy, fraction_digits, kind: view.number_kind.expect("checked numeric capability") }
     } }
 }
 
@@ -140,6 +277,8 @@ fn NumericBinding(
     locale: Option<String>,
     step: String,
     slider: bool,
+    commit_policy: CommitPolicy,
+    fraction_digits: Option<u8>,
     kind: crate::input::NumberKind,
 ) -> Element {
     let id = use_control_id(&bind);
@@ -161,7 +300,41 @@ fn NumericBinding(
     let readonly = use_memo(move || view.read().as_ref().is_ok_and(|view| view.flags.readonly));
     let invalid = use_memo(move || view.read().as_ref().map_or(true, |view| view.flags.invalid));
     let errors = bind.clone();
+    let gestures = bind.clone();
+    let reset_revision = bind.reset_revision();
+    let participation = use_hook(|| Rc::new(RefCell::new(NumericGesture::default())));
+    let gesture_participation = participation.clone();
+    let on_gesture = EventHandler::new(move |phase| {
+        if !gestures.accepts_reset_revision(reset_revision)
+            || !gesture_participation
+                .borrow_mut()
+                .forward(reset_revision, phase)
+        {
+            return;
+        }
+        let result = match phase {
+            GesturePhase::Begin => gestures.begin_gesture(),
+            GesturePhase::Commit => gestures.commit_gesture().map(|_| ()),
+            GesturePhase::Cancel => gestures.cancel_gesture().map(|_| ()),
+        };
+        if result.is_ok()
+            && phase == GesturePhase::Begin
+            && gestures.accepts_reset_revision(reset_revision)
+        {
+            gesture_participation.borrow_mut().admit(reset_revision);
+        }
+        if let Err(error) = result
+            && !matches!(error, BindingError::Publication(_))
+        {
+            gestures.report(HostRejection::Binding(error));
+        }
+    });
     let on_value = EventHandler::new(move |value: Option<String>| {
+        if !bind.accepts_reset_revision(reset_revision)
+            || !participation.borrow_mut().accepts_value(reset_revision)
+        {
+            return;
+        }
         if let Some(value) = value {
             bind.submit(value);
         }
@@ -171,10 +344,12 @@ fn NumericBinding(
     rsx! { div { class, style,
         if slider && !readonly() {
             NumericSlider { id, label, value, range, kind, step, disabled, readonly, invalid,
-                locale, optional: false, on_value, on_error }
+                locale, optional: false, on_value, on_error, commit_policy, fraction_digits,
+                reset_revision, on_gesture }
         } else {
             NumericEditor { id, label, value, range, kind, step, disabled, readonly, invalid,
-                locale, optional: false, on_value, on_error }
+                locale, optional: false, on_value, on_error, commit_policy, fraction_digits,
+                reset_revision, on_gesture }
         }
     } }
 }
@@ -219,8 +394,8 @@ pub fn EditText(
 
 /// Binds a controlled Boolean without guessing its value from a click or stale display.
 ///
-/// Rejected edits retire their model installation; explicit host restoration
-/// remounts controls so native and primitive checked state return to acceptance.
+/// Conversion rejection preserves the live installation. Explicit installation
+/// changes remount controls so native and primitive checked state match the model.
 ///
 /// - Complexity: O(named cells + label/style bytes) per render or edit.
 ///

@@ -1,15 +1,15 @@
 //! Persists accepted host inputs and selects irreversible shutdown actions.
 //!
-//! Borrow the owner's journal only while serializing a `RecoveryDocument`;
+//! Borrow the host's journal only while serializing a `RecoveryDocument`;
 //! a failed runtime is never consulted to construct recovery data.
 
 use crate::example_source::ActiveSource;
-use adam_web_ui::binding::{RecoveryState, SheetHandle};
+use adam_web_ui::binding::{CellEdit, ModelChange, SheetHandle};
 use dioxus::prelude::*;
 
 /// Borrows the accepted source, fixed codec configuration, and ordered aspirations.
 ///
-/// The journal remains owned by `SheetOwner`; serialization never clones it.
+/// The journal remains owned by the document host; serialization never clones it.
 #[derive(serde::Serialize)]
 pub(crate) struct RecoveryDocument<'a> {
     /// Persistent document and scalar-codec contract version.
@@ -18,6 +18,15 @@ pub(crate) struct RecoveryDocument<'a> {
     source: &'a ActiveSource,
     /// Stable root schema identity and ordered accepted aspiration groups.
     recovery: &'a RecoveryState,
+}
+
+/// Retains schema identity and committed aspiration groups independently of a model.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RecoveryState {
+    /// Identifies the host's schema and codec contract.
+    pub(crate) schema_key: String,
+    /// Preserves actual transaction boundaries and ordered writes.
+    pub(crate) transactions: Vec<Vec<CellEdit>>,
 }
 
 impl<'a> RecoveryDocument<'a> {
@@ -85,11 +94,11 @@ impl RecoveryStatus {
     }
 }
 
-/// Owns application provenance and shutdown policy, not another model or journal.
+/// Owns application provenance, committed journal, and shutdown policy.
 #[derive(Clone, Copy)]
 pub(crate) struct HostBoundary {
-    /// Accepted source and its sole owner, available after runtime retirement.
-    accepted: Signal<Option<(ActiveSource, SheetHandle)>>,
+    /// Accepted source and host-owned journal, available after runtime retirement.
+    accepted: Signal<Option<(ActiveSource, RecoveryState)>>,
     /// Durability and one-way fatal state.
     status: Signal<RecoveryStatus>,
     /// The diagnostic that replaces the web runtime after fatal propagation.
@@ -119,9 +128,26 @@ impl HostBoundary {
     /// Commits source provenance only after a successfully initialized installation.
     ///
     /// - Complexity: O(source bytes) owned provenance transfer.
-    pub(crate) fn installed(mut self, source: ActiveSource, sheet: SheetHandle) {
-        self.accepted.set(Some((source, sheet)));
+    pub(crate) fn installed(mut self, source: ActiveSource, _sheet: SheetHandle) {
+        let recovery = RecoveryState {
+            schema_key: source.file_name(),
+            transactions: Vec::new(),
+        };
+        self.accepted.set(Some((source, recovery)));
         self.accept();
+    }
+
+    /// Moves committed transaction groups into the document exactly once.
+    ///
+    /// Navigation and installation events add no writes.
+    /// - Complexity: Amortized O(groups) transfer plus destruction of other changes.
+    pub(crate) fn changed(mut self, change: Option<ModelChange>) {
+        if let Some(ModelChange::Committed { transactions, .. }) = change {
+            if let Some((_, journal)) = self.accepted.write().as_mut() {
+                journal.transactions.extend(transactions);
+            }
+            self.accept();
+        }
     }
 
     /// Marks an accepted transaction dirty without copying its history.
@@ -138,13 +164,9 @@ impl HostBoundary {
     #[cfg(feature = "desktop")]
     fn persist(mut self) -> std::io::Result<()> {
         let accepted = self.accepted.peek();
-        if let Some((source, sheet)) = accepted.as_ref() {
+        if let Some((source, state)) = accepted.as_ref() {
             let path = recovery_path()?;
-            sheet
-                .with_accepted_state(|state| {
-                    persist_recovery(&path, &RecoveryDocument::new(source, state))
-                })
-                .map_err(std::io::Error::other)??;
+            persist_recovery(&path, &RecoveryDocument::new(source, state))?;
             self.status.write().mark_durable();
         }
         Ok(())
@@ -159,15 +181,13 @@ impl HostBoundary {
     fn persist(mut self) {
         let serialized = {
             let accepted = self.accepted.peek();
-            accepted.as_ref().map(|(source, sheet)| {
-                sheet.with_accepted_state(|state| {
-                    serde_json::to_string(&RecoveryDocument::new(source, state))
-                })
-            })
+            accepted
+                .as_ref()
+                .map(|(source, state)| serde_json::to_string(&RecoveryDocument::new(source, state)))
         };
         let Some(serialized) = serialized else { return };
         let serialized = match serialized {
-            Ok(Ok(serialized)) => serialized,
+            Ok(serialized) => serialized,
             error => {
                 adam_web_ui::diagnostics::report_error(&format!(
                     "Recovery persistence failed: {error:?}"
@@ -359,7 +379,7 @@ mod tests {
             use_hook(move || {
                 let counter_path = std::env::var_os("BEGIN_TEST_FACTORY_LOG").unwrap();
                 let owner = adam_web_ui::binding::SheetOwner::new(
-                    std::rc::Rc::new(move || {
+                    {
                         use std::io::Write;
                         let mut file = std::fs::OpenOptions::new()
                             .create(true)
@@ -371,8 +391,9 @@ mod tests {
                             "sheet s { cell divisor: i32 = 1; out result: i32 := 10 / divisor; }",
                             "fatal.adm2",
                         )
-                    }),
-                    "fatal/v1".into(),
+                    }
+                    .unwrap(),
+                    adam_web_ui::binding::SheetOptions::default(),
                 )
                 .unwrap();
                 let sheet =
@@ -403,9 +424,7 @@ mod tests {
                         let adam_web_ui::BuildError::Runtime(failure) = error else {
                             panic!("runtime fixture required");
                         };
-                        crate::app::graph_outcome(adam_web_ui::graph::GraphFailure::Runtime(
-                            failure,
-                        ));
+                        crate::app::graph_outcome(adam_graph_ui::GraphFailure::Runtime(failure));
                     } else {
                         crate::app::report_build_error(&error);
                     }
@@ -544,4 +563,69 @@ mod tests {
                 .contains(&ShutdownAction::PersistAccepted)
         );
     }
+}
+/// Journals invalid commits and recorder failures once without navigation writes.
+#[test]
+fn document_journal_follows_committed_events() {
+    /// Exercises the production callback and serializes only host-owned state.
+    fn host() -> Element {
+        let boundary = use_context_provider(HostBoundary::new);
+        use_hook(move || {
+            let captures = std::rc::Rc::new(std::cell::Cell::new(0));
+            let fail_at = std::rc::Rc::new(std::cell::Cell::new(usize::MAX));
+            let mut built = adam_web_ui::build_sheet(
+                "sheet s { cell x: i32 = 1 require { x < 10, limit; }; }",
+                "journal.adm2",
+            )
+            .unwrap();
+            let id = built.keys["x"];
+            let count = captures.clone();
+            let fail = fail_at.clone();
+            built.labels.cells.get_mut(&id).unwrap().capture = Box::new(move |parsed| {
+                count.set(count.get() + 1);
+                if count.get() == fail.get() {
+                    Err(adam_web_ui::input::InputError::UnsupportedEditor(
+                        "recorder".into(),
+                    ))
+                } else {
+                    Ok(parsed.read::<i32>(id).unwrap().to_string())
+                }
+            });
+            let owner = adam_web_ui::binding::SheetOwner::new(
+                built,
+                adam_web_ui::binding::SheetOptions { history: true },
+            )
+            .unwrap();
+            let sheet =
+                SheetHandle::from_owner(owner, EventHandler::new(crate::app::sheet_outcome));
+            let source = ActiveSource {
+                name: "journal".into(),
+                text: "accepted source".into(),
+                ..Default::default()
+            };
+            boundary.installed(source, sheet);
+            sheet.cell("x").submit("20".into());
+            assert!(!sheet.cell("x").view().unwrap().flags.requirements_valid);
+            assert!(sheet.undo().unwrap());
+            assert!(sheet.redo().unwrap());
+            fail_at.set(captures.get() + 3);
+            sheet.start_recording("journal/v1".into(), &["x"]).unwrap();
+            sheet.cell("x").submit("7".into());
+            sheet.cell("x").submit("bad".into());
+            sheet.apply(&[], adam_web_ui::binding::UpdateOrigin::User);
+            assert!(sheet.last_recording().is_none());
+            let accepted = boundary.accepted.peek();
+            let (source, journal) = accepted.as_ref().unwrap();
+            assert_eq!(journal.transactions.len(), 2);
+            assert_eq!(journal.transactions[0][0].canonical, "20");
+            assert_eq!(journal.transactions[1][0].canonical, "7");
+            let json = serde_json::to_value(RecoveryDocument::new(source, journal)).unwrap();
+            assert_eq!(
+                json["recovery"]["transactions"].as_array().unwrap().len(),
+                2
+            );
+        });
+        rsx! {}
+    }
+    VirtualDom::new(host).rebuild_in_place();
 }

@@ -88,7 +88,7 @@ fn channel_failed(
     on_error: EventHandler<super::GraphFailure>,
 ) {
     let message = error.to_string();
-    crate::diagnostics::report_error(&message);
+    adam_web_ui::diagnostics::report_error(&message);
     failure.set(Some(message.clone()));
     let _ = eval.send(serde_json::json!({ "kind": "fatal", "message": message }));
     on_error.call(error);
@@ -166,7 +166,7 @@ impl GraphDrive {
 
 /// Builds the JavaScript that stores `data` (serialized) as container `container_id`'s entry in
 /// `window.__beginGraphData` and invokes the [`GraphDrive`] method `call` on `window.beginGraph`
-/// when the driver script (`begin/assets/graph.js`) is loaded.
+/// when the driver script ([`crate::GRAPH_SCRIPT`]) is loaded.
 ///
 /// `container_id` is embedded as a JSON-encoded JS string literal, so any characters it contains
 /// (quotes, backslashes, newlines) are escaped rather than breaking or injecting into the emitted
@@ -220,7 +220,7 @@ pub fn graph_drive_script(container_id: &str, data: &GraphData, call: GraphDrive
 /// # Examples
 ///
 /// ```
-/// use adam_web_ui::{GraphData, GraphView};
+/// use adam_graph_ui::{GraphData, GraphView};
 /// use dioxus::prelude::*;
 ///
 /// fn graph(id: ReadSignal<String>, data: ReadSignal<GraphData>,
@@ -293,7 +293,7 @@ pub fn GraphView(
                         on_error,
                     );
                 } else {
-                    crate::diagnostics::report_error(&message);
+                    adam_web_ui::diagnostics::report_error(&message);
                     failure.set(Some(message.clone()));
                     on_error.call(super::GraphFailure::Transport(message));
                 }

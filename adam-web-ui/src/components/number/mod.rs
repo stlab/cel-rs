@@ -3,7 +3,7 @@
 //! Resolve a [`NumberLocale`], then pass native events to [`NumberDraft::reduce`].
 mod draft;
 mod locale;
-pub use draft::{DraftEffect, DraftEvent, NumberDraft};
+pub use draft::{CommitPolicy, DraftEffect, DraftEvent, GesturePhase, NumberDraft};
 pub(crate) use locale::validate_canonical_number;
 pub use locale::{
     NormalizedDraft, NumberLocale, decode_format_reply, decode_locale_reply, format_number_script,

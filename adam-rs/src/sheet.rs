@@ -132,7 +132,7 @@ use std::rc::Rc;
 use slotmap::SlotMap;
 
 use crate::{
-    cell::{CellData, CellId, CellKind},
+    cell::{CellData, CellId, CellKind, clone_value},
     conditional::{Branch, ConditionalData, ConditionalId, MatchExpr, MatchSource},
     error::{Error, ErrorSite},
     filter::{Filter, FilterKind, FilterViolation},
@@ -142,12 +142,16 @@ use crate::{
 };
 
 mod cached;
+mod checkpoint;
 mod dependency;
 mod prerequisites;
+mod validity;
 
 #[cfg(test)]
 use cached::ReuseStats;
 use cached::{CachedPlan, PreparedPlan};
+pub use checkpoint::SheetCheckpoint;
+pub use validity::CellValidity;
 
 /// Owns a complete property model constraint graph.
 ///
@@ -155,6 +159,10 @@ use cached::{CachedPlan, PreparedPlan};
 /// [`Sheet::add_relationship`], write input values with [`Sheet::write`],
 /// then call [`Sheet::propagate`] to update derived cells. Propagation automatically
 /// reuses eligible prepared plans or plans again when necessary.
+///
+/// Cell values must clone to equal, independent values: mutating either copy
+/// must not change the other's represented value. Shared immutable data is allowed.
+/// This law applies to initial values, writes, filters, and method results.
 ///
 /// After a mutating operation returns an error, the sheet's state is unspecified.
 /// Do not inspect or reuse it; discard it and rebuild from host-owned inputs.
@@ -172,12 +180,17 @@ use cached::{CachedPlan, PreparedPlan};
 /// assert_eq!(*sheet.read::<i32>(a).unwrap(), 3);
 /// ```
 pub struct Sheet {
+    /// Stable identity retained by checkpoints, independent of the sheet's address.
+    identity: Rc<()>,
+    /// Checked generation of the graph and its attached policies.
+    structure_revision: u64,
     pub(crate) cells: SlotMap<CellId, CellData>,
     pub(crate) relationships: SlotMap<RelationshipId, RelationshipData>,
     pub(crate) changed_cells: Vec<CellId>,
-    /// Monotonic counter incremented by both `add_cell` and `write`; cells added
+    /// Edit-recency counter incremented by both `add_cell` and `write`; cells added
     /// later and cells written later have strictly higher strength, making the
-    /// default method-selection direction deterministic.
+    /// default method-selection direction deterministic. Restore resets this
+    /// counter together with the captured priorities.
     next_strength: u64,
     /// The prepared snapshot from the last successful `propagate()` call, retained so the
     /// display-only accessors ([`Sheet::is_source`], [`Sheet::selected_method`],
@@ -205,9 +218,10 @@ pub struct Sheet {
     /// Requirements that evaluated `false` as of the last `propagate()` call, grouped
     /// by cell. Sparse: a cell with no entry had all its requirements hold.
     last_requirement_violations: HashMap<CellId, Vec<RequirementId>>,
-    /// Filter violations recorded against a derived value as of the last `propagate()`
-    /// call.
-    last_filter_violations: HashMap<CellId, FilterViolation>,
+    /// Filter violations recorded as of the last `propagate()` call.
+    /// Immutable shared diagnostics preserve non-cloneable typed error causes
+    /// and context when checkpoints outlive subsequent edits.
+    last_filter_violations: HashMap<CellId, Rc<FilterViolation>>,
     /// Reverse index of `filter_args`: for each cell, the live cells whose filter
     /// references it as one of its dynamic arguments. Built incrementally in
     /// `add_filter`; cells and filters are never removed once added, so this needs no
@@ -359,6 +373,8 @@ impl Sheet {
     /// See [`Sheet`]'s example.
     pub fn new() -> Self {
         Sheet {
+            identity: Rc::new(()),
+            structure_revision: 0,
             cells: SlotMap::with_key(),
             relationships: SlotMap::with_key(),
             changed_cells: Vec::new(),
@@ -385,6 +401,9 @@ impl Sheet {
     /// The cell's `TypeId` is fixed at creation time; subsequent `write` and
     /// `read` calls that use a different type will return `Error::TypeMismatch`.
     ///
+    /// - Precondition: `T::clone` preserves equality and shares no mutable
+    ///   represented state with its source.
+    ///
     /// Each call increments the sheet's internal strength counter and sets bit 63
     /// of the result. This partitions the strength space: written/added cells always
     /// have higher strength than derived cells, ensuring stability across conditional
@@ -395,7 +414,16 @@ impl Sheet {
     ///
     /// # Examples
     /// See the [graph example](crate::sheet).
-    pub fn add_cell<T: Any + PartialEq + 'static>(&mut self, value: T) -> CellId {
+    ///
+    /// Values without `Clone` cannot be registered:
+    ///
+    /// ```compile_fail
+    /// use adam_rs::Sheet;
+    /// #[derive(PartialEq)]
+    /// struct NonClone;
+    /// Sheet::new().add_cell(NonClone);
+    /// ```
+    pub fn add_cell<T: Any + Clone + PartialEq + 'static>(&mut self, value: T) -> CellId {
         self.guard_schedule = None;
         self.invalidate_prepared_plans();
         self.next_strength += 1;
@@ -409,6 +437,7 @@ impl Sheet {
             changed: false,
             adj: Vec::new(),
             eq_fn: |a, b| a.downcast_ref::<T>() == b.downcast_ref::<T>(),
+            clone_fn: clone_value::<T>,
             filter: None,
             kind: CellKind::Cell,
             requirements: Vec::new(),
@@ -418,12 +447,14 @@ impl Sheet {
     /// Registers a cell that can never be claimed as any method's output — always a
     /// planner source, forever.
     ///
+    /// - Precondition: Values obey [`Sheet`]'s independent-clone law.
+    ///
     /// - Complexity: Amortized O(1), plus O(A) when invalidation releases the final
     ///   owners of prepared artifacts of total size A.
     ///
     /// # Examples
     /// See the [graph example](crate::sheet).
-    pub fn add_source<T: Any + PartialEq + 'static>(&mut self, value: T) -> CellId {
+    pub fn add_source<T: Any + Clone + PartialEq + 'static>(&mut self, value: T) -> CellId {
         let id = self.add_cell(value);
         self.cells[id].kind = CellKind::Source;
         id
@@ -659,7 +690,7 @@ impl Sheet {
     ///
     /// # Examples
     /// See the [graph example](crate::sheet).
-    pub fn add_conditional<T: Any + PartialEq + 'static>(
+    pub fn add_conditional<T: Any + Clone + PartialEq + 'static>(
         &mut self,
         source: MatchExpr,
         branches: Vec<(Vec<T>, Vec<RelationshipId>)>,
@@ -1047,7 +1078,7 @@ impl Sheet {
     /// # Examples
     /// See the [graph example](crate::sheet).
     pub fn filter_violation(&self, id: CellId) -> Option<&FilterViolation> {
-        self.last_filter_violations.get(&id)
+        self.last_filter_violations.get(&id).map(Rc::as_ref)
     }
 
     /// Iterates cells whose filter is currently violated, as of the last full
@@ -4188,7 +4219,7 @@ mod tests {
         // 60 * 2 = 120, clamp(0, 100) => 100 != 120.
         assert_eq!(*sheet.read::<i32>(b).unwrap(), 120);
         assert!(matches!(
-            sheet.last_filter_violations.get(&b),
+            sheet.filter_violation(b),
             Some(FilterViolation::NotConformed)
         ));
     }
@@ -4221,7 +4252,7 @@ mod tests {
         // propagate() must not abort even though the filter errors.
         sheet.propagate().unwrap();
         assert!(matches!(
-            sheet.last_filter_violations.get(&b),
+            sheet.filter_violation(b),
             Some(FilterViolation::Failed(_))
         ));
     }
