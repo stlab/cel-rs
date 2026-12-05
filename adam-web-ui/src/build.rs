@@ -247,8 +247,9 @@ pub fn build_sheet(source: &str, file_name: &str) -> Result<BuiltSheet, BuildErr
 ///
 /// Source text and parser spans remain unchanged.
 /// - Precondition: `start_line` is one-based.
-/// - Complexity: Parsing, compilation, construction and propagation costs of
-///   [`build_sheet`], plus O(m) retained metadata bytes.
+/// - Complexity: The same parsing, compilation, construction, propagation and
+///   validation costs as [`build_sheet`], including source and file-name copying.
+///   Retaining the scalar origin adds O(1) time and space per source.
 ///
 /// # Errors
 /// Returns syntax, checking, construction, runtime or validation failures without
