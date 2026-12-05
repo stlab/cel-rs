@@ -14,7 +14,8 @@ use lsp_types::{
 use serde_json::Value;
 
 use crate::diagnostics::{
-    module_with_environment, recovered_with_environment, source_range, source_with_environment,
+    module_findings, module_with_environment, recovered_with_environment, source_range,
+    source_with_environment,
 };
 use crate::environment::{CheckingEnvironmentState, validate_choices};
 
@@ -185,8 +186,7 @@ impl ModuleSources {
                     }) {
                         errors.push(error);
                     }
-                    errors.extend(report.diagnostics);
-                    errors.extend(report.incomplete);
+                    errors.extend(module_findings(report));
                 }
             }
         }
@@ -491,6 +491,78 @@ mod tests {
     use cel_parser::SourceSpan;
     use lsp_types::Position;
     use serde_json::json;
+
+    /// Preserves metadata classification and definite errors for registered source overlays.
+    #[test]
+    fn recovery_metadata_classification_matches_clean_registered_sources() {
+        use cel_parser::checking::MetadataAvailability;
+
+        for availability in [
+            MetadataAvailability::Unavailable,
+            MetadataAvailability::Complete,
+        ] {
+            let mut registry = ModuleSources::from_initialization(&json!({"moduleSources":[
+                {"path":"app","uri":"file:///app.adm2","text":"sheet app {}"}
+            ]}));
+            registry.environment.availability = availability;
+            for (text, recovered) in [
+                ("sheet app { cell x: Missing; cell z: i32 = true; }", false),
+                (
+                    "sheet app { cell x: Missing; cell z: i32 = true; } sheet other {}",
+                    false,
+                ),
+                (
+                    "sheet app { cell x: Missing; cell z: i32 = true; cell y malformed; } sheet other {}",
+                    true,
+                ),
+                (
+                    "use absent::thing; sheet app { cell x: Missing; cell z: i32 = true; cell y malformed; }",
+                    true,
+                ),
+            ] {
+                let documents = HashMap::from([("file:///app.adm2".into(), text.into())]);
+                let output = registry.diagnostics(&documents);
+                let findings = &output["file:///app.adm2"];
+                let missing = findings
+                    .iter()
+                    .find(|d| d.message.contains("Missing"))
+                    .expect("unknown application type finding");
+                let unavailable = availability == MetadataAvailability::Unavailable;
+                assert_eq!(
+                    missing.severity,
+                    Some(if unavailable {
+                        DiagnosticSeverity::WARNING
+                    } else {
+                        DiagnosticSeverity::ERROR
+                    }),
+                    "{text}: {findings:?}"
+                );
+                assert_eq!(
+                    missing.message.starts_with("incomplete checking:"),
+                    unavailable
+                );
+                assert!(
+                    findings.iter().any(|d| d.message.contains("type mismatch")
+                        && d.severity == Some(DiagnosticSeverity::ERROR)),
+                    "{findings:?}"
+                );
+                if recovered {
+                    assert!(
+                        findings.iter().any(|d| d.message.contains("expected `:`")
+                            && d.severity == Some(DiagnosticSeverity::ERROR)),
+                        "{findings:?}"
+                    );
+                    assert!(
+                        findings.iter().any(|d| d
+                            .message
+                            .starts_with("incomplete checking: source installation failed;")
+                            && d.severity == Some(DiagnosticSeverity::WARNING)),
+                        "{findings:?}"
+                    );
+                }
+            }
+        }
+    }
 
     /// Only initialization permits absent module options, preserving the source-only host.
     #[test]

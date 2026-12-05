@@ -9,7 +9,7 @@
 
 use crate::environment::CheckingEnvironmentState;
 use adam_lang::{
-    AdamAstParser, ModuleDiagnostic, ModulePath, ModuleSet, SourceMap, ast,
+    AdamAstParser, ModuleCheckingReport, ModuleDiagnostic, ModulePath, ModuleSet, SourceMap, ast,
     check_module_with_environment, check_recovered_source_with_environment,
     check_sheet_with_environment,
 };
@@ -80,12 +80,7 @@ pub(crate) fn source_with_environment(
     }
     if !module.errors.is_empty() {
         let report = recovered_with_environment("<document>", source, state);
-        return report
-            .diagnostics
-            .into_iter()
-            .chain(report.incomplete)
-            .map(to_module_diagnostic)
-            .collect();
+        return module_findings(report).map(to_module_diagnostic).collect();
     }
     drop(module);
     let path: ModulePath = "document".parse().expect("valid internal module path");
@@ -165,6 +160,17 @@ pub(crate) fn module_with_environment(
 ) -> Vec<ModuleDiagnostic> {
     let report =
         check_module_with_environment(module, modules, &state.environment, state.availability);
+    module_findings(report).collect()
+}
+
+/// Retains definite errors and marks incomplete module findings for warning projection.
+///
+/// Preserves existing incomplete-checking wording without adding a second prefix.
+/// - Complexity: O(d + b) time and O(b) message storage for d diagnostics and
+///   b incomplete-message bytes.
+pub(crate) fn module_findings(
+    report: ModuleCheckingReport,
+) -> impl Iterator<Item = ModuleDiagnostic> {
     report
         .diagnostics
         .into_iter()
@@ -172,7 +178,6 @@ pub(crate) fn module_with_environment(
             diagnostic.message = incomplete_message(&diagnostic.message);
             diagnostic
         }))
-        .collect()
 }
 
 /// Marks unavailable facts without repeating an existing incomplete-checking prefix.
@@ -268,6 +273,76 @@ pub(crate) fn source_range(source: &str, span: SourceSpan) -> Range {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keeps unavailable facts as warnings without demoting independent or authoritative errors.
+    #[test]
+    fn recovery_metadata_classification_matches_clean_sources() {
+        use cel_parser::checking::MetadataAvailability;
+
+        for availability in [
+            MetadataAvailability::Unavailable,
+            MetadataAvailability::Complete,
+        ] {
+            let state = CheckingEnvironmentState {
+                availability,
+                ..CheckingEnvironmentState::default()
+            };
+            for (source, recovered) in [
+                ("sheet app { cell x: Missing; cell z: i32 = true; }", false),
+                (
+                    "sheet app { cell x: Missing; cell z: i32 = true; } sheet other {}",
+                    false,
+                ),
+                (
+                    "sheet app { cell x: Missing; cell z: i32 = true; cell y malformed; } sheet other {}",
+                    true,
+                ),
+                (
+                    "use absent::thing; sheet app { cell x: Missing; cell z: i32 = true; cell y malformed; }",
+                    true,
+                ),
+            ] {
+                let findings = source_with_environment(source, &state);
+                let missing = findings
+                    .iter()
+                    .find(|d| d.message.contains("Missing"))
+                    .expect("unknown application type finding");
+                let unavailable = availability == MetadataAvailability::Unavailable;
+                assert_eq!(
+                    missing.severity,
+                    Some(if unavailable {
+                        DiagnosticSeverity::WARNING
+                    } else {
+                        DiagnosticSeverity::ERROR
+                    }),
+                    "{source}: {findings:?}"
+                );
+                assert_eq!(
+                    missing.message.starts_with("incomplete checking:"),
+                    unavailable
+                );
+                assert!(
+                    findings.iter().any(|d| d.message.contains("type mismatch")
+                        && d.severity == Some(DiagnosticSeverity::ERROR)),
+                    "{findings:?}"
+                );
+                if recovered {
+                    assert!(
+                        findings.iter().any(|d| d.message.contains("expected `:`")
+                            && d.severity == Some(DiagnosticSeverity::ERROR)),
+                        "{findings:?}"
+                    );
+                    assert!(
+                        findings.iter().any(|d| d
+                            .message
+                            .starts_with("incomplete checking: source installation failed;")
+                            && d.severity == Some(DiagnosticSeverity::WARNING)),
+                        "{findings:?}"
+                    );
+                }
+            }
+        }
+    }
 
     /// Retains independent body errors and incomplete status after module syntax recovery.
     #[test]
