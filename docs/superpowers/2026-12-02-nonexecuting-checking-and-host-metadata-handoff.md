@@ -8,6 +8,46 @@ extension live on `issues/239-274` in
 pushed SHA, full-gate results, and published review status. Nothing here
 authorizes a merge or implies issue closure.
 
+## Identity and storage parity checkpoint
+
+The full-diff Talos review of `4998db7` accepted two HIGH checker/compiler
+parity findings. The maintainer approved identity-based type functions and a
+separate Adam storage-registration boundary, then approved Tasks 9–11:
+
+| Finding | Repair and scoped evidence |
+| --- | --- |
+| Aliased generic arguments check successfully but fail compilation | `164a753` introduces finite declarative type functions keyed by constructor and ordered recursive identities. `a4f8bb9` unifies executable descriptor facts, preserves repeated-registration facts, and rejects alias/zero-operand conflicts. Actual argument-consuming runtime, projected, and imported checks agree; the final affected-package gate passes 2,655 tests, Clippy, and strict docs. Independent task review and scoped repair re-review approve the result. |
+| CEL range capabilities incorrectly authorize Adam storage | `5c6d990` projects actual registered leaves into `AdamCheckingEnvironment`, separate from the inner CEL catalog. Scalar, array, tuple, callable, partial-native, and unavailable-metadata cases preserve storage rules and independent errors. Explicit range registration and temporary-range controls remain legal. The affected-package gate passes 1,749 tests, build, Clippy, and strict docs; independent task review approves the result with no findings. |
+
+These are scoped results, not a substitute for the complete clean-head gate or
+the fresh published whole-PR review. PR #310 records their exact pushed-head
+results and thread dispositions. Saved RED/GREEN logs and task/review reports
+live in the plan workspace until the coordinator archives them.
+
+The identity repair intentionally expands executable generic resolution:
+after `register::<i32>("Integer")`, `RangeInclusive(Integer)` resolves to the
+same nominal type as `RangeInclusive(i32)`. Explicit registered applications
+replace display-name dispatch; this is not arbitrary Rust monomorphization.
+Effective descriptors retain the registered clone/equality/debug adapters for
+that identity. Native aliases and zero-operand functions cannot select different
+results for the same source-resolvable name. `TypeRegistry::register`,
+`register_no_default`, and `cel_euclid::register_adam_types` return errors for
+conflicting registrations; callers must handle those results.
+
+Hosts must regenerate artifacts with `schemaVersion: 2` and checker contract
+`"cel-adam-checking/2"`. The required `environment` object contains `cel`
+(including explicit `typeFunctions`) and sorted `cellTypes` references.
+Older and intermediate layouts are rejected without a compatibility loader.
+Application/revision pins and whole-snapshot replacement remain unchanged.
+
+Adam checking APIs now take `AdamCheckingEnvironment`; CEL expression APIs
+and native bindings explicitly use its inner `.cel()` catalog. Membership
+comes from actual Adam registrations, not operation signatures, type-function
+facts, or CEL capabilities. Missing authoritative membership is an error;
+unavailable application membership remains incomplete. Membership does not
+grant defaults or replace capability checks. No parser syntax, UI rendering,
+exporter execution, or native-binding serialization was added.
+
 ## Repair checkpoint
 
 The initial published Talos review of `d69630a` accepted five findings. The

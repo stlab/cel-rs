@@ -657,18 +657,18 @@ version 2 catalog descriptions; existing CEL `HostTypeBinding`.
   duplicates or unknown references.
   Task 9's intermediate version 2 artifact is not a published compatibility target.
 
-- [ ] **Step 1: Reproduce storage acceptance.** Add
+- [x] **Step 1: Reproduce storage acceptance.** Add
   `adam_storage_membership_runtime_checking_import_parity` with
   `sheet s { cell r = 0..10; }` and
   `sheet s { cell r: [Range(i32)] = []: [Range(i32)]; }`.
   Default runtime compilation/construction and complete projected/imported
   checking must all reject. Add explicit `Range<i32>` registration and
   `sheet s { cell n = 1 filter 0..=10; }` acceptance controls.
-- [ ] **Step 2: Run RED.** Run `cargo test -p adam-lang --test
+- [x] **Step 2: Run RED.** Run `cargo test -p adam-lang --test
   nonexecuting_checking adam_storage_membership_runtime_checking_import_parity`
   before implementation. Require missing-checker-error assertions to fail,
   not runtime/control setup.
-- [ ] **Step 3: Implement membership and migrate consumers.** Collect actual
+- [x] **Step 3: Implement membership and migrate consumers.** Collect actual
   registry leaf membership during projection, translate with the finished
   catalog/binding, and keep it separate from CEL capabilities/default facts.
   Reuse executable storage-shape rules recursively, including callable shapes.
@@ -676,23 +676,23 @@ version 2 catalog descriptions; existing CEL `HostTypeBinding`.
   application membership stays incomplete. Known independent capability/type
   errors survive unresolved siblings. Migrate every Adam/LSP/native caller
   explicitly; do not create a permissive wrapper adapter.
-- [ ] **Step 4: Complete strict artifacts.** Serialize validated membership
+- [x] **Step 4: Complete strict artifacts.** Serialize validated membership
   references beside CEL facts. Test unknown/duplicate membership IDs,
   cross-catalog misuse, malformed function references, and strict old-format
   rejection. Preserve all size/depth bounds, pins, and replacement semantics.
   Assert an operation signature introducing a leaf cannot register it as an
   Adam cell; test known storage errors beside unresolved annotation leaves.
-- [ ] **Step 5: Pin native/editor behavior.** Extend existing native/import
+- [x] **Step 5: Pin native/editor behavior.** Extend existing native/import
   tests to require the matching inner-catalog binding. Through LSP metadata
   fixtures assert registered and unregistered ranges, generic aliases, and
   incomplete metadata agree with library outcomes. Retain failed-refresh URI
   ownership and independent diagnostics. Update affected host examples,
   library contracts, guides, tracked knowledge, and wire fixtures in this task.
-- [ ] **Step 6: Verify GREEN and regressions.** Rerun the RED command; run
+- [x] **Step 6: Verify GREEN and regressions.** Rerun the RED command; run
   `cargo test -p cel-parser -p adam-lang -p adam-lsp`,
   relevant all-target Clippy and strict library docs. Build `adam-lsp`, then
   run extension `npm run compile` and `npm test` when its fixtures change.
-- [ ] **Step 7: Commit and review.** Format, commit with the required trailer,
+- [x] **Step 7: Commit and review.** Format, commit with the required trailer,
   and obtain a fresh scoped spec/quality review. Resolve findings before the
   publication gate. Include the approved type-function alias example and
   scalar/nested storage rejection evidence in the report.
