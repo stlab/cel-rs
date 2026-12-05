@@ -5,6 +5,42 @@ use adam_rs::{
 };
 use std::{cell::Cell, rc::Rc};
 
+/// Restores selected producer dependencies and their transitive violation witnesses.
+#[test]
+fn checkpoint_restores_transitive_validity_and_witnesses() {
+    let mut sheet = Sheet::new();
+    let a = sheet.add_cell(1_i32);
+    let b = sheet.add_cell(2_i32);
+    sheet
+        .add_relationship(vec![
+            Method::from_fn_1_1(a, b, |v: &i32| Ok(*v)),
+            Method::from_fn_1_1(b, a, |v: &i32| Ok(*v)),
+        ])
+        .unwrap();
+    let failed = sheet
+        .add_requirement(b, Requirement::from_fn_1(b, |v: &i32| Ok(*v > 0)))
+        .unwrap();
+    sheet.write(b, -1_i32).unwrap();
+    sheet.propagate().unwrap();
+    let saved = sheet.checkpoint();
+    let validity = sheet.cell_validity();
+    assert_eq!(validity[&a].violations, [failed]);
+    assert_eq!(validity[&b].violations, [failed]);
+    sheet.write(a, 3_i32).unwrap();
+    sheet.propagate().unwrap();
+    assert!(sheet.cell_valid(a));
+    assert!(sheet.cell_valid(b));
+    sheet.restore(&saved);
+    assert_eq!(sheet.cell_validity(), validity);
+    assert!(!sheet.cell_valid(a));
+    sheet.write(a, -2_i32).unwrap();
+    sheet.propagate().unwrap();
+    assert!(sheet.cell_valid(a));
+    assert!(!sheet.cell_valid(b));
+    sheet.restore(&saved);
+    assert_eq!(sheet.cell_validity(), validity);
+}
+
 /// Restores independent nested values before any propagation, repeatedly.
 #[test]
 fn checkpoint_copies_nested_pending_values() {

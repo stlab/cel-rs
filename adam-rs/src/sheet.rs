@@ -145,11 +145,13 @@ mod cached;
 mod checkpoint;
 mod dependency;
 mod prerequisites;
+mod validity;
 
 #[cfg(test)]
 use cached::ReuseStats;
 use cached::{CachedPlan, PreparedPlan};
 pub use checkpoint::SheetCheckpoint;
+pub use validity::CellValidity;
 
 /// Owns a complete property model constraint graph.
 ///
