@@ -25,6 +25,12 @@ jobs:
       with:
         node-version: 22.12.0
 
+    - name: Run graph JavaScript tests
+      working-directory: adam-graph-ui
+      run: |
+        npm ci
+        npm test
+
     - name: Run begin JavaScript tests
       working-directory: begin
       run: |
