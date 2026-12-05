@@ -8,6 +8,23 @@ extension live on `issues/239-274` in
 pushed SHA, full-gate results, and published review status. Nothing here
 authorizes a merge or implies issue closure.
 
+## Recovery diagnostic classification checkpoint
+
+The full-diff Talos review of `ceef33f` accepted one HIGH finding after
+independent protocol probes: syntax recovery promoted unavailable application
+facts from incomplete-checking warnings to definite errors in loose and
+registered sources. Repair `b8239e8` shares the existing normalization across
+clean and recovered module reports. Definite syntax and semantic errors retain
+their severity; authoritative metadata still rejects unknown types.
+
+Two regression tests fail before the repair and pass afterward. Their controls
+cover complete and unavailable metadata, clean and recovered sources, unresolved
+imports, independent errors, and existing incomplete-checking prefixes. The
+affected-package gate passes 73 tests, Clippy, strict docs, and formatting.
+The controller's complete two-file scoped review approves the repair with no
+findings. PR #310 records the subsequent full gate, thread disposition, and
+fresh whole-PR review; these scoped results do not replace those checks.
+
 ## Identity and storage parity checkpoint
 
 The full-diff Talos review of `4998db7` accepted two HIGH checker/compiler
