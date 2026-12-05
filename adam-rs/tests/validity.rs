@@ -46,7 +46,6 @@ fn validity_before_propagation_has_no_evaluated_witnesses() {
     sheet.propagate().unwrap();
     assert!(sheet.cell_valid(b));
     assert!(!sheet.cell_valid(a));
-    assert!(!sheet.cell_valid(Default::default()));
 }
 
 /// Terminates requirement cycles and orders distinct shared witnesses by registration.
@@ -123,6 +122,55 @@ fn selected_producers_exclude_alternate_inputs_and_include_intermediate_outputs(
     sheet.propagate().unwrap();
     assert_eq!(sheet.selected_method(rel), Some(1));
     assert_eq!(sheet.cell_validity()[&a].violations, [failed]);
+}
+
+/// Keeps selector failures out of an active relationship's unselected direction.
+#[test]
+fn conditional_selectors_only_invalidate_selected_outputs_and_their_consumers() {
+    let mut sheet = Sheet::new();
+    let mode = sheet.add_source(true);
+    let a = sheet.add_cell(1_i32);
+    let b = sheet.add_cell(2_i32);
+    let independent = sheet.add_cell(0_i32);
+    let relationship = sheet
+        .add_relationship(vec![
+            Method::from_fn_1_1(a, b, |v: &i32| Ok(*v)),
+            Method::from_fn_1_1(b, a, |v: &i32| Ok(*v)),
+        ])
+        .unwrap();
+    sheet
+        .add_conditional(
+            MatchExpr::cell(mode),
+            vec![(vec![true], vec![relationship])],
+            vec![],
+        )
+        .unwrap();
+    sheet
+        .add_out(
+            Method::from_fn_1_1(a, independent, |v: &i32| Ok(*v)),
+            vec![],
+        )
+        .unwrap();
+    let failed = sheet
+        .add_requirement(mode, Requirement::from_fn_1(mode, |_: &bool| Ok(false)))
+        .unwrap();
+    sheet.write(a, 3_i32).unwrap();
+    sheet.propagate().unwrap();
+    assert_eq!(sheet.selected_method(relationship), Some(0));
+    let validity = sheet.cell_validity();
+    assert_eq!(validity[&b].violations, [failed]);
+    assert!(validity[&a].valid);
+    assert!(validity[&independent].valid);
+    assert!(!sheet.cell_valid(b));
+    assert!(sheet.cell_valid(a));
+    assert!(sheet.cell_valid(independent));
+    sheet.write(b, 4_i32).unwrap();
+    sheet.propagate().unwrap();
+    assert_eq!(sheet.selected_method(relationship), Some(1));
+    let validity = sheet.cell_validity();
+    assert_eq!(validity[&a].violations, [failed]);
+    assert_eq!(validity[&independent].violations, [failed]);
+    assert!(validity[&b].valid);
 }
 
 /// Excludes inactive branch inputs until an attached requirement explicitly reads them.

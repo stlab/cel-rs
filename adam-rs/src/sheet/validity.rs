@@ -57,7 +57,7 @@ impl Sheet {
     /// Returns transitive requirement validity for every live cell.
     ///
     /// Dependencies include selected producer inputs, intermediate outputs,
-    /// selectors governing possible producers even when absent, conforming filter
+    /// selectors governing selected outputs or absent producers, conforming filter
     /// arguments, and every attached requirement's inputs, even when it passed.
     /// Unselected method inputs, inactive branch values, and diagnostic-only filter
     /// arguments do not contribute unless another dependency explicitly reads them.
@@ -122,9 +122,10 @@ impl Sheet {
 
     /// Returns whether `id` has valid transitive requirements.
     ///
-    /// Returns `false` before successful propagation or for a cell not live in this
-    /// sheet. Uses the same callback-free analysis as [`Sheet::cell_validity`].
+    /// Returns `false` before successful propagation. Uses the same callback-free
+    /// analysis as [`Sheet::cell_validity`].
     ///
+    /// - Precondition: `id` belongs to this sheet.
     /// - Complexity: The same time and space bounds as [`Sheet::cell_validity`].
     ///   For multiple cells, query the map once instead.
     ///
@@ -145,11 +146,8 @@ impl Sheet {
     /// # Ok::<(), adam_rs::Error>(())
     /// ```
     pub fn cell_valid(&self, id: CellId) -> bool {
-        self.cells.contains_key(id)
-            && self
-                .cell_validity()
-                .get(&id)
-                .is_some_and(|validity| validity.valid)
+        debug_assert!(self.cells.contains_key(id));
+        self.cell_validity()[&id].valid
     }
 
     /// Returns reverse validity dependencies for `plan` and current declarations.
@@ -159,9 +157,11 @@ impl Sheet {
     fn validity_dependents(&self, plan: &Plan) -> HashMap<CellId, Vec<CellId>> {
         let mut dependents: HashMap<CellId, Vec<CellId>> = HashMap::new();
         let mut claimed = HashSet::new();
+        let mut selected = HashMap::new();
         for step in &plan.execution_order {
             if let PlanStep::Method(relationship, index) = *step {
                 let method = &self.relationships[relationship].methods[index];
+                selected.insert(relationship, index);
                 claimed.extend(method.outputs.iter().copied());
                 for &input in &method.inputs {
                     dependents
@@ -181,7 +181,7 @@ impl Sheet {
                 }
             }
         }
-        // A selector controls both a producer's presence and its absence.
+        // Active producers use their selected direction; absent producers have no selection.
         for conditional in self.conditionals.values() {
             for relationship in conditional
                 .branches
@@ -189,7 +189,13 @@ impl Sheet {
                 .flat_map(|branch| &branch.relationships)
                 .chain(&conditional.default)
             {
-                for method in &self.relationships[*relationship].methods {
+                let methods = &self.relationships[*relationship].methods;
+                let candidates = selected
+                    .get(relationship)
+                    .map_or(methods.as_slice(), |&index| {
+                        std::slice::from_ref(&methods[index])
+                    });
+                for method in candidates {
                     for &selector in conditional.match_cells() {
                         dependents
                             .entry(selector)
