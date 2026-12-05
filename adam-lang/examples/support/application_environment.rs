@@ -82,6 +82,11 @@ pub const CONTRACT_CASES: &[(&str, bool)] = &[
         true,
     ),
     ("sheet app { cell x: i32 = 1 filter 0..=10; }", true),
+    ("sheet app { cell r = 0..10; }", false),
+    (
+        "sheet app { cell r: [Range(i32)] = []: [Range(i32)]; }",
+        false,
+    ),
     (
         "sheet app { cell x: i32 = widget(1).value() filter widget(_).value() require { widget(x).value() == x, valid; }; conditional widget(0).value() { 0 => {} _ => {} } }",
         true,

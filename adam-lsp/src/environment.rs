@@ -8,11 +8,11 @@
 //! ```
 
 use adam_lang::{
-    TypeRegistry,
+    AdamCheckingEnvironment, TypeRegistry,
     checking::metadata::{EnvironmentIdentity, import_checking_metadata},
     checking_environment,
 };
-use cel_parser::checking::{CheckingEnvironment, MetadataAvailability};
+use cel_parser::checking::MetadataAvailability;
 use serde_json::Value;
 
 /// Owns one effective environment and any visible import/configuration failure.
@@ -25,7 +25,7 @@ use serde_json::Value;
 /// See the [module example](self).
 pub struct CheckingEnvironmentState {
     /// Contains the only semantic catalog used by registered and open sources.
-    pub(crate) environment: CheckingEnvironment,
+    pub(crate) environment: AdamCheckingEnvironment,
     /// Distinguishes authoritative imports from unavailable application facts.
     pub(crate) availability: MetadataAvailability,
     /// Retains an actionable failure until a valid complete snapshot replaces it.

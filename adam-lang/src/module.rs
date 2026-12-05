@@ -155,14 +155,16 @@ impl Definition {
 impl ModuleSet {
     /// Selects the explicit catalog binding used for native-template type signatures.
     ///
+    /// The binding belongs to the Adam checking environment's inner CEL catalog.
     /// A binding from another catalog produces incomplete checking, never guessed identity.
     /// - Complexity: O(n) destruction of any replaced binding's n nominal entries.
     ///
     /// # Examples
     /// ```
     /// let mut modules = adam_lang::ModuleSet::new();
-    /// let environment = cel_parser::checking::CheckingBuilder::new().finish().unwrap();
-    /// modules.set_native_binding(cel_parser::checking::HostTypeBinding::new(&environment));
+    /// let environment = adam_lang::checking_environment(
+    ///     &adam_lang::TypeRegistry::new(), &cel_parser::OpLookup::new()).unwrap();
+    /// modules.set_native_binding(cel_parser::checking::HostTypeBinding::new(environment.cel()));
     /// ```
     pub fn set_native_binding(&mut self, binding: cel_parser::checking::HostTypeBinding) {
         self.native_binding = Some(binding);

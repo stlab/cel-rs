@@ -8,6 +8,337 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+/// Keeps executable and complete offline Adam storage membership in agreement.
+#[test]
+fn adam_storage_membership_runtime_checking_import_parity() {
+    use adam_lang::checking::metadata::{
+        EnvironmentIdentity, export_checking_metadata, import_checking_metadata,
+    };
+    use adam_lang::{ModuleCompiler, check_sheet_with_environment};
+    use cel_parser::checking::MetadataAvailability;
+
+    let mut missing_storage_errors = Vec::new();
+    for registered in [false, true] {
+        let mut types = TypeRegistry::new();
+        if registered {
+            types
+                .register_no_default::<std::ops::Range<i32>>("Range(i32)")
+                .unwrap();
+        }
+        let identity = EnvironmentIdentity {
+            application: "storage-membership".into(),
+            revision: "1".into(),
+        };
+        let projected = adam_lang::checking_environment(&types, &OpLookup::new()).unwrap();
+        let text = export_checking_metadata(&types, &OpLookup::new(), &identity).unwrap();
+        let imported = import_checking_metadata(&text, &identity).unwrap();
+        for (source, accepted) in [
+            ("sheet s { cell r = 0..10; }", registered),
+            (
+                "sheet s { cell r: [Range(i32)] = []: [Range(i32)]; }",
+                registered,
+            ),
+            ("sheet s { cell r: [Range(i32)]; }", registered),
+            ("sheet s { cell r: Range(i32); }", false),
+            ("sheet s { cell n = 1 filter 0..=10; }", true),
+        ] {
+            let runtime = AdamParser::new(types.clone(), OpLookup::new()).parse_str(source);
+            assert_eq!(runtime.is_ok(), accepted, "{source}: {:?}", runtime.err());
+            let mut modules = ModuleSet::new();
+            modules
+                .insert_source("s".parse().unwrap(), "s.adm2", source)
+                .unwrap();
+            let ast = AdamAstParser::new().parse_str(source).unwrap();
+            for environment in [&projected, &imported] {
+                let report =
+                    check_sheet_with_environment(&ast, environment, MetadataAvailability::Complete);
+                if report.diagnostics.is_empty() != accepted {
+                    missing_storage_errors
+                        .push(format!("sheet {source}: {:?}", report.diagnostics));
+                }
+                assert!(report.incomplete.is_empty());
+                let report = adam_lang::check_module_with_environment(
+                    &"s".parse().unwrap(),
+                    &modules,
+                    environment,
+                    MetadataAvailability::Complete,
+                );
+                if report.diagnostics.is_empty() != accepted {
+                    missing_storage_errors
+                        .push(format!("module {source}: {:?}", report.diagnostics));
+                }
+                assert!(report.incomplete.is_empty());
+                let mut sources = adam_lang::SourceMap::new();
+                let source_id = sources.insert("s.adm2", source);
+                let report = adam_lang::check_recovered_source_with_environment(
+                    &source_id,
+                    environment,
+                    MetadataAvailability::Complete,
+                );
+                if report.diagnostics.is_empty() != accepted {
+                    missing_storage_errors
+                        .push(format!("source {source}: {:?}", report.diagnostics));
+                }
+                assert_eq!(report.incomplete.len(), 1);
+                assert!(
+                    report.incomplete[0]
+                        .message
+                        .contains("source installation failed")
+                );
+            }
+            let compiled = ModuleCompiler::new(types.clone(), OpLookup::new()).compile(modules);
+            assert_eq!(compiled.is_ok(), accepted, "{source}: {:?}", compiled.err());
+        }
+    }
+    assert!(
+        missing_storage_errors.is_empty(),
+        "missing checker storage errors: {missing_storage_errors:#?}"
+    );
+}
+
+/// Keeps recursive storage rejection distinct from defaults and unavailable sibling facts.
+#[test]
+fn adam_storage_shapes_and_partial_annotations() {
+    use adam_lang::checking::metadata::{
+        EnvironmentIdentity, export_checking_metadata, import_checking_metadata,
+    };
+    use adam_lang::{check_sheet_with_environment, checking_environment};
+    use cel_parser::checking::MetadataAvailability;
+    let identity = EnvironmentIdentity {
+        application: "storage-shapes".into(),
+        revision: "1".into(),
+    };
+    let types = TypeRegistry::new();
+    let projected = checking_environment(&types, &OpLookup::new()).unwrap();
+    let imported = import_checking_metadata(
+        &export_checking_metadata(&types, &OpLookup::new(), &identity).unwrap(),
+        &identity,
+    )
+    .unwrap();
+    for source in [
+        "sheet s { cell r: [Range(i32)]; }",
+        "sheet s { cell r = (0..10, true); }",
+        "sheet s { cell r: [[(Range(i32), bool)]] = []: [[(Range(i32), bool)]]; }",
+        "sheet s { cell r: Fn((Range(i32),), i32) = |r: Range(i32)| 1; }",
+        "sheet s { cell r: Fn((i32,), Range(i32)) = |n: i32| 0..n; }",
+    ] {
+        assert!(
+            AdamParser::new(types.clone(), OpLookup::new())
+                .parse_str(source)
+                .is_err(),
+            "{source}"
+        );
+        let ast = AdamAstParser::new().parse_str(source).unwrap();
+        assert!(ast.errors.is_empty(), "{source}: {:?}", ast.errors);
+        for environment in [&projected, &imported] {
+            let report =
+                check_sheet_with_environment(&ast, environment, MetadataAvailability::Complete);
+            assert!(
+                report
+                    .diagnostics
+                    .iter()
+                    .any(|e| e.message().contains("unregistered Adam cell storage")),
+                "{source}: {:?}",
+                report.diagnostics
+            );
+            assert!(report.incomplete.is_empty());
+        }
+    }
+    for source in [
+        "sheet s { cell r: (Missing, Range(i32), bool) = (0, 0..10, 1); }",
+        "sheet s { cell r: [[(Missing, Range(i32), bool)]] = [[(0, 0..10, 1)]]; }",
+        "sheet s { cell r: Fn((Missing, Range(i32)), i32) = |a: i32, b: Range(i32)| 1; }",
+    ] {
+        let ast = AdamAstParser::new().parse_str(source).unwrap();
+        for environment in [&projected, &imported] {
+            for availability in [
+                MetadataAvailability::Complete,
+                MetadataAvailability::Unavailable,
+            ] {
+                let report = check_sheet_with_environment(&ast, environment, availability);
+                let complete = availability == MetadataAvailability::Complete;
+                let storage = if complete {
+                    &report.diagnostics
+                } else {
+                    &report.incomplete
+                };
+                assert!(
+                    storage
+                        .iter()
+                        .any(|e| e.message().contains("unregistered Adam cell storage")),
+                    "{source}: {:?}",
+                    storage
+                );
+                assert!(
+                    !report.diagnostics.is_empty(),
+                    "independent type/capability error: {source}"
+                );
+                assert_eq!(report.incomplete.is_empty(), complete);
+            }
+        }
+    }
+}
+
+/// Keeps operation-only nominal leaves temporary until Adam explicitly registers them.
+#[test]
+fn adam_operation_descriptors_do_not_register_storage() {
+    use adam_lang::checking::metadata::{
+        EnvironmentIdentity, export_checking_metadata, import_checking_metadata,
+    };
+    use adam_lang::{check_sheet_with_environment, checking_environment};
+    use cel_parser::checking::MetadataAvailability;
+    use cel_runtime::Leaf;
+    /// Supplies a cloneable and comparable CEL leaf without implicit Adam membership.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct Temporary;
+    /// Marks the host's temporary-value constructor.
+    #[derive(Clone)]
+    struct MakeTemporary;
+    for registered in [false, true] {
+        let mut types = TypeRegistry::new();
+        if registered {
+            types.register::<Temporary>("Temporary").unwrap();
+        }
+        let lookup = || {
+            let mut lookup = OpLookup::new();
+            lookup
+                .register_function("temporary", MakeTemporary)
+                .unwrap();
+            lookup
+                .register_operation(OperationSignature {
+                    name: "temporary",
+                    operands: vec![],
+                    result: ResolvedLeafType::new(
+                        "Temporary",
+                        ValueType::cloneable_leaf::<Temporary>()
+                            .with_equality::<Leaf<Temporary>>()
+                            .unwrap(),
+                    )
+                    .into(),
+                    emit: Box::new(|segment, _| {
+                        segment.op0(|| Temporary);
+                        Ok(())
+                    }),
+                })
+                .unwrap();
+            lookup
+                .register_operation(OperationSignature {
+                    name: "consume",
+                    operands: vec![
+                        ResolvedLeafType::new(
+                            "Temporary",
+                            ValueType::cloneable_leaf::<Temporary>()
+                                .with_equality::<Leaf<Temporary>>()
+                                .unwrap(),
+                        )
+                        .into(),
+                    ],
+                    result: ResolvedLeafType::leaf::<i32>("i32").unwrap().into(),
+                    emit: Box::new(|segment, _| segment.op1(|_: Temporary| 1_i32)),
+                })
+                .unwrap();
+            lookup
+        };
+        let checking_lookup = lookup();
+        let identity = EnvironmentIdentity {
+            application: "op-storage".into(),
+            revision: "1".into(),
+        };
+        let projected = checking_environment(&types, &checking_lookup).unwrap();
+        let imported = import_checking_metadata(
+            &export_checking_metadata(&types, &checking_lookup, &identity).unwrap(),
+            &identity,
+        )
+        .unwrap();
+        for (source, accepted) in [
+            ("sheet s { cell t = temporary(); }", registered),
+            (
+                "sheet s { cell t: [Temporary] = []: [Temporary]; }",
+                registered,
+            ),
+            ("sheet s { cell t = (temporary(), true); }", registered),
+            ("sheet s { cell n = temporary().consume(); }", true),
+        ] {
+            let runtime = AdamParser::new(types.clone(), lookup()).parse_str(source);
+            assert_eq!(runtime.is_ok(), accepted, "{source}: {:?}", runtime.err());
+            let ast = AdamAstParser::new().parse_str(source).unwrap();
+            assert!(ast.errors.is_empty(), "{source}: {:?}", ast.errors);
+            for environment in [&projected, &imported] {
+                let report =
+                    check_sheet_with_environment(&ast, environment, MetadataAvailability::Complete);
+                assert_eq!(
+                    report.diagnostics.is_empty(),
+                    accepted,
+                    "{source}: {:?}",
+                    report.diagnostics
+                );
+                assert!(report.incomplete.is_empty());
+            }
+        }
+    }
+}
+
+/// Preserves known native storage failures beside a sibling lacking a catalog binding.
+#[test]
+fn native_storage_membership_survives_partial_binding() {
+    use adam_lang::type_registry::TypeShape;
+    use adam_lang::{AdamCheckingEnvironment, CompositionBuilder, check_module_with_environment};
+    use cel_parser::checking::{CheckingEnvironment, HostTypeBinding, MetadataAvailability};
+    use std::any::TypeId;
+    /// Supplies a native leaf with an explicit host binding.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct Native;
+    let mut types = TypeRegistry::new();
+    types.register::<Native>("Native").unwrap();
+    let mut builder = CompositionBuilder::new(types.clone());
+    builder
+        .parameter(
+            "pair",
+            TypeShape::Tuple(vec![
+                TypeShape::Named(TypeId::of::<Native>()),
+                TypeShape::Named(TypeId::of::<i32>()),
+            ]),
+        )
+        .unwrap();
+    let mut modules = ModuleSet::new();
+    modules
+        .insert_template("app".parse().unwrap(), "native", builder.finish().unwrap())
+        .unwrap();
+    let projected = adam_lang::checking_environment(&types, &OpLookup::new()).unwrap();
+    let environment = AdamCheckingEnvironment::from_parts(
+        CheckingEnvironment::from_description(projected.cel().description().clone()).unwrap(),
+        vec![],
+    )
+    .unwrap();
+    let mut binding = HostTypeBinding::new(environment.cel());
+    binding
+        .bind::<Native>(
+            environment.cel(),
+            environment.cel().resolve_type("Native").unwrap(),
+        )
+        .unwrap();
+    modules.set_native_binding(binding);
+    let report = check_module_with_environment(
+        &"app".parse().unwrap(),
+        &modules,
+        &environment,
+        MetadataAvailability::Complete,
+    );
+    assert!(
+        report.diagnostics.iter().any(|d| d
+            .message
+            .contains("unregistered Adam cell storage type `Native`")),
+        "{:?}",
+        report.diagnostics
+    );
+    assert!(
+        report
+            .incomplete
+            .iter()
+            .any(|d| d.message.contains("explicit binding"))
+    );
+}
+
 /// Consumes custom annotated arguments with the same capabilities as their nominal registrations.
 #[test]
 fn type_function_consumed_argument_descriptor_parity() {
@@ -1513,8 +1844,11 @@ fn native_catalog_binding_is_explicit_and_environment_owned() {
         MetadataAvailability::Complete,
     );
     assert!(report.diagnostics.is_empty() && report.incomplete.is_empty());
-    let imported =
-        CheckingEnvironment::from_description(environment.description().clone()).unwrap();
+    let imported = adam_lang::AdamCheckingEnvironment::from_parts(
+        CheckingEnvironment::from_description(environment.cel().description().clone()).unwrap(),
+        environment.cell_types().to_vec(),
+    )
+    .unwrap();
     let report = check_module_with_environment(
         &"app".parse().unwrap(),
         &modules,
@@ -1525,9 +1859,12 @@ fn native_catalog_binding_is_explicit_and_environment_owned() {
         !report.incomplete.is_empty(),
         "another catalog cannot reuse host bindings"
     );
-    let mut binding = HostTypeBinding::new(&imported);
+    let mut binding = HostTypeBinding::new(imported.cel());
     binding
-        .bind::<Native>(&imported, imported.resolve_type("Native").unwrap())
+        .bind::<Native>(
+            imported.cel(),
+            imported.cel().resolve_type("Native").unwrap(),
+        )
         .unwrap();
     modules.set_native_binding(binding);
     let report = check_module_with_environment(
@@ -1537,6 +1874,34 @@ fn native_catalog_binding_is_explicit_and_environment_owned() {
         MetadataAvailability::Complete,
     );
     assert!(report.diagnostics.is_empty() && report.incomplete.is_empty());
+    let empty = adam_lang::AdamCheckingEnvironment::from_parts(
+        CheckingEnvironment::from_description(imported.cel().description().clone()).unwrap(),
+        vec![],
+    )
+    .unwrap();
+    let mut binding = HostTypeBinding::new(empty.cel());
+    binding
+        .bind::<Native>(empty.cel(), empty.cel().resolve_type("Native").unwrap())
+        .unwrap();
+    modules.set_native_binding(binding);
+    for availability in [
+        MetadataAvailability::Complete,
+        MetadataAvailability::Unavailable,
+    ] {
+        let report =
+            check_module_with_environment(&"app".parse().unwrap(), &modules, &empty, availability);
+        let findings = if availability == MetadataAvailability::Complete {
+            &report.diagnostics
+        } else {
+            &report.incomplete
+        };
+        assert!(
+            findings
+                .iter()
+                .any(|e| e.message.contains("unregistered Adam cell storage")),
+            "{findings:?}"
+        );
+    }
     modules
         .insert_source(
             "other".parse().unwrap(),

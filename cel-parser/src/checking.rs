@@ -578,7 +578,7 @@ impl CheckingEnvironment {
                     .collect::<Result<Vec<_>, _>>()?;
                 let keys = arguments
                     .iter()
-                    .map(|ty| self.reference(ty))
+                    .map(|ty| self.type_reference(ty))
                     .collect::<Option<Vec<_>>>();
                 keys.and_then(|keys| self.type_functions.get(name)?.get(keys.as_slice()))
                     .map(|id| self.types[id].clone())
@@ -603,24 +603,31 @@ impl CheckingEnvironment {
         }
     }
 
-    /// Converts an owned catalog shape into its local structural reference.
+    /// Returns a local structural reference, or `None` for unknown or foreign types.
     ///
-    /// - Complexity: O(n) for shape nodes n.
-    fn reference(&self, ty: &Ty) -> Option<CheckingType> {
+    /// - Complexity: O(n) time and result space for n shape nodes.
+    ///
+    /// # Examples
+    /// ```
+    /// use cel_parser::{Ty, checking::{CheckingBuilder, CheckingType}};
+    /// let environment = CheckingBuilder::new().finish().unwrap();
+    /// assert!(matches!(environment.type_reference(&Ty::I32), Some(CheckingType::Leaf(_))));
+    /// ```
+    pub fn type_reference(&self, ty: &Ty) -> Option<CheckingType> {
         Some(match ty {
-            Ty::Array(element) => CheckingType::Array(Box::new(self.reference(element)?)),
+            Ty::Array(element) => CheckingType::Array(Box::new(self.type_reference(element)?)),
             Ty::Tuple(elements) => CheckingType::Tuple(
                 elements
                     .iter()
-                    .map(|ty| self.reference(ty))
+                    .map(|ty| self.type_reference(ty))
                     .collect::<Option<_>>()?,
             ),
             Ty::Callable(parameters, result) => CheckingType::Callable(
                 parameters
                     .iter()
-                    .map(|ty| self.reference(ty))
+                    .map(|ty| self.type_reference(ty))
                     .collect::<Option<_>>()?,
-                Box::new(self.reference(result)?),
+                Box::new(self.type_reference(result)?),
             ),
             Ty::Any => return None,
             nominal => CheckingType::Leaf(self.nominal_id(nominal)?),

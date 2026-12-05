@@ -18,7 +18,7 @@
 //!     &TypeRegistry::new(), &cel_parser::OpLookup::new(), &identity,
 //! )?;
 //! let environment = import_checking_metadata(&text, &identity)?;
-//! assert!(environment.resolve_type("i32").is_some());
+//! assert!(environment.cel().resolve_type("i32").is_some());
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -26,10 +26,12 @@
 //! contain catalog-local IDs, never native bindings, callbacks, or runtime type
 //! descriptors. Nominal record recursion is valid; structural shapes are trees.
 //! Artifacts require schema version 2, checker contract `cel-adam-checking/2`,
-//! and explicit `typeFunctions` signatures. Regenerate older artifacts; import
-//! never infers applications by parsing diagnostic names.
+//! and `environment: { cel: ..., cellTypes: [...] }`. The CEL description requires
+//! explicit `typeFunctions` signatures; `cellTypes` lists Adam-registered leaf
+//! IDs from that catalog. Regenerate older artifacts; import never infers type
+//! applications or storage membership.
 
-use crate::{TypeRegistry, checking_environment};
+use crate::{TypeRegistry, checking::AdamCheckingEnvironment, checking_environment};
 use cel_parser::{
     OpLookup,
     checking::{
@@ -98,7 +100,10 @@ pub fn export_checking_metadata(
             id: identity.application.clone(),
             revision: identity.revision.clone(),
         },
-        environment: WireEnvironment::from(environment.description()),
+        environment: WireAdamEnvironment {
+            cel: WireEnvironment::from(environment.cel().description()),
+            cell_types: environment.cell_types().to_vec(),
+        },
     };
     let text = serde_json::to_string_pretty(&artifact).map_err(|error| json_error(&error))?;
     validate_bounds(&text)?;
@@ -117,15 +122,15 @@ pub fn export_checking_metadata(
 /// application identities/revisions, and invalid shared checking descriptions.
 /// No environment is published on failure.
 ///
-/// - Complexity: Expected O(n) time and space for combined
-///   artifact/expected-identity size n, including shared validation.
+/// - Complexity: Expected O(n + m log m) time and O(n) space for combined
+///   artifact/expected-identity size n and m cell membership IDs.
 ///
 /// # Examples
 /// See the [module example](self).
 pub fn import_checking_metadata(
     text: &str,
     expected: &EnvironmentIdentity,
-) -> Result<CheckingEnvironment, MetadataError> {
+) -> Result<AdamCheckingEnvironment, MetadataError> {
     validate_identity(expected)?;
     validate_bounds(text)?;
     let artifact: Artifact = serde_json::from_str(text).map_err(|error| json_error(&error))?;
@@ -160,9 +165,14 @@ pub fn import_checking_metadata(
             expected.revision, artifact.application.revision
         )));
     }
-    CheckingEnvironment::from_description(artifact.environment.into()).map_err(|error| {
+    let cel = CheckingEnvironment::from_description(artifact.environment.cel.into()).map_err(|error| {
         MetadataError(format!(
             "environment description: {error}; correct host registrations and regenerate metadata"
+        ))
+    })?;
+    AdamCheckingEnvironment::from_parts(cel, artifact.environment.cell_types).map_err(|error| {
+        MetadataError(format!(
+            "environment membership: {error}; correct host registrations and regenerate metadata"
         ))
     })
 }
@@ -243,7 +253,7 @@ struct Artifact {
     schema_version: u32,
     checker_contract: String,
     application: Application,
-    environment: WireEnvironment,
+    environment: WireAdamEnvironment,
 }
 
 /// Owns the artifact header's application identity.
@@ -252,6 +262,15 @@ struct Artifact {
 struct Application {
     id: String,
     revision: String,
+}
+
+/// Encodes the required CEL catalog and explicit Adam storage membership.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireAdamEnvironment {
+    cel: WireEnvironment,
+    #[serde(rename = "cellTypes")]
+    cell_types: Vec<u32>,
 }
 
 /// Encodes shared descriptions with explicit shape tags and strict field checking.

@@ -210,9 +210,20 @@ checking projection, and imported metadata preserve these facts.
 
 Export the whole checking environment with `export_checking_metadata` after host
 registration. The artifact requires `schemaVersion: 2`,
-`checkerContract: "cel-adam-checking/2"`, and explicit `typeFunctions` signatures.
-Import rejects older artifacts rather than inferring signatures from type names.
+`checkerContract: "cel-adam-checking/2"`, and required
+`environment: { cel: ..., cellTypes: [...] }` fields. The inner CEL description
+contains explicit `typeFunctions` signatures. `cellTypes` contains sorted,
+unique catalog-local IDs of leaves actually registered in `TypeRegistry`.
+Operation signatures and type-function results do not register Adam cell types.
+Import rejects older artifacts rather than inferring signatures or membership.
 Regenerate the artifact and update its application revision when registrations change.
+
+Adam checking APIs take `AdamCheckingEnvironment`; use `environment.cel()` for
+CEL expression checking and native `HostTypeBinding` creation. Native bindings
+belong to that exact inner catalog, including after import.
+Unregistered ranges remain valid temporary values, including range filters, but
+stored leaves in arrays, tuples, and callable signatures require Adam registration.
+Membership does not grant default construction or equality capabilities.
 
 For integrations with partial metadata, use `check_sheet_with_environment` with
 `MetadataAvailability::Unavailable`. Known semantic errors remain in the report's

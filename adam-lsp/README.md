@@ -38,6 +38,20 @@ It rejects opaque application scopes (`push_scope`/`push_library_scope`) and
 legacy registrations without complete result metadata; migrate those
 registrations and regenerate the artifact.
 
+Artifacts require `schemaVersion: 2`, checker contract `cel-adam-checking/2`,
+and `environment: { cel: ..., cellTypes: [...] }`. Both environment fields are
+required. The CEL description contains explicit type-function signatures;
+`cellTypes` records actual Adam leaf registrations as sorted catalog-local IDs.
+An operation result or type-function descriptor does not register a storage type.
+Register a range explicitly to store it, including inside arrays or tuples.
+Temporary ranges, such as `cell n = 1 filter 0..=10`, need no storage registration.
+Storage membership does not grant defaults or equality capabilities.
+
+Library checking returns `AdamCheckingEnvironment`. Pass it to Adam checking
+APIs and pass `environment.cel()` to CEL expression APIs or `HostTypeBinding`.
+Bindings belong to that exact inner catalog; imported catalogs need fresh bindings.
+Regenerate artifacts from earlier layouts and update your revision pin.
+
 The [source exporter](../adam-lang/examples/export_environment.rs) and its
 [shared host registrations](../adam-lang/examples/support/application_environment.rs)
 demonstrate records, member operations, nominally distinct values, aliases,

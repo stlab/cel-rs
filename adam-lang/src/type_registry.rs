@@ -331,6 +331,13 @@ fn range_bounds_impl<T: Clone + 'static>(
 }
 
 impl TypeRegistry {
+    /// Iterates actual Adam leaf registrations without including type-function descriptors.
+    ///
+    /// - Complexity: O(n) traversal for n registered identities.
+    pub(crate) fn cell_type_ids(&self) -> impl Iterator<Item = TypeId> + '_ {
+        self.by_type_id.keys().copied()
+    }
+
     /// Copies registered aliases and capabilities into the data-only catalog.
     ///
     /// # Errors

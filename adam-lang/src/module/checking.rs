@@ -5,12 +5,10 @@
 
 use super::*;
 use crate::TypeRegistry;
-use crate::checking::checking_environment_with_binding;
+use crate::checking::{AdamCheckingEnvironment, checking_environment_with_binding};
 use cel_parser::{
     Expr, ExprSpan, OpLookup, ParseError, Ty,
-    checking::{
-        CheckingEnvironment, CheckingReport, MetadataAvailability, check_expr_with_environment,
-    },
+    checking::{CheckingReport, MetadataAvailability, check_expr_with_environment},
 };
 use std::{
     borrow::Cow,
@@ -124,7 +122,7 @@ pub fn check_module(
 pub fn check_module_with_environment(
     module: &ModulePath,
     modules: &ModuleSet,
-    environment: &CheckingEnvironment,
+    environment: &AdamCheckingEnvironment,
     availability: MetadataAvailability,
 ) -> ModuleCheckingReport {
     check_bound_module(
@@ -150,10 +148,11 @@ pub fn check_module_with_environment(
 /// # Examples
 /// ```
 /// use adam_lang::{SourceMap, check_recovered_source_with_environment};
-/// use cel_parser::checking::{CheckingBuilder, MetadataAvailability};
+/// use cel_parser::checking::MetadataAvailability;
 /// let source = SourceMap::new().insert("app.adm2",
 ///     "sheet app { cell x: i32 = true; cell y malformed; }");
-/// let environment = CheckingBuilder::new().finish().unwrap();
+/// let environment = adam_lang::checking_environment(
+///     &adam_lang::TypeRegistry::new(), &cel_parser::OpLookup::new()).unwrap();
 /// let report = check_recovered_source_with_environment(
 ///     &source, &environment, MetadataAvailability::Complete);
 /// assert_eq!(report.diagnostics.len(), 2);
@@ -161,7 +160,7 @@ pub fn check_module_with_environment(
 /// ```
 pub fn check_recovered_source_with_environment(
     source: &SourceId,
-    environment: &CheckingEnvironment,
+    environment: &AdamCheckingEnvironment,
     availability: MetadataAvailability,
 ) -> ModuleCheckingReport {
     let mut report = ModuleCheckingReport {
@@ -201,7 +200,7 @@ pub fn check_recovered_source_with_environment(
 fn check_unresolved_sheet<'a>(
     sheet: &'a ast::Sheet,
     owner: &SourceId,
-    environment: &CheckingEnvironment,
+    environment: &AdamCheckingEnvironment,
     availability: MetadataAvailability,
     report: &mut ModuleCheckingReport,
 ) -> Plan<'a> {
@@ -232,7 +231,7 @@ fn check_unresolved_sheet<'a>(
 fn check_bound_module(
     module: &ModulePath,
     modules: &ModuleSet,
-    environment: &CheckingEnvironment,
+    environment: &AdamCheckingEnvironment,
     availability: MetadataAvailability,
     binding: Option<&cel_parser::checking::HostTypeBinding>,
 ) -> ModuleCheckingReport {
@@ -273,6 +272,7 @@ fn check_bound_module(
                             &mut plans,
                             environment,
                             binding,
+                            availability,
                             &mut report,
                         );
                         validate_plans(&mut plans, &mut report);
@@ -318,7 +318,15 @@ fn check_bound_module(
         .collect();
     for (id, &(module, local)) in resolved.definitions.iter().enumerate() {
         if let DefinitionBody::Native(template) = &modules.entries[module].definitions[local].body {
-            append_native_plans(id, template, &mut plans, environment, binding, &mut report);
+            append_native_plans(
+                id,
+                template,
+                &mut plans,
+                environment,
+                binding,
+                availability,
+                &mut report,
+            );
         }
     }
     for &id in &resolved.order {
@@ -366,7 +374,7 @@ fn validate_plans(plans: &mut [Plan<'_>], report: &mut ModuleCheckingReport) {
 ///   [`check_module_with_environment`].
 pub(crate) fn check_single(
     sheet: &ast::Sheet,
-    environment: &CheckingEnvironment,
+    environment: &AdamCheckingEnvironment,
     availability: MetadataAvailability,
 ) -> CheckingReport<()> {
     let owner = SourceMap::new().insert("<sheet>", "");
@@ -513,7 +521,7 @@ impl Plan<'_> {
 
 /// Borrows the catalog and accumulates independent body diagnostics and symbolic edges.
 struct Checker<'a, 'b> {
-    environment: &'b CheckingEnvironment,
+    environment: &'b AdamCheckingEnvironment,
     availability: MetadataAvailability,
     owner: &'b SourceId,
     report: &'b mut ModuleCheckingReport,
@@ -544,6 +552,7 @@ impl<'a> Checker<'a, '_> {
     fn annotation(&mut self, annotation: &ast::TypeExpr) -> Ty {
         let result = self
             .environment
+            .cel()
             .check_annotation(annotation, self.availability);
         self.extend(result.diagnostics, result.incomplete);
         result.value
@@ -609,7 +618,7 @@ impl<'a> Checker<'a, '_> {
                     self.plan.cells[id].ty.clone()
                 })
             },
-            self.environment,
+            self.environment.cel(),
             self.availability,
         );
         self.extend(report.diagnostics, report.incomplete);
@@ -621,7 +630,8 @@ impl<'a> Checker<'a, '_> {
 
     /// Registers a declaration unless its local name is already bound.
     ///
-    /// - Complexity: Expected O(n + t) name bytes n and retained type size t.
+    /// - Complexity: Expected O(n + t log(m + 1) + b) time and O(t + b) space for
+    ///   name bytes n, type nodes t, registered leaves m, and diagnostic bytes b.
     fn declare(&mut self, name: &'a str, ty: Ty, kind: Kind, span: ExprSpan) -> Option<usize> {
         self.spans.push((
             SourceSpan::from_proc_macro2_range(span.start, span.end),
@@ -632,6 +642,7 @@ impl<'a> Checker<'a, '_> {
             self.plan.blocked = true;
             return None;
         }
+        self.storage_membership(&ty, span);
         self.capabilities(&ty, false, span);
         let id = self.plan.cells.len();
         self.plan.cells.push(Cell {
@@ -666,7 +677,7 @@ impl<'a> Checker<'a, '_> {
             } else {
                 "Adam cell equality capability unavailable for callable".into()
             }),
-            _ => self.environment.capabilities(ty).and_then(|caps| {
+            _ => self.environment.cel().capabilities(ty).and_then(|caps| {
                 if !default
                     && let Err(capability) = crate::cell_value::validate_cell_capabilities(
                         caps.cloneable,
@@ -690,6 +701,27 @@ impl<'a> Checker<'a, '_> {
         if let Some(message) = failure {
             self.error(message, span);
         }
+    }
+
+    /// Checks every known stored leaf without suppressing unresolved siblings.
+    ///
+    /// Unavailable membership produces incomplete findings rather than certification.
+    /// - Complexity: O(t log(n + 1) + b) time and O(d + b) space for t shape nodes,
+    ///   n registered leaves, depth d, and diagnostic bytes b.
+    fn storage_membership(&mut self, ty: &Ty, span: ExprSpan) {
+        self.environment.visit_unregistered_leaves(ty, &mut |leaf| {
+            let message = format!("unregistered Adam cell storage type `{}`", leaf.name());
+            if self.availability == MetadataAvailability::Complete {
+                self.error(message, span);
+            } else {
+                self.plan.blocked = true;
+                self.report.incomplete.push(ModuleDiagnostic {
+                    message,
+                    labels: vec![label(self.owner, span, "cell storage")],
+                    cause: None,
+                });
+            }
+        });
     }
 
     /// Reports incompatible known result shapes while ignoring unknown portions.
@@ -765,7 +797,7 @@ impl<'a> Checker<'a, '_> {
                         .get(name)
                         .map(|id| self.plan.cells[*id].ty.clone())
                 },
-                self.environment,
+                self.environment.cel(),
                 self.availability,
             );
             self.expect(&result.value, expected, branch.span(), context);
@@ -853,7 +885,7 @@ impl<'a> Checker<'a, '_> {
         }
         if let Some(filter) = filter {
             let (actual, inputs, used) = self.expression(&filter.body, true, Some(&ty));
-            if let Some(element) = self.environment.range_element(&actual) {
+            if let Some(element) = self.environment.cel().range_element(&actual) {
                 self.expect(&element, &ty, filter.span, "filter range bounds");
             } else {
                 self.expect(&actual, &ty, filter.span, "filter");
@@ -1184,46 +1216,57 @@ impl<'a> Checker<'a, '_> {
     }
 }
 
-/// Resolves a native shape only through an explicit catalog-owned host binding.
+/// Resolves bound native leaves and marks missing bindings while retaining unknown leaves as `Any`.
 ///
 /// - Complexity: O(t) recursive shape nodes and result storage.
 fn native_type(
     shape: &crate::type_registry::TypeShape,
-    environment: &CheckingEnvironment,
+    environment: &AdamCheckingEnvironment,
     binding: Option<&cel_parser::checking::HostTypeBinding>,
-) -> Option<Ty> {
+    missing: &mut bool,
+) -> Ty {
     use crate::type_registry::TypeShape;
-    Some(match shape {
-        TypeShape::Named(id) => binding?.resolve(environment, *id)?,
-        TypeShape::Array(element) => {
-            Ty::Array(Box::new(native_type(element, environment, binding)?))
-        }
+    match shape {
+        TypeShape::Named(id) => binding
+            .and_then(|binding| binding.resolve(environment.cel(), *id))
+            .unwrap_or_else(|| {
+                *missing = true;
+                Ty::Any
+            }),
+        TypeShape::Array(element) => Ty::Array(Box::new(native_type(
+            element,
+            environment,
+            binding,
+            missing,
+        ))),
         TypeShape::Tuple(elements) => Ty::Tuple(
             elements
                 .iter()
-                .map(|ty| native_type(ty, environment, binding))
-                .collect::<Option<_>>()?,
+                .map(|ty| native_type(ty, environment, binding, missing))
+                .collect(),
         ),
         TypeShape::Callable(parameters, result) => Ty::Callable(
             parameters
                 .iter()
-                .map(|ty| native_type(ty, environment, binding))
-                .collect::<Option<_>>()?,
-            Box::new(native_type(result, environment, binding)?),
+                .map(|ty| native_type(ty, environment, binding, missing))
+                .collect(),
+            Box::new(native_type(result, environment, binding, missing)),
         ),
-    })
+    }
 }
 
 /// Projects a compact native DAG into the same local symbolic plans as parsed bodies.
 ///
-/// - Complexity: Native snapshot costs plus O(n log(n + 1) + e + t) declarations,
-///   endpoints and complete type nodes; shared definitions remain unexpanded.
+/// - Complexity: Native snapshot costs plus O(n log(n + 1) + e + t log(m + 1) + b)
+///   time and O(n + e + t + b) space for n declarations, e endpoints, t type nodes,
+///   m registered leaves and b diagnostic bytes; shared definitions remain unexpanded.
 fn append_native_plans<'a>(
     root: usize,
     template: &TypedTemplate,
     plans: &mut Vec<Plan<'a>>,
-    environment: &CheckingEnvironment,
+    environment: &AdamCheckingEnvironment,
     binding: Option<&cel_parser::checking::HostTypeBinding>,
+    availability: MetadataAvailability,
     report: &mut ModuleCheckingReport,
 ) {
     use adam_rs::template::structure::RelationshipStructure;
@@ -1260,6 +1303,7 @@ fn append_native_plans<'a>(
         .collect();
     for (id, definition) in definitions.into_iter().enumerate() {
         let mut plan = Plan::new(definition.label.clone());
+        let mut missing_binding = false;
         plan.formals = formal_counts[id];
         let map = &remaps[id];
         let mut cells: Vec<_> = definition
@@ -1269,9 +1313,19 @@ fn append_native_plans<'a>(
             .zip(definition.cells)
             .enumerate()
             .map(|(old, (cell, (shape, label)))| {
-                let ty = native_type(&shape, environment, binding).unwrap_or_else(|| {
-                    plan.blocked = true;
-                    Ty::Any
+                let ty = native_type(&shape, environment, binding, &mut missing_binding);
+                environment.visit_unregistered_leaves(&ty, &mut |leaf| {
+                    let finding = ModuleDiagnostic {
+                        message: format!("unregistered Adam cell storage type `{}`", leaf.name()),
+                        labels: vec![label.clone()],
+                        cause: None,
+                    };
+                    if availability == MetadataAvailability::Complete {
+                        report.diagnostics.push(finding);
+                    } else {
+                        plan.blocked = true;
+                        report.incomplete.push(finding);
+                    }
                 });
                 let kind = if cell.parameter {
                     Kind::Parameter
@@ -1295,7 +1349,8 @@ fn append_native_plans<'a>(
             .collect();
         cells.sort_unstable_by_key(|(id, _)| *id);
         plan.cells = cells.into_iter().map(|(_, cell)| cell).collect();
-        if plan.blocked {
+        if missing_binding {
+            plan.blocked = true;
             report.incomplete.push(ModuleDiagnostic { message: "incomplete checking: native signature requires an explicit binding to this checking catalog".into(), labels: vec![plan.label.clone()], cause: None });
         }
         let convert_method = |method: adam_rs::template::structure::MethodStructure| Method {

@@ -13,6 +13,139 @@ use cel_parser::{OpLookup, checking::MetadataAvailability};
 /// Corrupts one wire fact for boundary-validation testing.
 type ArtifactMutation = fn(&mut serde_json::Value);
 
+/// Validates explicit membership without inferring it from CEL capabilities.
+#[test]
+fn adam_environment_membership_parts_and_foreign_catalogs() {
+    use adam_lang::{AdamCheckingEnvironment, checking_environment};
+    use cel_parser::{
+        Ty,
+        checking::{CheckingBuilder, CheckingEnvironment, CheckingType},
+    };
+    let projected = checking_environment(&TypeRegistry::new(), &OpLookup::new()).unwrap();
+    let mut ids = projected.cell_types().to_vec();
+    ids.reverse();
+    let imported = AdamCheckingEnvironment::from_parts(
+        CheckingEnvironment::from_description(projected.cel().description().clone()).unwrap(),
+        ids,
+    )
+    .unwrap();
+    assert_eq!(projected.cell_types(), imported.cell_types());
+    let duplicate = vec![imported.cell_types()[0]; 2];
+    assert!(
+        AdamCheckingEnvironment::from_parts(CheckingBuilder::new().finish().unwrap(), duplicate,)
+            .err()
+            .unwrap()
+            .0
+            .contains("duplicate")
+    );
+    assert!(
+        AdamCheckingEnvironment::from_parts(
+            CheckingBuilder::new().finish().unwrap(),
+            vec![u32::MAX],
+        )
+        .err()
+        .unwrap()
+        .0
+        .contains("unknown")
+    );
+    let empty =
+        AdamCheckingEnvironment::from_parts(CheckingBuilder::new().finish().unwrap(), vec![])
+            .unwrap();
+    let ast = AdamAstParser::new()
+        .parse_str("sheet s { cell n = 1; }")
+        .unwrap();
+    assert!(
+        !check_sheet_with_environment(&ast, &empty, MetadataAvailability::Complete)
+            .diagnostics
+            .is_empty()
+    );
+    assert!(matches!(
+        empty.cel().type_reference(&Ty::I32),
+        Some(CheckingType::Leaf(_))
+    ));
+
+    let host = application_environment();
+    let left = checking_environment(&host.types, &host.lookup).unwrap();
+    let right = import_checking_metadata(
+        &export_checking_metadata(&host.types, &host.lookup, &identity()).unwrap(),
+        &identity(),
+    )
+    .unwrap();
+    let foreign = left.cel().resolve_type("Widget").unwrap();
+    for shape in [
+        foreign.clone(),
+        Ty::Array(Box::new(foreign.clone())),
+        Ty::Tuple(vec![Ty::I32, foreign.clone()]),
+        Ty::Callable(vec![foreign.clone()], Box::new(Ty::I32)),
+        Ty::Callable(vec![Ty::I32], Box::new(foreign)),
+        Ty::Any,
+    ] {
+        assert!(right.cel().type_reference(&shape).is_none());
+    }
+}
+
+/// Rejects absent, duplicate, foreign-reference and legacy Adam wire facts strictly.
+#[test]
+fn adam_storage_wire_validation_is_strict() {
+    use serde_json::{Value, json};
+    let text =
+        export_checking_metadata(&TypeRegistry::new(), &OpLookup::new(), &identity()).unwrap();
+    let baseline: Value = serde_json::from_str(&text).unwrap();
+    for mutate in [
+        (|v: &mut Value| {
+            v["environment"]["cellTypes"] = json!([u32::MAX]);
+        }) as ArtifactMutation,
+        |v| {
+            let id = v["environment"]["cellTypes"][0].clone();
+            v["environment"]["cellTypes"] = json!([id, id]);
+        },
+        |v| {
+            v["environment"]
+                .as_object_mut()
+                .unwrap()
+                .remove("cellTypes");
+        },
+        |v| {
+            v["environment"].as_object_mut().unwrap().remove("cel");
+        },
+        |v| {
+            v["environment"]["membership"] = json!([]);
+        },
+        |v| {
+            v["environment"] = v["environment"]["cel"].clone();
+        },
+        |v| {
+            v["schemaVersion"] = json!(1);
+        },
+        |v| {
+            v["checkerContract"] = json!("cel-adam-checking/1");
+        },
+    ] {
+        let mut value = baseline.clone();
+        mutate(&mut value);
+        assert!(import_checking_metadata(&value.to_string(), &identity()).is_err());
+    }
+    for (needle, replacement) in [
+        ("\"cellTypes\":", "\"cellTypes\": [], \"cellTypes\":"),
+        ("\"cel\":", "\"cel\": {}, \"cel\":"),
+    ] {
+        let invalid = text.replacen(needle, replacement, 1);
+        assert!(import_checking_metadata(&invalid, &identity()).is_err());
+    }
+    let mut reordered = baseline;
+    reordered["environment"]["cellTypes"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    let imported = import_checking_metadata(&reordered.to_string(), &identity()).unwrap();
+    assert!(
+        imported
+            .cell_types()
+            .windows(2)
+            .all(|pair| pair[0] < pair[1])
+    );
+}
+
 /// Preserves all repeated-key descriptor facts through canonical export and strict import.
 #[test]
 fn repeated_type_function_descriptor_metadata_is_canonical() {
@@ -71,9 +204,11 @@ fn repeated_type_function_descriptor_metadata_is_canonical() {
         let projected = adam_lang::checking_environment(&host.types, &host.lookup).unwrap();
         let text = export_checking_metadata(&host.types, &host.lookup, &identity()).unwrap();
         let imported = import_checking_metadata(&text, &identity()).unwrap();
-        assert_eq!(projected.description(), imported.description());
+        assert_eq!(projected.cel().description(), imported.cel().description());
+        assert_eq!(projected.cell_types(), imported.cell_types());
         for name in ["AlphaOperand", "AlphaProduct"] {
             let ty = imported
+                .cel()
                 .description()
                 .types
                 .iter()
@@ -93,19 +228,19 @@ fn imported_zero_operand_type_function_alias_conflicts() {
     let host = application_environment();
     let text = export_checking_metadata(&host.types, &host.lookup, &identity()).unwrap();
     let mut value: Value = serde_json::from_str(&text).unwrap();
-    let result = value["environment"]["types"]
+    let result = value["environment"]["cel"]["types"]
         .as_array()
         .unwrap()
         .iter()
         .find(|ty| ty["primitive"] == "bool")
         .unwrap()["id"]
         .clone();
-    value["environment"]["typeFunctions"]
+    value["environment"]["cel"]["typeFunctions"]
         .as_array_mut()
         .unwrap()
         .push(json!({"name":"Widget", "arguments":[], "result":{"kind":"leaf", "id":result}}));
     assert!(import_checking_metadata(&value.to_string(), &identity()).is_err());
-    let result = value["environment"]["types"]
+    let result = value["environment"]["cel"]["types"]
         .as_array()
         .unwrap()
         .iter()
@@ -118,7 +253,7 @@ fn imported_zero_operand_type_function_alias_conflicts() {
         })
         .unwrap()["id"]
         .clone();
-    value["environment"]["typeFunctions"]
+    value["environment"]["cel"]["typeFunctions"]
         .as_array_mut()
         .unwrap()
         .last_mut()
@@ -157,7 +292,7 @@ fn type_function_alias_metadata_identity_and_order() {
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["schemaVersion"], 2);
         assert_eq!(value["checkerContract"], "cel-adam-checking/2");
-        assert!(value["environment"]["typeFunctions"].is_array());
+        assert!(value["environment"]["cel"]["typeFunctions"].is_array());
         let imported = import_checking_metadata(&text, &identity()).unwrap();
         let projected = adam_lang::checking_environment(&host.types, &host.lookup).unwrap();
         for environment in [&projected, &imported] {
@@ -197,20 +332,20 @@ fn type_function_metadata_validation_and_no_inference() {
     let baseline: Value = serde_json::from_str(&text).unwrap();
     let mutations: &[ArtifactMutation] = &[
         |value| {
-            let signatures = value["environment"]["typeFunctions"]
+            let signatures = value["environment"]["cel"]["typeFunctions"]
                 .as_array_mut()
                 .unwrap();
             signatures.retain(|signature| signature["name"] != "RangeInclusive");
         },
         |value| {
-            let result = value["environment"]["types"]
+            let result = value["environment"]["cel"]["types"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .find(|ty| ty["primitive"] == "bool")
                 .unwrap()["id"]
                 .clone();
-            let signature = value["environment"]["typeFunctions"]
+            let signature = value["environment"]["cel"]["typeFunctions"]
                 .as_array_mut()
                 .unwrap()
                 .iter_mut()
@@ -219,42 +354,42 @@ fn type_function_metadata_validation_and_no_inference() {
             signature["result"] = json!({"kind":"leaf", "id":result});
         },
         |value| {
-            value["environment"]
+            value["environment"]["cel"]
                 .as_object_mut()
                 .unwrap()
                 .remove("typeFunctions");
         },
         |value| {
-            value["environment"]["typeFunctions"][0]["name"] = json!("Fn");
+            value["environment"]["cel"]["typeFunctions"][0]["name"] = json!("Fn");
         },
         |value| {
-            value["environment"]["typeFunctions"][0]["name"] = json!("A".repeat(4097));
+            value["environment"]["cel"]["typeFunctions"][0]["name"] = json!("A".repeat(4097));
         },
         |value| {
-            value["environment"]["typeFunctions"][0]["name"] = json!("Apply(i32)");
+            value["environment"]["cel"]["typeFunctions"][0]["name"] = json!("Apply(i32)");
         },
         |value| {
-            value["environment"]["typeFunctions"][0]["arguments"] =
+            value["environment"]["cel"]["typeFunctions"][0]["arguments"] =
                 json!([{"kind":"leaf", "id":4294967295u32}]);
         },
         |value| {
-            value["environment"]["typeFunctions"][0]["result"] =
+            value["environment"]["cel"]["typeFunctions"][0]["result"] =
                 json!({"kind":"leaf", "id":4294967295u32});
         },
         |value| {
-            value["environment"]["typeFunctions"][0]["result"] =
+            value["environment"]["cel"]["typeFunctions"][0]["result"] =
                 json!({"kind":"tuple", "elements":[]});
         },
         |value| {
-            let signature = value["environment"]["typeFunctions"][0].clone();
-            value["environment"]["typeFunctions"]
+            let signature = value["environment"]["cel"]["typeFunctions"][0].clone();
+            value["environment"]["cel"]["typeFunctions"]
                 .as_array_mut()
                 .unwrap()
                 .push(signature);
         },
         |value| {
-            let mut signature = value["environment"]["typeFunctions"][0].clone();
-            let result = value["environment"]["types"]
+            let mut signature = value["environment"]["cel"]["typeFunctions"][0].clone();
+            let result = value["environment"]["cel"]["types"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -262,7 +397,7 @@ fn type_function_metadata_validation_and_no_inference() {
                 .unwrap()["id"]
                 .clone();
             signature["result"] = json!({"kind":"leaf", "id":result});
-            value["environment"]["typeFunctions"]
+            value["environment"]["cel"]["typeFunctions"]
                 .as_array_mut()
                 .unwrap()
                 .push(signature);
@@ -272,7 +407,7 @@ fn type_function_metadata_validation_and_no_inference() {
             for _ in 0..64 {
                 shape = json!({"kind":"array", "element":shape});
             }
-            value["environment"]["typeFunctions"][0]["arguments"] = json!([shape]);
+            value["environment"]["cel"]["typeFunctions"][0]["arguments"] = json!([shape]);
         },
     ];
     for (index, mutate) in mutations.iter().enumerate() {
@@ -284,7 +419,7 @@ fn type_function_metadata_validation_and_no_inference() {
         );
     }
     let mut value = baseline;
-    value["environment"]["typeFunctions"]
+    value["environment"]["cel"]["typeFunctions"]
         .as_array_mut()
         .unwrap()
         .retain(|signature| signature["name"] != "Handle");
@@ -406,18 +541,18 @@ fn runtime_export_and_import_preserve_host_contracts() {
     );
     let environment = import_checking_metadata(&text, &identity()).unwrap();
     assert_eq!(
-        environment.resolve_type("Widget"),
-        environment.resolve_type("WidgetAlias")
+        environment.cel().resolve_type("Widget"),
+        environment.cel().resolve_type("WidgetAlias")
     );
     assert_ne!(
-        environment.resolve_type("Widget"),
-        environment.resolve_type("Other")
+        environment.cel().resolve_type("Widget"),
+        environment.cel().resolve_type("Other")
     );
-    let Some(cel_parser::Ty::Registered(widget)) = environment.resolve_type("Widget") else {
+    let Some(cel_parser::Ty::Registered(widget)) = environment.cel().resolve_type("Widget") else {
         panic!("import must preserve a genuinely nominal widget");
     };
     assert_eq!(widget.type_id(), None);
-    assert!(!environment.description().functions.is_empty());
+    assert!(!environment.cel().description().functions.is_empty());
     for &(source, accepted) in CONTRACT_CASES {
         let sheet = AdamAstParser::new().parse_str(source).unwrap();
         let report =
@@ -578,14 +713,14 @@ fn metadata_description_validation_is_strict_and_actionable() {
     let baseline: Value = serde_json::from_str(&text).unwrap();
     let cases: &[(&str, ArtifactMutation)] = &[
         ("nominal identity", |v| {
-            let duplicate = v["environment"]["types"][0].clone();
-            v["environment"]["types"]
+            let duplicate = v["environment"]["cel"]["types"][0].clone();
+            v["environment"]["cel"]["types"]
                 .as_array_mut()
                 .unwrap()
                 .push(duplicate);
         }),
         ("alias", |v| {
-            let leaf = v["environment"]["types"]
+            let leaf = v["environment"]["cel"]["types"]
                 .as_array_mut()
                 .unwrap()
                 .iter_mut()
@@ -600,18 +735,19 @@ fn metadata_description_validation_is_strict_and_actionable() {
             leaf["aliases"] = json!(["Handle(i32,)"]);
         }),
         ("shape leaf", |v| {
-            v["environment"]["operations"][0]["result"] = json!({"kind":"leaf","id":4294967295u32})
+            v["environment"]["cel"]["operations"][0]["result"] =
+                json!({"kind":"leaf","id":4294967295u32})
         }),
         ("signature", |v| {
-            let mut duplicate = v["environment"]["operations"][0].clone();
+            let mut duplicate = v["environment"]["cel"]["operations"][0].clone();
             duplicate["result"] = json!({"kind":"tuple", "elements":[]});
-            v["environment"]["operations"]
+            v["environment"]["cel"]["operations"]
                 .as_array_mut()
                 .unwrap()
                 .push(duplicate);
         }),
         ("primitive capabilities", |v| {
-            let i32 = v["environment"]["types"]
+            let i32 = v["environment"]["cel"]["types"]
                 .as_array_mut()
                 .unwrap()
                 .iter_mut()
@@ -620,7 +756,7 @@ fn metadata_description_validation_is_strict_and_actionable() {
             i32["capabilities"]["comparable"] = json!(false);
         }),
         ("range capability", |v| {
-            let range = v["environment"]["types"]
+            let range = v["environment"]["cel"]["types"]
                 .as_array_mut()
                 .unwrap()
                 .iter_mut()
@@ -635,46 +771,46 @@ fn metadata_description_validation_is_strict_and_actionable() {
             range["range_element"] = Value::Null;
         }),
         ("function identity", |v| {
-            v["environment"]["functions"][0]["marker"] = json!(4294967295u32)
+            v["environment"]["cel"]["functions"][0]["marker"] = json!(4294967295u32)
         }),
         ("record identity", |v| {
-            v["environment"]["records"][0]["ty"] = json!(4294967295u32)
+            v["environment"]["cel"]["records"][0]["ty"] = json!(4294967295u32)
         }),
         ("range element", |v| {
-            v["environment"]["types"][0]["range_element"] = json!(4294967295u32)
+            v["environment"]["cel"]["types"][0]["range_element"] = json!(4294967295u32)
         }),
         ("builtin", |v| {
-            v["environment"]["builtin_contract"] = json!(2)
+            v["environment"]["cel"]["builtin_contract"] = json!(2)
         }),
         ("unknown field", |v| {
-            v["environment"]["executable"] = json!(true)
+            v["environment"]["cel"]["executable"] = json!(true)
         }),
         ("unknown field", |v| {
-            v["environment"]["types"][0]["TypeId"] = json!("not allowed")
+            v["environment"]["cel"]["types"][0]["TypeId"] = json!("not allowed")
         }),
         ("unknown field", |v| {
-            v["environment"]["types"][0]["capabilities"]["emit"] = json!(true)
+            v["environment"]["cel"]["types"][0]["capabilities"]["emit"] = json!(true)
         }),
         ("unknown variant", |v| {
-            v["environment"]["operations"][0]["result"] = json!({"kind":"any"})
+            v["environment"]["cel"]["operations"][0]["result"] = json!({"kind":"any"})
         }),
         ("unknown field", |v| {
-            v["environment"]["operations"][0]["result"]["pointer"] = json!(0)
+            v["environment"]["cel"]["operations"][0]["result"]["pointer"] = json!(0)
         }),
         ("missing field", |v| {
-            v["environment"]["types"][0]
+            v["environment"]["cel"]["types"][0]
                 .as_object_mut()
                 .unwrap()
                 .remove("primitive");
         }),
         ("missing field", |v| {
-            v["environment"]["types"][0]
+            v["environment"]["cel"]["types"][0]
                 .as_object_mut()
                 .unwrap()
                 .remove("range_element");
         }),
         ("missing field", |v| {
-            v["environment"]["types"][0]["capabilities"]
+            v["environment"]["cel"]["types"][0]["capabilities"]
                 .as_object_mut()
                 .unwrap()
                 .remove("default_available");
@@ -698,17 +834,18 @@ fn nominal_recursion_is_valid_and_structural_nesting_is_bounded() {
     let host = application_environment();
     let text = export_checking_metadata(&host.types, &host.lookup, &identity()).unwrap();
     let mut value: Value = serde_json::from_str(&text).unwrap();
-    let id = value["environment"]["records"][0]["ty"].clone();
-    value["environment"]["records"][0]["fields"] = json!([["next", {"kind":"leaf", "id":id}]]);
+    let id = value["environment"]["cel"]["records"][0]["ty"].clone();
+    value["environment"]["cel"]["records"][0]["fields"] =
+        json!([["next", {"kind":"leaf", "id":id}]]);
     assert!(import_checking_metadata(&value.to_string(), &identity()).is_ok());
     let mut shape = json!({"kind":"leaf", "id":id});
-    for _ in 0..57 {
+    for _ in 0..56 {
         shape = json!({"kind":"array", "element":shape});
     }
-    value["environment"]["records"][0]["fields"][0][1] = shape.clone();
+    value["environment"]["cel"]["records"][0]["fields"][0][1] = shape.clone();
     assert!(import_checking_metadata(&value.to_string(), &identity()).is_ok());
     shape = json!({"kind":"array", "element":shape});
-    value["environment"]["records"][0]["fields"][0][1] = shape;
+    value["environment"]["cel"]["records"][0]["fields"][0][1] = shape;
     let error = import_checking_metadata(&value.to_string(), &identity())
         .err()
         .unwrap()

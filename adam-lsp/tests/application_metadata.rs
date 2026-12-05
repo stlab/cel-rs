@@ -126,6 +126,103 @@ impl Session {
     }
 }
 
+/// Matches library storage membership for whole snapshots, loose sources, and missing metadata.
+#[test]
+fn adam_storage_membership_reaches_lsp_sources_and_modules() {
+    use adam_lang::{AdamAstParser, TypeRegistry, check_sheet_with_environment};
+    use cel_parser::OpLookup;
+    for (registered, authoritative) in [(false, true), (true, true), (false, false)] {
+        let mut types = TypeRegistry::new();
+        types.register::<i32>("Integer").unwrap();
+        if registered {
+            types
+                .register_no_default::<std::ops::Range<i32>>("Range(i32)")
+                .unwrap();
+        }
+        let identity = EnvironmentIdentity {
+            application: "lsp-storage".into(),
+            revision: "1".into(),
+        };
+        let text = export_checking_metadata(&types, &OpLookup::new(), &identity).unwrap();
+        let environment = import_checking_metadata(&text, &identity).unwrap();
+        let cases = [
+            "sheet app { cell r = 0..10; }",
+            "sheet app { cell r: [Range(i32)] = []: [Range(i32)]; }",
+            "sheet app { cell n = 1 filter 0..=10; }",
+            "sheet app { cell n = (|r: RangeInclusive(Integer)| 1)(0..=10); }",
+            "sheet app { cell r: (Missing, Range(i32), bool) = (0, 0..10, 1); }",
+        ];
+        let records: Vec<_> = cases.iter().enumerate().map(|(i, source)| {
+            json!({"path":format!("module{i}"),"uri":format!("file:///module{i}.adm2"),"text":source})
+        }).collect();
+        let snapshot = if authoritative {
+            json!({"uri":"file:///environment.json", "text":text,
+                "expected":{"application":identity.application,"revision":identity.revision}})
+        } else {
+            Value::Null
+        };
+        let session =
+            Session::new(json!({"checkingEnvironment":snapshot, "moduleSources":records}));
+        for (i, source) in cases.iter().enumerate() {
+            session.open(&format!("file:///loose{i}.adm2"), source);
+        }
+        let publications = session.publications();
+        for (i, source) in cases.iter().enumerate() {
+            let ast = AdamAstParser::new().parse_str(source).unwrap();
+            let library =
+                check_sheet_with_environment(&ast, &environment, MetadataAvailability::Complete);
+            for kind in ["module", "loose"] {
+                let uri = format!("file:///{kind}{i}.adm2");
+                let diagnostics = &publications[&uri].diagnostics;
+                let storage = diagnostics
+                    .iter()
+                    .find(|d| d.message.contains("unregistered Adam cell storage"));
+                if i < 2 || i == 4 {
+                    if authoritative && registered {
+                        assert!(storage.is_none(), "{uri}: {diagnostics:?}");
+                    } else {
+                        assert_eq!(
+                            storage.unwrap().severity,
+                            Some(if authoritative {
+                                lsp_types::DiagnosticSeverity::ERROR
+                            } else {
+                                lsp_types::DiagnosticSeverity::WARNING
+                            })
+                        );
+                    }
+                }
+                if authoritative {
+                    let errors = diagnostics
+                        .iter()
+                        .filter(|d| {
+                            d.severity == Some(lsp_types::DiagnosticSeverity::ERROR)
+                                && !d.message.contains("incomplete")
+                        })
+                        .count();
+                    assert_eq!(errors, library.diagnostics.len(), "{uri}: {diagnostics:?}");
+                } else {
+                    if i != 2 {
+                        assert!(
+                            diagnostics.iter().any(|d| d.message.contains("incomplete")),
+                            "{uri}: {diagnostics:?}"
+                        );
+                    }
+                    if i == 4 {
+                        assert!(
+                            diagnostics
+                                .iter()
+                                .any(|d| d.severity == Some(lsp_types::DiagnosticSeverity::ERROR)
+                                    && d.message.contains("type mismatch")),
+                            "{uri}: {diagnostics:?}"
+                        );
+                    }
+                }
+            }
+        }
+        session.finish();
+    }
+}
+
 /// Publishes known annotation sibling errors independently of missing metadata.
 #[test]
 fn task7_partial_annotations_reach_lsp_diagnostics() {

@@ -579,23 +579,23 @@ and registration call sites that use concrete generic names.
   The existing structural array/tuple/`Fn` forms remain language intrinsics;
   named registered functions return nominal result identities.
 
-- [ ] **Step 1: Reproduce the alias mismatch.** Add
+- [x] **Step 1: Reproduce the alias mismatch.** Add
   `type_function_alias_runtime_checking_import_parity` using existing APIs:
   register `i32` as `Integer`; compile and construct
   `sheet s { cell n = (|r: RangeInclusive(Integer)| 1)(0..=1); }`.
   Assert success in `ModuleCompiler`, `AdamParser`, projected checking and
   exported/imported checking. Use canonical `i32` spelling as a positive control.
-- [ ] **Step 2: Run the RED fixture.** Run `cargo test -p adam-lang --test
+- [x] **Step 2: Run the RED fixture.** Run `cargo test -p adam-lang --test
   nonexecuting_checking type_function_alias_runtime_checking_import_parity`.
   Require the runtime-success assertion to fail before production edits;
   a fixture/link error is not the parity reproduction.
-- [ ] **Step 3: Implement the interfaces.** Use borrowed name/slice lookups and
+- [x] **Step 3: Implement the interfaces.** Use borrowed name/slice lookups and
   standard maps for finite overload sets. Declare built-in constructor
   signatures from their concrete argument/result descriptors once, shared
   with runtime lookup and checking projection. Remove argument-name matching
   and parsing display names to infer applications. Register custom applications
   explicitly; migrate directly dependent fixtures/guides.
-- [ ] **Step 4: Add contract tests.** In `checking_environment.rs` and the
+- [x] **Step 4: Add contract tests.** In `checking_environment.rs` and the
   type-function module, add `type_function_identity_and_overload_contract`:
   aliases select the same result; distinct nominal and nested shape arguments
   remain distinct; zero/multiple operands and nested applications work for
@@ -603,17 +603,17 @@ and registration call sites that use concrete generic names.
   registrations are idempotent and different results for one key are errors.
   Count host emitter/resolver callbacks and assert zero during projection,
   export/import, and checking.
-- [ ] **Step 5: Serialize explicit signatures.** Remap their references during
+- [x] **Step 5: Serialize explicit signatures.** Remap their references during
   canonicalization and validate all references, shapes, names, duplicates,
   and limits. Add required `typeFunctions` wire data and advance schema/checker
   contracts to the exact values above. Test reversed registration order,
   malformed references/conflicts, older-version rejection, and imported alias
   parity in `checking_metadata.rs`. Never infer missing signatures on import.
-- [ ] **Step 6: Verify GREEN and regressions.** Rerun the RED command, then
+- [x] **Step 6: Verify GREEN and regressions.** Rerun the RED command, then
   `cargo test -p cel-parser -p adam-lang -p adam-lsp` and
   `cargo clippy -p cel-parser -p adam-lang -p adam-lsp --all-targets -- -D warnings`.
   Inspect actual counts/warnings; run strict changed-library docs.
-- [ ] **Step 7: Commit and review.** Format, inspect scoped changes, commit
+- [x] **Step 7: Commit and review.** Format, inspect scoped changes, commit
   with the required trailer, and obtain a fresh scoped spec/quality review.
   Fix in-scope findings before Task 10. Do not push this intermediate snapshot.
 
@@ -652,6 +652,9 @@ version 2 catalog descriptions; existing CEL `HostTypeBinding`.
   `environment.cel()`. Native bindings refer to that inner CEL catalog.
 - Version 2's wire `environment` contains the CEL description plus required
   `cellTypes` references; it never includes runtime bindings or executable code.
+  Encode it as `{ cel: <CEL description>, cellTypes: <sorted leaf IDs> }`;
+  both fields are required. The constructor sorts valid IDs and rejects
+  duplicates or unknown references.
   Task 9's intermediate version 2 artifact is not a published compatibility target.
 
 - [ ] **Step 1: Reproduce storage acceptance.** Add
