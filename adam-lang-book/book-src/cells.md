@@ -100,8 +100,14 @@ Concrete registered leaves retain the ordinary Rust `read::<T>` / `write` APIs.
 Arrays and tuples compose recursively: `[(i32, [f64])]` is an array of pairs whose second
 field is another array. An array defaults to empty without requiring an element default;
 a tuple defaults each child recursively. A missing leaf default names that leaf.
-Register a generic foreign leaf under its full source name, such as `RangeInclusive(i32)`;
-containing array and tuple shapes need no additional registration.
+Register a generic foreign leaf for cell storage with `TypeRegistry::register` or
+`register_no_default`. Declare each supported source application separately with
+`register_type_function`, using resolved argument descriptors and a concrete result
+descriptor. Containing array and tuple shapes need no additional registration.
+Built-in range applications already have these signatures; storing a range in a cell
+still requires Adam leaf registration. Argument aliases select the same signature:
+after `register::<i32>("Integer")`, `RangeInclusive(Integer)` and
+`RangeInclusive(i32)` resolve to the same nominal type.
 
 `Fn((A, B), R)` describes a callable with two parameters; `(A,)` and `()` describe one
 and zero parameters. A callable has no default and requires an initializer. Every Adam

@@ -556,7 +556,8 @@ and registration call sites that use concrete generic names.
   -> impl Iterator<Item = &TypeFunctionSignature>`.
 - `TypeFunctionSignature` retains `name: String`,
   `arguments: Vec<TypeIdentity>`, and `result: TypeId`; the registry retains
-  the concrete result descriptor separately for executable binding.
+  concrete argument and result descriptors separately for executable binding
+  and callback-free checking projection.
   `TypeFunctionError` explicitly reports invalid/conflicting registration.
 - `TypeRegistry::register_type_function(&mut self, name: &str,
   arguments: &[ResolvedType], result: ResolvedLeafType)
@@ -565,6 +566,10 @@ and registration call sites that use concrete generic names.
 - `CheckingBuilder::register_type_function(&mut self, name: &str,
   arguments: &[ResolvedType], result: &ResolvedLeafType)
   -> Result<(), MetadataError>`.
+- `CheckingBuilder::register_type_functions(&mut self,
+  functions: &TypeFunctionRegistry) -> Result<(), MetadataError>` projects
+  those retained descriptors without reconstructing them from names or invoking
+  a resolver.
 - `TypeFunctionDescription { name: String, arguments: Vec<CheckingType>,
   result: CheckingType }` and
   `CheckingDescription::type_functions: Vec<TypeFunctionDescription>`.

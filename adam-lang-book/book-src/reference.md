@@ -194,6 +194,18 @@ This entry point treats the metadata as complete: missing types, values, and
 operations produce definite diagnostics. Known custom annotations and results
 retain their nominal identities and do not unify with unrelated types.
 
+Declare finite nominal type applications with `TypeRegistry::register_type_function`.
+Each overload selects a result by constructor name and ordered, recursive argument
+identities, not diagnostic names. Aliases select the same overload; unregistered
+applications and wrong arities are errors. Type-function registration does not
+grant Adam cell-storage eligibility.
+
+Export the whole checking environment with `export_checking_metadata` after host
+registration. The artifact requires `schemaVersion: 2`,
+`checkerContract: "cel-adam-checking/2"`, and explicit `typeFunctions` signatures.
+Import rejects older artifacts rather than inferring signatures from type names.
+Regenerate the artifact and update its application revision when registrations change.
+
 For integrations with partial metadata, use `check_sheet_with_environment` with
 `MetadataAvailability::Unavailable`. Known semantic errors remain in the report's
 `diagnostics`; missing application facts produce `incomplete` findings.

@@ -13,6 +13,178 @@ use cel_parser::{OpLookup, checking::MetadataAvailability};
 /// Corrupts one wire fact for boundary-validation testing.
 type ArtifactMutation = fn(&mut serde_json::Value);
 
+/// Canonicalizes explicit signatures and preserves nested identity across strict import.
+#[test]
+fn type_function_alias_metadata_identity_and_order() {
+    use cel_parser::{ResolvedLeafType, ResolvedType};
+    let mut exports = Vec::new();
+    for reverse in [false, true] {
+        let mut host = application_environment();
+        host.types.register::<i32>("Integer");
+        let integer = ResolvedType::from(ResolvedLeafType::leaf::<i32>("Integer").unwrap());
+        let argument = ResolvedType::Tuple {
+            elements: vec![
+                ResolvedType::Array {
+                    element: Box::new(integer.clone()),
+                },
+                ResolvedType::Callable {
+                    parameters: vec![integer.clone()],
+                    result: Box::new(integer.clone()),
+                },
+            ],
+        };
+        let result = ResolvedLeafType::leaf::<application_environment::Widget>("Widget").unwrap();
+        let signatures = [vec![], vec![argument], vec![integer.clone(), integer]];
+        for index in if reverse { [2, 1, 0] } else { [0, 1, 2] } {
+            host.types
+                .register_type_function("Select", &signatures[index], result.clone())
+                .unwrap();
+        }
+        let text = export_checking_metadata(&host.types, &host.lookup, &identity()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["schemaVersion"], 2);
+        assert_eq!(value["checkerContract"], "cel-adam-checking/2");
+        assert!(value["environment"]["typeFunctions"].is_array());
+        let imported = import_checking_metadata(&text, &identity()).unwrap();
+        let projected = adam_lang::checking_environment(&host.types, &host.lookup).unwrap();
+        for environment in [&projected, &imported] {
+            for source in [
+                "sheet s { cell n = (|r: RangeInclusive(Integer)| 1)(0..=1); }",
+                "sheet s { cell xs: [Select]; }",
+                "sheet s { cell xs: [Select(([Integer], Fn((i32,), Integer)))]; }",
+                "sheet s { cell xs: [Select(i32, Integer)]; }",
+                "sheet s { cell xs: [Handle(Integer)]; }",
+            ] {
+                let sheet = AdamAstParser::new().parse_str(source).unwrap();
+                let report = check_sheet_with_environment(
+                    &sheet,
+                    environment,
+                    MetadataAvailability::Complete,
+                );
+                assert!(
+                    report.diagnostics.is_empty(),
+                    "{source}: {:?}",
+                    report.diagnostics
+                );
+                assert!(report.incomplete.is_empty());
+            }
+        }
+        assert_eq!(host.callback_count(), 0);
+        exports.push(text);
+    }
+    assert_eq!(exports[0], exports[1]);
+}
+
+/// Rejects missing or malformed explicit signatures instead of inferring applications.
+#[test]
+fn type_function_metadata_validation_and_no_inference() {
+    use serde_json::{Value, json};
+    let host = application_environment();
+    let text = export_checking_metadata(&host.types, &host.lookup, &identity()).unwrap();
+    let baseline: Value = serde_json::from_str(&text).unwrap();
+    let mutations: &[ArtifactMutation] = &[
+        |value| {
+            let signatures = value["environment"]["typeFunctions"]
+                .as_array_mut()
+                .unwrap();
+            signatures.retain(|signature| signature["name"] != "RangeInclusive");
+        },
+        |value| {
+            let result = value["environment"]["types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|ty| ty["primitive"] == "bool")
+                .unwrap()["id"]
+                .clone();
+            let signature = value["environment"]["typeFunctions"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|signature| signature["name"] == "RangeInclusive")
+                .unwrap();
+            signature["result"] = json!({"kind":"leaf", "id":result});
+        },
+        |value| {
+            value["environment"]
+                .as_object_mut()
+                .unwrap()
+                .remove("typeFunctions");
+        },
+        |value| {
+            value["environment"]["typeFunctions"][0]["name"] = json!("Fn");
+        },
+        |value| {
+            value["environment"]["typeFunctions"][0]["name"] = json!("A".repeat(4097));
+        },
+        |value| {
+            value["environment"]["typeFunctions"][0]["name"] = json!("Apply(i32)");
+        },
+        |value| {
+            value["environment"]["typeFunctions"][0]["arguments"] =
+                json!([{"kind":"leaf", "id":4294967295u32}]);
+        },
+        |value| {
+            value["environment"]["typeFunctions"][0]["result"] =
+                json!({"kind":"leaf", "id":4294967295u32});
+        },
+        |value| {
+            value["environment"]["typeFunctions"][0]["result"] =
+                json!({"kind":"tuple", "elements":[]});
+        },
+        |value| {
+            let signature = value["environment"]["typeFunctions"][0].clone();
+            value["environment"]["typeFunctions"]
+                .as_array_mut()
+                .unwrap()
+                .push(signature);
+        },
+        |value| {
+            let mut signature = value["environment"]["typeFunctions"][0].clone();
+            let result = value["environment"]["types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|ty| ty["primitive"] == "bool")
+                .unwrap()["id"]
+                .clone();
+            signature["result"] = json!({"kind":"leaf", "id":result});
+            value["environment"]["typeFunctions"]
+                .as_array_mut()
+                .unwrap()
+                .push(signature);
+        },
+        |value| {
+            let mut shape = json!({"kind":"tuple", "elements":[]});
+            for _ in 0..64 {
+                shape = json!({"kind":"array", "element":shape});
+            }
+            value["environment"]["typeFunctions"][0]["arguments"] = json!([shape]);
+        },
+    ];
+    for (index, mutate) in mutations.iter().enumerate() {
+        let mut value = baseline.clone();
+        mutate(&mut value);
+        assert!(
+            import_checking_metadata(&value.to_string(), &identity()).is_err(),
+            "mutation {index}"
+        );
+    }
+    let mut value = baseline;
+    value["environment"]["typeFunctions"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|signature| signature["name"] != "Handle");
+    let imported = import_checking_metadata(&value.to_string(), &identity()).unwrap();
+    let sheet = AdamAstParser::new()
+        .parse_str("sheet s { cell xs: [Handle(i32)]; }")
+        .unwrap();
+    let report = check_sheet_with_environment(&sheet, &imported, MetadataAvailability::Complete);
+    assert!(!report.diagnostics.is_empty());
+    assert!(report.incomplete.is_empty());
+    assert_eq!(host.callback_count(), 0);
+}
+
 /// Keeps known declaration and consumer errors after importing partial annotations.
 #[test]
 fn task7_partial_annotations_survive_metadata_import() {
@@ -178,13 +350,13 @@ fn metadata_validation_rejects_unusable_artifacts() {
     let text = export_checking_metadata(&host.types, &host.lookup, &identity()).unwrap();
     for (old, new, category) in [
         (
-            "\"schemaVersion\": 1",
             "\"schemaVersion\": 2",
+            "\"schemaVersion\": 1",
             "schemaVersion",
         ),
         (
-            "cel-adam-checking/1",
             "cel-adam-checking/2",
+            "cel-adam-checking/1",
             "checkerContract",
         ),
         ("example.application", "", "application"),
@@ -454,8 +626,8 @@ fn metadata_envelope_and_resource_limits_are_enforced() {
     }
     for invalid in [
         text.replacen(
-            "\"schemaVersion\": 1",
-            "\"schemaVersion\": 1, \"schemaVersion\": 1",
+            "\"schemaVersion\": 2",
+            "\"schemaVersion\": 2, \"schemaVersion\": 2",
             1,
         ),
         format!("{text} null"),

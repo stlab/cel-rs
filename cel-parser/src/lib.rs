@@ -356,6 +356,7 @@ pub mod parser_context;
 pub mod trivia;
 pub mod ty;
 pub mod type_expr;
+pub mod type_functions;
 
 pub use ast::{AstContext, ClosureParam, Expr, ExprSpan, Literal, LogicalOp, RecordInit};
 pub use error::{
@@ -371,7 +372,7 @@ pub use proc_macro2::LineColumn;
 pub use trivia::Comment;
 pub use ty::Ty;
 pub use type_expr::{
-    ResolvedArrayType, ResolvedLeafType, ResolvedType, TypeExpr, TypeResolver,
+    ResolvedArrayType, ResolvedLeafType, ResolvedType, TypeExpr, TypeIdentity, TypeResolver,
     builtin_type_resolver, resolve_builtin_named_type,
 };
 

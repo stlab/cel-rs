@@ -25,6 +25,9 @@
 //! Imports replace, rather than extend, bundled library environments. Artifacts
 //! contain catalog-local IDs, never native bindings, callbacks, or runtime type
 //! descriptors. Nominal record recursion is valid; structural shapes are trees.
+//! Artifacts require schema version 2, checker contract `cel-adam-checking/2`,
+//! and explicit `typeFunctions` signatures. Regenerate older artifacts; import
+//! never infers applications by parsing diagnostic names.
 
 use crate::{TypeRegistry, checking_environment};
 use cel_parser::{
@@ -32,14 +35,15 @@ use cel_parser::{
     checking::{
         Capabilities, CheckingDescription, CheckingEnvironment, CheckingType, FunctionDescription,
         MetadataError, OperationDescription, RecordDescription, TypeDescription,
+        TypeFunctionDescription,
     },
 };
 use serde::{Deserialize, Serialize};
 
 /// The supported whole-environment schema version.
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 /// The compatible CEL and Adam static-checking contract.
-const CHECKER_CONTRACT: &str = "cel-adam-checking/1";
+const CHECKER_CONTRACT: &str = "cel-adam-checking/2";
 /// The maximum UTF-8 artifact size, in bytes.
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 /// The maximum JSON container nesting, including the envelope.
@@ -113,9 +117,8 @@ pub fn export_checking_metadata(
 /// application identities/revisions, and invalid shared checking descriptions.
 /// No environment is published on failure.
 ///
-/// - Complexity: Expected O(n log n + n · d) time and O(n) space for combined
-///   artifact/expected-identity size n and concrete-alias nesting depth d,
-///   including shared validation.
+/// - Complexity: Expected O(n) time and space for combined
+///   artifact/expected-identity size n, including shared validation.
 ///
 /// # Examples
 /// See the [module example](self).
@@ -262,6 +265,17 @@ struct WireEnvironment {
     operations: Vec<WireOperation>,
     records: Vec<WireRecord>,
     functions: Vec<WireFunction>,
+    #[serde(rename = "typeFunctions")]
+    type_functions: Vec<WireTypeFunction>,
+}
+
+/// Encodes an explicit nominal type application with complete argument shapes.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireTypeFunction {
+    name: String,
+    arguments: Vec<WireShape>,
+    result: WireShape,
 }
 
 /// Encodes one nominal identity and its shared capabilities.
@@ -438,6 +452,15 @@ impl From<&CheckingDescription> for WireEnvironment {
                     marker: function.marker,
                 })
                 .collect(),
+            type_functions: description
+                .type_functions
+                .iter()
+                .map(|signature| WireTypeFunction {
+                    name: signature.name.clone(),
+                    arguments: signature.arguments.iter().map(WireShape::from).collect(),
+                    result: WireShape::from(&signature.result),
+                })
+                .collect(),
         }
     }
 }
@@ -498,6 +521,19 @@ impl From<WireEnvironment> for CheckingDescription {
                 .map(|function| FunctionDescription {
                     name: function.name,
                     marker: function.marker,
+                })
+                .collect(),
+            type_functions: wire
+                .type_functions
+                .into_iter()
+                .map(|signature| TypeFunctionDescription {
+                    name: signature.name,
+                    arguments: signature
+                        .arguments
+                        .into_iter()
+                        .map(CheckingType::from)
+                        .collect(),
+                    result: signature.result.into(),
                 })
                 .collect(),
         }

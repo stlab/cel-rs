@@ -1490,34 +1490,26 @@ builtin_scalars! {
     "String" => String,
 }
 
-/// Declares the built-in *generic* (parameterized) type table: one entry per
-/// `(generic constructor name, argument type name)` pair, in the same
-/// `BuiltinScalarType` shape [`builtin_scalar_type`] returns for plain names. Covers exactly
-/// the numeric type set each range operator (`..`, `..=`, etc. — see `RANGE_SIGNATURES` and
-/// its siblings above) already supports.
+/// Declares concrete argument/result descriptors for the builtin range constructors.
 macro_rules! builtin_generic_types {
     ($($generic:literal => { $($arg_name:literal => $ty:ty),* $(,)? }),* $(,)?) => {
-        /// Resolves a one-argument built-in generic type (e.g. `Range(u8)`) to its full
-        /// descriptor, given the generic constructor's name and its already-resolved argument
-        /// type's name (e.g. `"u8"`). Returns `None` if `generic_name`/`arg_type_name` names no
-        /// recognized combination.
-        ///
-        /// - Complexity: O(1).
-        pub(crate) fn builtin_generic_type(
-            generic_name: &str,
-            arg_type_name: &str,
-        ) -> Option<BuiltinScalarType> {
-            match generic_name {
-                $($generic => match arg_type_name {
-                    $($arg_name => Some(BuiltinScalarType {
-                        type_name: concat!($generic, "(", $arg_name, ")"),
-                        value_type: complete_builtin_leaf::<$ty>,
-                    }),)*
-                    _ => None,
-                },)*
-                _ => None,
-            }
+        /// Builds the finite builtin type-function set from concrete descriptors.
+        pub(crate) fn builtin_type_functions() -> crate::type_functions::TypeFunctionRegistry {
+            let mut functions = crate::type_functions::TypeFunctionRegistry::new();
+            $($(
+                let argument = builtin_scalar_type($arg_name).expect("builtin argument");
+                let argument = crate::ResolvedType::from(crate::ResolvedLeafType::new(
+                    $arg_name, (argument.value_type)()));
+                functions.register($generic, &[argument], crate::ResolvedLeafType::new(
+                    concat!($generic, "(", $arg_name, ")"), complete_builtin_leaf::<$ty>()))
+                    .expect("builtin type function");
+            )*)*
+            functions.register("RangeFull", &[], crate::ResolvedLeafType::new(
+                "RangeFull", complete_builtin_leaf::<std::ops::RangeFull>()))
+                .expect("builtin zero-argument type function");
+            functions
         }
+
     };
 }
 
@@ -1567,20 +1559,6 @@ builtin_generic_types! {
         "i128" => std::ops::RangeToInclusive<i128>, "isize" => std::ops::RangeToInclusive<isize>,
         "f32" => std::ops::RangeToInclusive<f32>, "f64" => std::ops::RangeToInclusive<f64>,
     },
-}
-
-/// Resolves a zero-argument built-in generic type (currently only `RangeFull`) to its full
-/// descriptor.
-///
-/// - Complexity: O(1).
-pub(crate) fn builtin_generic_type_0(name: &str) -> Option<BuiltinScalarType> {
-    match name {
-        "RangeFull" => Some(BuiltinScalarType {
-            type_name: "RangeFull",
-            value_type: complete_builtin_leaf::<std::ops::RangeFull>,
-        }),
-        _ => None,
-    }
 }
 
 /// Built-in operation scope.
@@ -3146,9 +3124,10 @@ mod tests {
                     ("RangeTo", TypeId::of::<std::ops::RangeTo<$ty>>(), std::mem::size_of::<std::ops::RangeTo<$ty>>(), std::mem::align_of::<std::ops::RangeTo<$ty>>()),
                     ("RangeToInclusive", TypeId::of::<std::ops::RangeToInclusive<$ty>>(), std::mem::size_of::<std::ops::RangeToInclusive<$ty>>(), std::mem::align_of::<std::ops::RangeToInclusive<$ty>>()),
                 ] {
-                    let resolved = builtin_generic_type(generic, stringify!($ty)).unwrap();
-                    let descriptor = (resolved.value_type)();
-                    assert_eq!(resolved.type_name, format!("{generic}({})", stringify!($ty)));
+                    let argument = crate::ResolvedLeafType::leaf::<$ty>("Alias").unwrap().into();
+                    let resolved = crate::resolve_builtin_named_type(generic, &[argument]).unwrap();
+                    let descriptor = resolved.element_type();
+                    assert_eq!(resolved.type_name(), format!("{generic}({})", stringify!($ty)));
                     assert_eq!(descriptor.type_id(), identity);
                     assert_eq!(descriptor.size(), size);
                     assert_eq!(descriptor.align(), align);
@@ -3162,41 +3141,54 @@ mod tests {
 
     #[test]
     fn builtin_generic_type_range_inclusive_f64_matches_std_any_type_id() {
-        let resolved = builtin_generic_type("RangeInclusive", "f64").unwrap();
+        let argument = crate::ResolvedLeafType::leaf::<f64>("Alias")
+            .unwrap()
+            .into();
+        let resolved = crate::resolve_builtin_named_type("RangeInclusive", &[argument]).unwrap();
         assert_eq!(
-            (resolved.value_type)().type_id(),
+            resolved.type_id(),
             TypeId::of::<std::ops::RangeInclusive<f64>>()
         );
         assert_eq!(
-            (resolved.value_type)().size(),
+            resolved.element_type().size(),
             std::mem::size_of::<std::ops::RangeInclusive<f64>>()
         );
     }
 
     #[test]
     fn builtin_generic_type_is_none_for_unknown_generic_or_argument() {
-        assert!(builtin_generic_type("NotAGeneric", "f64").is_none());
-        assert!(builtin_generic_type("Range", "not_a_type").is_none());
-        assert!(builtin_generic_type("Range", "bool").is_none());
-        assert!(builtin_generic_type("Range", "String").is_none());
+        let argument = crate::ResolvedLeafType::leaf::<f64>("Alias")
+            .unwrap()
+            .into();
+        assert!(crate::resolve_builtin_named_type("NotAGeneric", &[argument]).is_none());
+        for argument in [
+            crate::ResolvedLeafType::leaf::<bool>("i32").unwrap().into(),
+            crate::ResolvedLeafType::leaf::<String>("i32")
+                .unwrap()
+                .into(),
+            crate::ResolvedType::Tuple { elements: vec![] },
+        ] {
+            assert!(crate::resolve_builtin_named_type("Range", &[argument]).is_none());
+        }
     }
 
     #[test]
     fn builtin_generic_type_0_resolves_range_full() {
-        let resolved = builtin_generic_type_0("RangeFull").unwrap();
-        assert_eq!(resolved.type_name, "RangeFull");
-        assert_eq!(
-            (resolved.value_type)().type_id(),
-            TypeId::of::<std::ops::RangeFull>()
-        );
-        assert!(builtin_generic_type_0("NotAGeneric").is_none());
+        let resolved = crate::resolve_builtin_named_type("RangeFull", &[]).unwrap();
+        assert_eq!(resolved.type_name(), "RangeFull");
+        assert_eq!(resolved.type_id(), TypeId::of::<std::ops::RangeFull>());
+        assert!(crate::resolve_builtin_named_type("NotAGeneric", &[]).is_none());
     }
 
     #[test]
     fn builtin_generic_type_push_arg_declares_a_readable_argument() {
-        let resolved = builtin_generic_type("RangeInclusive", "i32").unwrap();
+        let argument = crate::ResolvedLeafType::leaf::<i32>("Alias")
+            .unwrap()
+            .into();
+        let resolved = crate::resolve_builtin_named_type("RangeInclusive", &[argument]).unwrap();
         let mut segment = DynSegment::new::<()>();
-        (resolved.value_type)()
+        resolved
+            .element_type()
             .push_argument(&mut segment, 0)
             .unwrap();
         let value = 1i32..=5i32;

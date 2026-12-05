@@ -403,6 +403,11 @@ fn concrete_generic_aliases_preserve_argument_identity() {
             true,
         )
         .unwrap();
+    let integer = ResolvedLeafType::leaf::<i32>("Integer").unwrap();
+    let handle = ResolvedLeafType::leaf::<First>("Handle(Integer)").unwrap();
+    builder
+        .register_type_function("Handle", &[integer.clone().into()], &handle)
+        .unwrap();
     builder
         .register_type(
             "Handle(Integer)",
@@ -412,10 +417,32 @@ fn concrete_generic_aliases_preserve_argument_identity() {
         .unwrap();
     let wrapper = "Wrapper([Handle(Integer)], Fn((Integer,), Handle(Integer)))";
     builder
+        .register_type_function(
+            "Wrapper",
+            &[
+                cel_parser::ResolvedType::Array {
+                    element: Box::new(handle.clone().into()),
+                },
+                cel_parser::ResolvedType::Callable {
+                    parameters: vec![integer.into()],
+                    result: Box::new(handle.into()),
+                },
+            ],
+            &ResolvedLeafType::leaf::<Second>("Second").unwrap(),
+        )
+        .unwrap();
+    builder
         .register_type(
             wrapper,
             &ResolvedLeafType::leaf::<Second>("Second").unwrap(),
             false,
+        )
+        .unwrap();
+    builder
+        .register_type_function(
+            "Empty",
+            &[],
+            &ResolvedLeafType::leaf::<Second>("Second").unwrap(),
         )
         .unwrap();
     builder
@@ -448,6 +475,179 @@ fn concrete_generic_aliases_preserve_argument_identity() {
         Ty::Array(Box::new(env.resolve_type(wrapper).unwrap()))
     );
     assert!(check("[]: [Empty]", &env, &|_| None).diagnostics.is_empty());
+}
+
+/// Projects retained descriptors and preserves finite overload identity without callbacks.
+#[test]
+fn type_function_identity_and_overload_contract() {
+    use cel_parser::{ResolvedType, TypeResolver, type_functions::TypeFunctionRegistry};
+    let first = ResolvedLeafType::leaf::<First>("Same").unwrap();
+    let second = ResolvedLeafType::leaf::<Second>("Same").unwrap();
+    let integer = ResolvedType::from(ResolvedLeafType::leaf::<i32>("Integer").unwrap());
+    let array = ResolvedType::Array {
+        element: Box::new(integer.clone()),
+    };
+    let tuple = ResolvedType::Tuple {
+        elements: vec![array.clone(), integer.clone()],
+    };
+    let callable = ResolvedType::Callable {
+        parameters: vec![tuple.clone()],
+        result: Box::new(array.clone()),
+    };
+    let mut functions = TypeFunctionRegistry::new();
+    for (arguments, result) in [
+        (vec![], &first),
+        (vec![integer.clone()], &first),
+        (vec![array.clone()], &first),
+        (vec![tuple.clone()], &first),
+        (vec![callable.clone()], &second),
+        (vec![first.clone().into()], &second),
+        (vec![second.clone().into()], &first),
+        (vec![integer.clone(), array], &second),
+    ] {
+        functions
+            .register("Apply", &arguments, result.clone())
+            .unwrap();
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let runtime_functions = functions.clone();
+    let resolver = move |name: &str, arguments: &[ResolvedType]| {
+        count.fetch_add(1, Ordering::Relaxed);
+        runtime_functions.resolve(
+            name,
+            &arguments
+                .iter()
+                .map(ResolvedType::identity)
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert!(resolver.resolve_named_type("Apply", &[]).is_some());
+    calls.store(0, Ordering::Relaxed);
+    let mut lookup = OpLookup::new();
+    let count = calls.clone();
+    lookup
+        .register_operation(OperationSignature {
+            name: "host",
+            operands: vec![],
+            result: integer.clone(),
+            emit: Box::new(move |segment, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+                segment.op0(|| 1_i32);
+                Ok(())
+            }),
+        })
+        .unwrap();
+    let mut builder = CheckingBuilder::new();
+    builder
+        .register_type(
+            "Integer",
+            match &integer {
+                ResolvedType::Scalar(leaf) => leaf,
+                _ => unreachable!(),
+            },
+            false,
+        )
+        .unwrap();
+    builder.register_type("First", &first, false).unwrap();
+    builder.register_type("Second", &second, false).unwrap();
+    builder.register_type_functions(&functions).unwrap();
+    builder.register_type_functions(&functions).unwrap();
+    assert!(
+        builder
+            .register_type_function("Apply", &[integer], &second)
+            .is_err()
+    );
+    builder.register_lookup(&lookup).unwrap();
+    let environment = builder.finish().unwrap();
+    let imported =
+        CheckingEnvironment::from_description(environment.description().clone()).unwrap();
+    for environment in [&environment, &imported] {
+        for (source, accepted) in [
+            ("[]: [Apply()]", true),
+            ("[]: [Apply]", true),
+            ("[]: [Apply(Integer)]", true),
+            ("[]: [Apply(i32)]", true),
+            ("[]: [Apply([Integer])]", true),
+            ("[]: [Apply(([Integer], i32))]", true),
+            ("[]: [Apply(Fn((([i32], i32),), [Integer]))]", true),
+            ("[]: [Apply(Apply(i32))]", true),
+            ("[]: [Apply(i32, [i32])]", true),
+            ("[]: [Apply(First)]", true),
+            ("[]: [Apply(Second)]", true),
+            ("[]: [Apply(u32)]", false),
+            ("[]: [Apply([u32])]", false),
+            ("[]: [Apply(i32, i32)]", false),
+            ("[]: [Apply(i32, i32, i32)]", false),
+            ("[]: [Missing(i32)]", false),
+        ] {
+            let report = check(source, environment, &|_| None);
+            assert_eq!(
+                report.diagnostics.is_empty(),
+                accepted,
+                "{source}: {:?}",
+                report.diagnostics
+            );
+            assert!(report.incomplete.is_empty());
+        }
+        assert_ne!(
+            check("[]: [Apply(First)]", environment, &|_| None).value,
+            check("[]: [Apply(Second)]", environment, &|_| None).value,
+        );
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+/// Gives shared result identities deterministic names across signature insertion orders.
+#[test]
+fn type_function_projection_order_is_canonical() {
+    let mut descriptions = Vec::new();
+    for reverse in [false, true] {
+        let mut builder = CheckingBuilder::new();
+        let alpha = ResolvedLeafType::leaf::<First>("Alpha").unwrap();
+        let zeta = ResolvedLeafType::leaf::<First>("Zeta").unwrap();
+        let signatures = [("MakeAlpha", alpha), ("MakeZeta", zeta)];
+        for index in if reverse { [1, 0] } else { [0, 1] } {
+            let (name, result) = &signatures[index];
+            builder.register_type_function(name, &[], result).unwrap();
+        }
+        descriptions.push(builder.finish().unwrap().description().clone());
+    }
+    assert_eq!(descriptions[0], descriptions[1]);
+}
+
+/// Rejects invalid direct registrations before publishing incomplete type metadata.
+#[test]
+fn type_function_builder_rejects_invalid_descriptors() {
+    let mut builder = CheckingBuilder::new();
+    let valid = ResolvedLeafType::leaf::<i32>("Integer").unwrap();
+    let invalid = ResolvedLeafType::new(
+        "Owner",
+        cel_runtime::ValueType::leaf::<cel_runtime::OwnedValue>(),
+    );
+    assert!(
+        builder
+            .register_type_function("Apply", &[], &invalid)
+            .is_err()
+    );
+    assert!(
+        builder
+            .register_type_function("Apply", &[invalid.into()], &valid)
+            .is_err()
+    );
+    for name in ["", "Fn", "Apply(i32)", "two words"] {
+        assert!(builder.register_type_function(name, &[], &valid).is_err());
+    }
+    let mut description = builder.finish().unwrap().description().clone();
+    let mut shape = cel_parser::checking::CheckingType::Tuple(vec![]);
+    for _ in 0..129 {
+        shape = cel_parser::checking::CheckingType::Array(Box::new(shape));
+    }
+    description.type_functions[0].arguments = vec![shape];
+    let error = CheckingEnvironment::from_description(description)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("maximum depth 128"));
 }
 
 /// Import validates references, primitive invariants, uniqueness, and structural depth.

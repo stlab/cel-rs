@@ -191,32 +191,33 @@ impl<const N: usize> TypeResolver for [(&'static str, ResolvedLeafType); N] {
 pub(crate) struct BuiltinTypeResolver;
 
 impl TypeResolver for BuiltinTypeResolver {
-    /// Resolves zero- or one-argument builtin leaves and rejects unsupported shapes.
+    /// Resolves builtin scalars or declarative identity-based applications.
+    ///
+    /// - Complexity: Expected O(n) for argument shape and name size n.
     fn resolve_named_type(&self, name: &str, args: &[ResolvedType]) -> Option<ResolvedLeafType> {
-        let builtin = match args {
-            [] => op_table::builtin_scalar_type(name)
-                .or_else(|| op_table::builtin_generic_type_0(name)),
-            [ResolvedType::Scalar(arg_leaf)] => {
-                op_table::builtin_generic_type(name, arg_leaf.type_name())
-            }
-            _ => None,
-        }?;
-        Some(ResolvedLeafType::new(
-            builtin.type_name,
-            (builtin.value_type)(),
-        ))
+        if args.is_empty()
+            && let Some(builtin) = op_table::builtin_scalar_type(name)
+        {
+            return Some(ResolvedLeafType::new(
+                builtin.type_name,
+                (builtin.value_type)(),
+            ));
+        }
+        crate::type_functions::builtin_type_functions().resolve(
+            name,
+            &args.iter().map(ResolvedType::identity).collect::<Vec<_>>(),
+        )
     }
 }
 
-/// Returns `cel-parser`'s own built-in type resolver — every scalar name recognized by
-/// `builtin_scalar_type`, plus every built-in generic type recognized by `builtin_generic_type`
-/// (the `Range` family).
+/// Returns the builtin scalar and finite range type-function resolver.
 ///
 /// A host embedding `cel-parser` with its own [`TypeResolver`] (one that also knows
 /// host-specific custom types) can delegate any name it doesn't itself recognize to this
 /// resolver, so built-in types stay visible inside host-embedded CEL expressions.
 ///
 /// The returned resolver is uniquely owned and zero-sized; its box does not allocate.
+/// Range resolution initializes shared descriptor metadata on its first use.
 ///
 /// # Examples
 /// ```
@@ -234,6 +235,9 @@ pub fn builtin_type_resolver() -> Box<dyn TypeResolver> {
 /// Equivalent to `builtin_type_resolver().resolve_named_type(name, args)`, but for a host that
 /// only needs a one-off built-in fallback lookup (rather than a `TypeResolver` trait object to
 /// pass around), this avoids constructing a trait object.
+///
+/// - Complexity: Expected O(n) time and temporary identity space for argument and
+///   name size n; first range lookup also initializes the fixed builtin registry.
 ///
 /// # Examples
 /// ```
@@ -459,7 +463,50 @@ impl From<ResolvedLeafType> for ResolvedType {
     }
 }
 
+/// Identifies nominal leaves and recursive structural types independently of names.
+///
+/// Equality and hashing preserve every array, tuple, and callable component;
+/// erased storage carrier identities never replace structural identity.
+///
+/// # Examples
+/// See [`ResolvedType::identity`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TypeIdentity {
+    /// A concrete nominal Rust identity.
+    Named(TypeId),
+    /// A canonical array with a recursive element identity.
+    Array(Box<Self>),
+    /// Source-ordered tuple fields, empty for unit.
+    Tuple(Vec<Self>),
+    /// Source-ordered callable parameters and result.
+    Callable(Vec<Self>, Box<Self>),
+}
+
 impl ResolvedType {
+    /// Returns the recursive identity, independently of diagnostic names.
+    ///
+    /// - Complexity: O(n) time and result space for n identity nodes.
+    ///
+    /// # Examples
+    /// ```
+    /// use cel_parser::{ResolvedLeafType, ResolvedType, TypeIdentity};
+    /// let ty = ResolvedType::from(ResolvedLeafType::leaf::<i32>("Integer").unwrap());
+    /// assert_eq!(ty.identity(), TypeIdentity::Named(std::any::TypeId::of::<i32>()));
+    /// ```
+    pub fn identity(&self) -> TypeIdentity {
+        match self {
+            Self::Scalar(leaf) => TypeIdentity::Named(leaf.type_id()),
+            Self::Array { element } => TypeIdentity::Array(Box::new(element.identity())),
+            Self::Tuple { elements } => {
+                TypeIdentity::Tuple(elements.iter().map(Self::identity).collect())
+            }
+            Self::Callable { parameters, result } => TypeIdentity::Callable(
+                parameters.iter().map(Self::identity).collect(),
+                Box::new(result.identity()),
+            ),
+        }
+    }
+
     /// Consumes a complete source type and returns its canonical runtime descriptor.
     ///
     /// # Errors

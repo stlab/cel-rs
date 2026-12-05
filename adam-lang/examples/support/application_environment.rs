@@ -164,6 +164,13 @@ pub fn application_environment() -> ApplicationEnvironment {
     types.register::<Widget>("WidgetAlias");
     types.register::<Other>("Other");
     types.register::<Handle<i32>>("Handle(i32)");
+    types
+        .register_type_function(
+            "Handle",
+            &[ResolvedLeafType::leaf::<i32>("i32").unwrap().into()],
+            ResolvedLeafType::leaf::<Handle<i32>>("Handle(i32)").unwrap(),
+        )
+        .unwrap();
     types.register::<Strict>("OldDefault");
     types.register_no_default::<Strict>("Strict");
     let calls = Arc::new(AtomicUsize::new(0));

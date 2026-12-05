@@ -8,6 +8,59 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+/// Resolves generic arguments by identity in executable and offline environments.
+#[test]
+fn type_function_alias_runtime_checking_import_parity() {
+    use adam_lang::checking::metadata::{
+        EnvironmentIdentity, export_checking_metadata, import_checking_metadata,
+    };
+    use adam_lang::{ModuleCompiler, check_sheet_with_environment};
+    use cel_parser::checking::MetadataAvailability;
+
+    for argument in ["i32", "Integer"] {
+        let mut types = TypeRegistry::new();
+        types.register::<i32>("Integer");
+        let source = format!("sheet s {{ cell n = (|r: RangeInclusive({argument})| 1)(0..=1); }}");
+        let mut modules = ModuleSet::new();
+        modules
+            .insert_source("s".parse().unwrap(), "s.adm2", &source)
+            .unwrap();
+        let compiled = ModuleCompiler::new(types.clone(), OpLookup::new()).compile(modules);
+        assert!(
+            compiled.is_ok(),
+            "runtime compilation for {argument}: {:?}",
+            compiled.err()
+        );
+        assert!(
+            AdamParser::new(types.clone(), OpLookup::new())
+                .parse_str(&source)
+                .is_ok()
+        );
+        let identity = EnvironmentIdentity {
+            application: "alias-parity".into(),
+            revision: "1".into(),
+        };
+        let projected = adam_lang::checking_environment(&types, &OpLookup::new()).unwrap();
+        let text = export_checking_metadata(&types, &OpLookup::new(), &identity).unwrap();
+        let imported = import_checking_metadata(&text, &identity).unwrap();
+        let sheet = AdamAstParser::new().parse_str(&source).unwrap();
+        for environment in [&projected, &imported] {
+            let report =
+                check_sheet_with_environment(&sheet, environment, MetadataAvailability::Complete);
+            assert!(
+                report.diagnostics.is_empty(),
+                "{argument}: {:?}",
+                report.diagnostics
+            );
+            assert!(
+                report.incomplete.is_empty(),
+                "{argument}: {:?}",
+                report.incomplete
+            );
+        }
+    }
+}
+
 /// Supplies a host value with an ordinary registered call operator.
 #[derive(Clone, Default)]
 struct Functor;
