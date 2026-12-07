@@ -21,12 +21,13 @@
         "playground"
     ],
     "taskManager.favorites": [
-        "cel-rs/Workspace/slides: serve (full)",
         "cel-rs/Workspace/Install adam-lsp + Extension (Local)",
+        "cel-rs/Workspace/Install adam-lsp + Extension (Local, in-worktree, macOS/Linux)",
         "cel-rs/Workspace/begin: serve (desktop)",
         "cel-rs/Workspace/begin: serve (web)",
         "cel-rs/Workspace/book: serve (full)",
-        "cel-rs/Workspace/cel-lang-book: serve"
+        "cel-rs/Workspace/cel-lang-book: serve",
+        "cel-rs/Workspace/slides: serve (full)"
     ],
     "cmake.ignoreCMakeListsMissing": true
 }
