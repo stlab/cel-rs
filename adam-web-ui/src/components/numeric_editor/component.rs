@@ -13,11 +13,16 @@ use crate::components::{
 use crate::input::{InputError, NumberKind, NumericRange};
 use dioxus::prelude::*;
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     rc::Rc,
 };
 
 include!(concat!(env!("OUT_DIR"), "/numeric_editor-styles.rs"));
+
+/// Shares a slider and its editor's single ordered native event channel.
+#[derive(Clone, Default)]
+struct SliderSource(Rc<RefCell<Option<SourceChannel>>>);
 
 thread_local! {
     /// Allocates distinct increasing identities across roots on the UI thread.
@@ -87,13 +92,29 @@ pub struct NumericEditorProps {
     pub on_value: EventHandler<Option<String>>,
     /// Receives explicit lexical, type, support, and locale errors.
     pub on_error: EventHandler<InputError>,
+    /// Selects immediate input or dirty Enter/blur submission.
+    #[props(default)]
+    pub commit_policy: CommitPolicy,
+    /// Requests equal Intl minimum and maximum fraction digits.
+    #[props(default)]
+    pub fraction_digits: Option<u8>,
+    /// Invalidates drafts independently of the mounted binding identity.
+    #[props(default)]
+    pub reset_revision: u64,
+    /// Reports model-independent preview interaction boundaries.
+    #[props(default)]
+    pub on_gesture: Option<EventHandler<GesturePhase>>,
 }
 
 /// Renders an exact, localized controlled numeric editor.
 ///
 /// Focus retains the originating locale and equivalent spelling. Blur restores
-/// the latest effective value without submitting. Blur clears discarded lexical/range
+/// the latest effective value, committing dirty text under `OnCommit`. Blur clears discarded lexical/range
 /// errors, but retains unresolved locale, support, and event-source failures.
+/// Stepping uses a complete dirty draft before the effective model value and
+/// consumes that draft; incomplete or invalid drafts report an error without stepping.
+/// `OnInput` groups focused edits through `on_gesture` until blur or Enter;
+/// Escape cancels the group. Further edits start another group without refocusing.
 /// Replacing `id` or `kind` retires
 /// the old instance; use a different key when replacing the underlying model.
 ///
@@ -128,7 +149,7 @@ pub fn NumericEditor(props: NumericEditorProps) -> Element {
     }
 }
 
-/// Owns the reducer, locale request epoch, and optional-clear composition state.
+/// Owns the reducer, formatting-configuration epoch, and optional-clear composition state.
 struct EditorState {
     draft: NumberDraft,
     generation: u64,
@@ -137,6 +158,9 @@ struct EditorState {
     model: Option<(bool, bool)>,
     composing: bool,
     retired: bool,
+    policy: CommitPolicy,
+    reset_revision: u64,
+    field_gesture: FieldGesture,
 }
 
 impl EditorState {
@@ -150,6 +174,9 @@ impl EditorState {
             model: None,
             composing: false,
             retired: false,
+            policy: CommitPolicy::default(),
+            reset_revision: 0,
+            field_gesture: FieldGesture::default(),
         }
     }
 
@@ -175,6 +202,7 @@ impl EditorState {
     fn lose_locale(&mut self) {
         self.draft.retire();
         self.draft = NumberDraft::default();
+        self.draft.set_commit_policy(self.policy);
         self.generation = next_generation();
         self.locale = None;
         self.model = None;
@@ -212,6 +240,26 @@ impl EditorState {
         disabled || readonly
     }
 
+    /// Synchronizes the latest model before discarding a draft from an earlier reset revision.
+    ///
+    /// - Complexity: O(canonical + locale bytes) time and space when resetting.
+    fn reset(
+        &mut self,
+        revision: u64,
+        canonical: &str,
+        disabled: bool,
+        readonly: bool,
+        kind: NumberKind,
+    ) -> bool {
+        if self.reset_revision == revision {
+            return false;
+        }
+        self.sync(canonical, disabled, readonly, kind);
+        self.reset_revision = revision;
+        self.event(DraftEvent::Reset, kind, false);
+        true
+    }
+
     /// Applies a stamped native transition and derives the optional-clear callback.
     ///
     /// - Complexity: O(draft + locale bytes) time and space.
@@ -223,6 +271,12 @@ impl EditorState {
             return UiEffect::None;
         };
         let blocked = self.model.as_ref().is_none_or(|(d, r)| *d || *r);
+        let committed_clear = optional
+            && self.policy == CommitPolicy::OnCommit
+            && self.draft.is_dirty()
+            && self.draft.text().is_empty()
+            && !self.composing
+            && matches!(event, DraftEvent::Commit | DraftEvent::Blur);
         let clear = match &event {
             DraftEvent::Input(text) => optional && text.is_empty() && !self.composing,
             DraftEvent::CompositionStart => {
@@ -233,7 +287,10 @@ impl EditorState {
                 let was_composing = std::mem::take(&mut self.composing);
                 optional && text.is_empty() && was_composing
             }
-            DraftEvent::Blur | DraftEvent::CompositionCancel => {
+            DraftEvent::Blur
+            | DraftEvent::CompositionCancel
+            | DraftEvent::Cancel
+            | DraftEvent::Reset => {
                 self.composing = false;
                 false
             }
@@ -242,7 +299,7 @@ impl EditorState {
         let effect =
             self.draft
                 .reduce_stamped(self.generation, self.draft.revision(), event, locale, kind);
-        if clear && !blocked {
+        if (committed_clear || (clear && self.policy == CommitPolicy::OnInput)) && !blocked {
             return UiEffect::Submit(None);
         }
         match effect {
@@ -259,6 +316,105 @@ enum UiEffect {
     None,
     Submit(Option<String>),
     Report(InputError),
+}
+
+/// Groups live field edits across repeated keyboard gestures until blur or Enter.
+#[derive(Default)]
+struct FieldGesture {
+    focused: bool,
+}
+
+impl FieldGesture {
+    /// Returns boundaries before and after a native event, retaining physical focus across resets.
+    fn boundaries(
+        &mut self,
+        action: &str,
+        policy: CommitPolicy,
+    ) -> (Option<GesturePhase>, Option<GesturePhase>) {
+        let live = policy == CommitPolicy::OnInput;
+        let before = match action {
+            "gesture_begin" => Some(GesturePhase::Begin),
+            "input" | "draft" | "end" | "up" | "down" if live && self.focused => {
+                Some(GesturePhase::Begin)
+            }
+            _ => None,
+        };
+        let after = match action {
+            "blur" | "commit" if live && self.focused => Some(GesturePhase::Commit),
+            "gesture_commit" if !live || !self.focused => Some(GesturePhase::Commit),
+            "escape" => Some(GesturePhase::Cancel),
+            _ => None,
+        };
+        match action {
+            "focus" => self.focused = true,
+            "blur" => self.focused = false,
+            _ => {}
+        }
+        (before, after)
+    }
+}
+
+/// Keeps one mounted control's gesture boundaries balanced across resets.
+#[derive(Default)]
+struct GestureTracker {
+    active: bool,
+    reset_revision: u64,
+}
+
+impl GestureTracker {
+    /// Emits each begin/terminal boundary once; blocked controls cannot begin.
+    fn transition(&mut self, phase: GesturePhase, blocked: bool) -> Option<GesturePhase> {
+        match phase {
+            GesturePhase::Begin if !self.active && !blocked => self.active = true,
+            GesturePhase::Commit | GesturePhase::Cancel if self.active => self.active = false,
+            _ => return None,
+        }
+        Some(phase)
+    }
+
+    /// Invalidates an outstanding release when the host resets the draft.
+    fn reset(&mut self, revision: u64) {
+        if self.reset_revision != revision {
+            self.reset_revision = revision;
+            self.active = false;
+        }
+    }
+}
+
+/// Owns balanced gesture callbacks, cancelling an unfinished mounted interaction on drop.
+fn use_gesture(
+    on_gesture: Option<EventHandler<GesturePhase>>,
+    disabled: ReadSignal<bool>,
+    readonly: ReadSignal<bool>,
+    reset_revision: u64,
+) -> Callback<GesturePhase> {
+    let tracker = use_hook(|| Rc::new(RefCell::new(GestureTracker::default())));
+    tracker.borrow_mut().reset(reset_revision);
+    let dropped = tracker.clone();
+    use_drop(move || {
+        let phase = dropped.borrow_mut().transition(GesturePhase::Cancel, false);
+        if let Some(phase) = phase
+            && let Some(callback) = on_gesture
+        {
+            callback.call(phase);
+        }
+    });
+    let callback = use_callback(move |phase| {
+        let phase = tracker
+            .borrow_mut()
+            .transition(phase, *disabled.peek() || *readonly.peek());
+        if let Some(phase) = phase
+            && let Some(callback) = on_gesture
+        {
+            callback.call(phase);
+        }
+    });
+    use_effect(move || {
+        if disabled() || readonly() {
+            callback.call(GesturePhase::Cancel);
+        }
+    });
+    callback
 }
 
 /// Updates the native value only when its text actually changes.
@@ -315,6 +471,7 @@ fn format_model(
     visible: Signal<String>,
     mut error: Signal<Option<InputError>>,
     kind: NumberKind,
+    fraction_digits: Option<u8>,
     on_error: EventHandler<InputError>,
 ) {
     let (canonical, locale, generation, revision, epoch) = {
@@ -336,7 +493,9 @@ fn format_model(
     };
     spawn(async move {
         let result = async {
-            let script = format_number_script(&canonical, kind, &locale, &serde_json::json!({}))?;
+            let options = fraction_digits.map_or_else(|| serde_json::json!({}), |digits|
+                serde_json::json!({"minimumFractionDigits": digits, "maximumFractionDigits": digits}));
+            let script = format_number_script(&canonical, kind, &locale, &options)?;
             decode_format_reply(&eval_reply(&script).await?, generation, revision)
         }
         .await;
@@ -380,12 +539,21 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
         props.on_error,
     );
     let state = use_hook(|| Rc::new(RefCell::new(EditorState::new())));
+    {
+        let mut state = state.borrow_mut();
+        state.policy = props.commit_policy;
+        state.draft.set_commit_policy(props.commit_policy);
+    }
+    let fraction_digits = props.fraction_digits;
+    let reset_revision = props.reset_revision;
+    let on_gesture = props.on_gesture;
+    let gesture = use_gesture(on_gesture, disabled, readonly, reset_revision);
     let mut visible = use_signal(|| props.value.peek().clone().unwrap_or_default());
     let mut error = use_signal(|| None::<InputError>);
     let mut ready = use_signal(|| false);
     let mut source_failed = use_signal(|| false);
     let source_token = use_hook(|| state.borrow().generation);
-    let source = use_hook(|| Rc::new(RefCell::new(None::<SourceChannel>)));
+    let source = use_hook(|| try_consume_context::<SliderSource>().unwrap_or_default().0);
     let closing = source.clone();
     let dropped = state.clone();
     use_drop(move || {
@@ -396,6 +564,7 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
     let failed_locale_source = source.clone();
     let locale_failure = use_callback(move |failure: InputError| {
         failed_locale_state.borrow_mut().lose_locale();
+        gesture.call(GesturePhase::Cancel);
         visible.set(value.peek().clone().unwrap_or_default());
         ready.set(false);
         let reset_error = failed_locale_source
@@ -420,7 +589,7 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
     let locale = props.locale.clone();
     let locale_source = source.clone();
     let resolving = state.clone();
-    use_effect(use_reactive!(|locale| {
+    use_effect(use_reactive!(|locale, fraction_digits| {
         let state = resolving.clone();
         let locale_source = locale_source.clone();
         let epoch = {
@@ -470,13 +639,14 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
             };
             if let Some(failure) = failure {
                 ready.set(false);
+                gesture.call(GesturePhase::Cancel);
                 error.set(Some(failure.clone()));
                 on_error.call(failure);
             } else {
                 if matches!(*error.peek(), Some(InputError::Locale(_))) {
                     error.set(None);
                 }
-                format_model(state, visible, error, kind, locale_failure);
+                format_model(state, visible, error, kind, fraction_digits, locale_failure);
             }
         });
     }));
@@ -484,13 +654,20 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
     let updating = state.clone();
     let resetting = source.clone();
     let source_flags = use_hook(|| Rc::new(RefCell::new(None)));
-    use_effect(move || {
+    use_effect(use_reactive!(|reset_revision, fraction_digits| {
         let canonical = value.read();
         let disabled = disabled();
         let readonly = readonly();
         {
             let mut state = updating.borrow_mut();
-            let discarded = state.sync(
+            let mut discarded = state.sync(
+                canonical.as_deref().unwrap_or_default(),
+                disabled,
+                readonly,
+                kind,
+            );
+            discarded |= state.reset(
+                reset_revision,
                 canonical.as_deref().unwrap_or_default(),
                 disabled,
                 readonly,
@@ -505,7 +682,7 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
                 visible.set(canonical.clone().unwrap_or_default());
             }
         }
-        let flags = (disabled, readonly, ready());
+        let flags = (disabled, readonly, ready(), reset_revision);
         if source_flags.borrow().as_ref() != Some(&flags) {
             *source_flags.borrow_mut() = Some(flags);
             if let Some(source) = resetting.borrow_mut().as_mut()
@@ -516,15 +693,22 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
                 on_error.call(failure);
             }
         }
-        format_model(updating.clone(), visible, error, kind, locale_failure);
-    });
+        format_model(
+            updating.clone(),
+            visible,
+            error,
+            kind,
+            fraction_digits,
+            locale_failure,
+        );
+    }));
 
     let event_state = state.clone();
     let native = use_callback(move |event: DraftEvent| {
         if *disabled.peek() || *readonly.peek() || !*ready.peek() {
             return;
         }
-        let blur = matches!(event, DraftEvent::Blur);
+        let blur = matches!(event, DraftEvent::Blur | DraftEvent::Cancel);
         let effect = {
             let mut state = event_state.borrow_mut();
             let effect = state.event(event, kind, optional);
@@ -536,7 +720,14 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
             if discard_error(true, error.peek().as_ref()) {
                 error.set(None);
             }
-            format_model(event_state.clone(), visible, error, kind, locale_failure);
+            format_model(
+                event_state.clone(),
+                visible,
+                error,
+                kind,
+                fraction_digits,
+                locale_failure,
+            );
         }
     });
     let step_state = state.clone();
@@ -554,7 +745,7 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
             kind,
         );
         let effect = step_effect(
-            &state,
+            &mut state,
             kind,
             &step,
             increase,
@@ -562,6 +753,7 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
             *readonly.peek(),
             range.peek().as_ref(),
         );
+        publish(&state, visible);
         drop(state);
         deliver(effect, error, on_value, on_error);
     });
@@ -577,6 +769,7 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
                 };
                 source_failed.set(true);
                 receiving.borrow_mut().take();
+                gesture.call(GesturePhase::Cancel);
                 deliver(
                     UiEffect::Report(InputError::EventSource(message)),
                     error,
@@ -586,12 +779,54 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
                 return;
             }
         };
+        let reset = {
+            let mut state = source_state.borrow_mut();
+            let reset = state.reset(
+                reset_revision,
+                value.peek().as_deref().unwrap_or_default(),
+                *disabled.peek(),
+                *readonly.peek(),
+                kind,
+            );
+            if reset {
+                publish(&state, visible);
+            }
+            reset
+        };
+        if reset {
+            if discard_error(true, error.peek().as_ref()) {
+                error.set(None);
+            }
+            if let Some(source) = receiving.borrow_mut().as_mut()
+                && let Err(message) = source.reset(
+                    &visible.peek(),
+                    *disabled.peek() || !*ready.peek(),
+                    *readonly.peek(),
+                )
+            {
+                deliver(
+                    UiEffect::Report(InputError::EventSource(message)),
+                    error,
+                    on_value,
+                    on_error,
+                );
+            }
+            return;
+        }
         let accepted = receiving
             .borrow_mut()
             .as_mut()
             .is_some_and(|source| source.accept(&frame, source_token));
         if !accepted {
             return;
+        }
+        let (before, after) = {
+            let mut state = source_state.borrow_mut();
+            let policy = state.policy;
+            state.field_gesture.boundaries(&frame.action, policy)
+        };
+        if let Some(phase) = before {
+            gesture.call(phase);
         }
         match frame.action.as_str() {
             "error" => deliver(
@@ -603,6 +838,15 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
             "ready" => {}
             "focus" => native.call(DraftEvent::Focus),
             "blur" => native.call(DraftEvent::Blur),
+            "commit" => native.call(DraftEvent::Commit),
+            "escape" => native.call(DraftEvent::Cancel),
+            "gesture_begin" | "gesture_commit" => {}
+            "slider" => deliver(
+                UiEffect::Submit(Some(frame.value)),
+                error,
+                on_value,
+                on_error,
+            ),
             "start" => native.call(DraftEvent::CompositionStart),
             "draft" | "input" => native.call(DraftEvent::Input(frame.value)),
             "end" => native.call(DraftEvent::CompositionEnd(frame.value)),
@@ -620,9 +864,12 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
                 on_error,
             ),
         }
-        // Retirement must restore native text even when the reactive display is unchanged.
-        if matches!(frame.action.as_str(), "ready" | "blur" | "cancel" | "error")
-            && let Some(source) = receiving.borrow().as_ref()
+        if let Some(phase) = after {
+            gesture.call(phase);
+        }
+        // Retry with the accepted sequence: newer source frames can reject a queued
+        // display even when the next model value leaves the reactive text unchanged.
+        if let Some(source) = receiving.borrow().as_ref()
             && let Err(message) = source.display(&visible.peek())
         {
             deliver(
@@ -656,10 +903,14 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
     let error_text = error.read().as_ref().map(error_message);
     let invalid = (props.invalid)() || error_text.is_some();
     let blocked = (props.disabled)() || (props.readonly)() || !ready() || source_failed();
-    let current = props.value.read();
     let range = props.range.read();
+    // Track both local drafts and controlled updates, even when their text is identical.
+    let _ = visible.read();
+    let canonical = value.read();
     let at_bound = |increase| {
-        current.as_deref().is_some_and(|current| {
+        let state = state.borrow();
+        let origin = step_origin(&state, kind, canonical.as_deref().unwrap_or_default());
+        origin.as_deref().ok().is_some_and(|current| {
             matches!(
                 bounded_step(current, kind, &props.step, increase, range.as_ref()),
                 Ok(None)
@@ -680,7 +931,7 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
         format!("{0}-help {0}-error", props.id)
     };
     rsx! {
-        div { class: Styles::editor,
+        div { class: Styles::editor, "data-adam-number-editor": "",
             Label { html_for: props.id.clone(), "{props.label}" }
             div { class: controls,
                 Input {
@@ -694,12 +945,14 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
                 if !readonly { div { class: Styles::stepper,
                     Button {
                         r#type: "button", variant: ButtonVariant::Ghost, disabled: up_blocked,
-                        "aria-label": "Increase {props.label}", onclick: move |_| stepping.call(true),
+                        tabindex: "-1",
+                        "aria-label": "Increase {props.label}", "data-adam-number-nudge": "up",
                         "+"
                     }
                     Button {
                         r#type: "button", variant: ButtonVariant::Ghost, disabled: down_blocked,
-                        "aria-label": "Decrease {props.label}", onclick: move |_| stepping.call(false),
+                        tabindex: "-1",
+                        "aria-label": "Decrease {props.label}", "data-adam-number-nudge": "down",
                         "−"
                     }
                 } }
@@ -717,12 +970,12 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
     }
 }
 
-/// Computes checked stepping without submitting nonfinite or blocked values.
+/// Computes checked stepping and consumes a dirty draft only when submitting its step.
 ///
 /// The inclusive range blocks nudges, while model filters validate submissions.
-/// - Complexity: O(value + step + range bytes) time and space.
+/// - Complexity: O(value + draft + step + range + locale bytes) time and space.
 fn step_effect(
-    state: &EditorState,
+    state: &mut EditorState,
     kind: NumberKind,
     step: &str,
     increase: bool,
@@ -736,11 +989,38 @@ fn step_effect(
     if state.locale.is_none() {
         return UiEffect::None;
     }
-    match bounded_step(state.draft.canonical(), kind, step, increase, range) {
-        Ok(Some(value)) => UiEffect::Submit(Some(value)),
+    let stepped = step_origin(state, kind, state.draft.canonical())
+        .and_then(|current| bounded_step(&current, kind, step, increase, range));
+    match stepped {
+        Ok(Some(value)) => {
+            state.event(DraftEvent::Reset, kind, false);
+            UiEffect::Submit(Some(value))
+        }
         Ok(None) => UiEffect::None,
         Err(failure) => UiEffect::Report(failure),
     }
+}
+
+/// Resolves a complete local draft before falling back to the effective canonical value.
+///
+/// # Errors
+/// Returns numeric input errors for incomplete or invalid drafts.
+/// - Complexity: O(draft + locale bytes) time and space for dirty drafts.
+fn step_origin<'a>(
+    state: &EditorState,
+    kind: NumberKind,
+    canonical: &'a str,
+) -> Result<Cow<'a, str>, InputError> {
+    if let Some(locale) = &state.locale
+        && state.draft.is_dirty()
+    {
+        return match normalize_draft(state.draft.text(), state.draft.display_locale(locale), kind)?
+        {
+            NormalizedDraft::Complete(value) => Ok(Cow::Owned(value)),
+            NormalizedDraft::Incomplete => Err(InputError::Lexical(state.draft.text().into())),
+        };
+    }
+    Ok(Cow::Borrowed(canonical))
 }
 
 /// Computes the next step if it lies within the inclusive range.
@@ -913,7 +1193,13 @@ fn slider_effect(value: f64, kind: NumberKind, blocked: bool) -> UiEffect {
 /// Composes the official slider with the exact editor and shared canonical callbacks.
 ///
 /// Wide integers, absent bounds and values outside the handle domain retain only
-/// the editor. Bounds never rewrite the visible model value.
+/// the editor. Bounds never rewrite the visible model value. A changed
+/// `reset_revision` retires the slider's pointer interaction along with the draft.
+/// A matching pointer release commits even outside the wrapper; pointer
+/// cancellation discards previews. A value delivered after release commits as
+/// an individual edit rather than starting an unfinished preview.
+/// Arrow keys use the editor's checked, zero-anchored numeric nudges; Shift
+/// applies ten nudges. Repeated keys form one gesture until release or blur.
 ///
 /// - Complexity: O(value + draft + range + locale bytes) per transition.
 ///
@@ -940,31 +1226,47 @@ pub fn NumericSlider(props: NumericEditorProps) -> Element {
         let range = props.range.read();
         slider_domain(props.kind, value.as_deref(), range.as_ref(), &props.step)
     };
-    let (kind, disabled, readonly, on_value, on_error) = (
-        props.kind,
-        props.disabled,
-        props.readonly,
-        props.on_value,
-        props.on_error,
-    );
+    let (kind, disabled, readonly, on_error) =
+        (props.kind, props.disabled, props.readonly, props.on_error);
+    let slider_source = use_context_provider(SliderSource::default).0;
+    let gesture = use_gesture(props.on_gesture, disabled, readonly, props.reset_revision);
+    let aspiration = use_callback(move |value| {
+        match slider_effect(value, kind, *disabled.peek() || *readonly.peek()) {
+            UiEffect::Submit(Some(value)) => {
+                let result = slider_source.borrow().as_ref().map_or_else(
+                    || Err("Numeric source is not ready".to_string()),
+                    |source| source.slider_value(&value),
+                );
+                if let Err(message) = result {
+                    gesture.call(GesturePhase::Cancel);
+                    on_error.call(InputError::EventSource(message));
+                }
+            }
+            UiEffect::Report(error) => on_error.call(error),
+            _ => {}
+        }
+    });
     rsx! {
-        div { class: Styles::slider,
-            if let Some(domain) = domain {
-                Slider {
+        div { class: Styles::slider, "data-adam-slider": "",
+            if domain.is_some() {
+              div {
+                style: "display: contents",
+                "data-adam-slider-handle": "{props.id}",
+                onkeydown: move |event| if event.key() == Key::Escape {
+                    gesture.call(GesturePhase::Cancel);
+                },
+                for domain in domain {
+                  Slider {
+                    key: "{props.reset_revision}",
                     value: Some(domain.value), min: domain.min, max: domain.max, step: domain.step,
                     disabled: (props.disabled)() || (props.readonly)(),
                     label: Some(props.label.clone()),
-                    on_value_change: move |value| {
-                        match slider_effect(value, kind,
-                            *disabled.peek() || *readonly.peek()) {
-                            UiEffect::Submit(value) => on_value.call(value),
-                            UiEffect::Report(error) => on_error.call(error),
-                            UiEffect::None => {}
-                        }
+                    on_value_change: aspiration,
+              }
                     },
                 }
             }
-            NumericEditor { ..props }
+            NumericEditor { on_gesture: Some(gesture), ..props }
         }
     }
 }

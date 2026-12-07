@@ -1,5 +1,6 @@
 /**
- * Captures one native text input synchronously and sends immutable JSON frames.
+ * Captures one native numeric input and its optional slider's ordered edits.
+ * Sends immutable JSON frames, including matching global release/cancellation.
  * Validates actual full snapshots against the composition's selected interval;
  * never constructs a submitted value from a composed passage. Time/space O(n)
  * per event in text length. Missing authoritative ranges report a limitation.
@@ -7,6 +8,9 @@
 export function createNumericSource(element, token, send) {
     let epoch = "0", sequence = 0n, sessionId = 0n;
     let session = null, fence = null, stopped = false;
+    let stepping = false;
+    let sliderStepping = false;
+    let pointer = null;
     let lastValue = element.value;
     let lastSelection = [element.selectionStart,element.selectionEnd,element.selectionDirection];
     const listeners = [];
@@ -36,8 +40,9 @@ export function createNumericSource(element, token, send) {
     function close() {
         if (stopped) return;
         stopped = true;
-        for (const [type, listener] of listeners) element.removeEventListener(type, listener, true);
+        for (const [target, type, listener] of listeners) target.removeEventListener(type, listener, true);
         session = fence = null;
+        pointer = null;
         resolveClosed();
     }
 
@@ -155,11 +160,11 @@ export function createNumericSource(element, token, send) {
         complete(event);
     }
 
-    /** Installs a local listener whose exceptions become explicit source diagnostics. */
-    function listen(type, handler) {
+    /** Owns a capture listener whose exceptions become explicit source diagnostics. */
+    function listen(type, handler, target = element) {
         const listener = event => {
             if (stopped || !element.isConnected) return;
-            if (element.disabled || element.readOnly) {
+            if (target === element && (element.disabled || element.readOnly)) {
                 session = fence = null;
                 if (event.type === "input") restore();
                 return;
@@ -170,8 +175,8 @@ export function createNumericSource(element, token, send) {
                 finally { close(); }
             }
         };
-        listeners.push([type, listener]);
-        element.addEventListener(type, listener, true);
+        listeners.push([target, type, listener]);
+        target.addEventListener(type, listener, true);
     }
 
     /** Applies host resets and sequence-guarded display without an async native-value read. */
@@ -181,12 +186,19 @@ export function createNumericSource(element, token, send) {
         if (message.kind === "reset") {
             epoch = message.epoch;
             session = fence = null;
+            stepping = false;
+            sliderStepping = false;
+            pointer = null;
             element.disabled = message.disabled;
             element.readOnly = message.readonly;
             element.value = message.value;
             lastValue = message.value;
             lastSelection = [message.value.length,message.value.length,"none"];
             emit("ready");
+        } else if (message.kind === "slider") {
+            if (message.epoch === epoch && !element.disabled && !element.readOnly) {
+                emit("slider", null, {value:message.value});
+            }
         } else if (message.kind === "display") {
             if (message.epoch === epoch && message.sequence === String(sequence) && !session
                 && lastValue !== message.value) {
@@ -200,6 +212,95 @@ export function createNumericSource(element, token, send) {
     }
 
     try {
+        const editor = element.closest?.("[data-adam-number-editor]");
+        if (editor) {
+            /** Returns the enabled nudge direction belonging to this editor. */
+            function nudge(event) {
+                const button = event.target.closest("[data-adam-number-nudge]");
+                if (!button || !editor.contains(button) || button.disabled
+                    || element.disabled || element.readOnly) return null;
+                const action = button.getAttribute("data-adam-number-nudge");
+                return action === "up" || action === "down" ? action : null;
+            }
+            listen("pointerdown", event => {
+                if (event.button !== 0 || !nudge(event)) return;
+                event.preventDefault();
+                element.focus();
+            }, editor);
+            listen("click", event => {
+                const action = nudge(event);
+                if (!action) return;
+                event.preventDefault();
+                element.focus();
+                emit(action, event);
+            }, editor);
+        }
+        const wrapper = element.closest?.("[data-adam-slider]");
+        if (wrapper) {
+            const window = element.ownerDocument.defaultView;
+            // [knowledge] Pinned primitives can deliver a pointer value after release
+            // and keyboard values before ancestor keydown. Keep both origins in this
+            // ordered source instead of inferring gesture starts from value callbacks.
+            // https://github.com/DioxusLabs/dioxus-components/issues/363
+            // Simplify when upstream exposes ordered origin/value/terminal callbacks;
+            // verify delayed geometry and repeated keyboard undo without this adapter.
+            listen("keydown", event => {
+                const thumb = event.target.closest("[role=slider]");
+                if (!thumb || !wrapper.contains(thumb)) return;
+                if (event.key === "Escape") {
+                    sliderStepping = false;
+                    emit("escape",event);
+                    return;
+                }
+                const increase = ["ArrowUp", "ArrowRight"].includes(event.key);
+                if (!increase && !["ArrowDown", "ArrowLeft"].includes(event.key)) return;
+                if (element.disabled || element.readOnly || event.isComposing) return;
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                if (!sliderStepping) { sliderStepping = true; emit("gesture_begin",event); }
+                // Preserve upstream's Shift-arrow acceleration with checked numeric nudges.
+                for (let i = 0; i < (event.shiftKey ? 10 : 1); ++i) {
+                    emit(increase ? "up" : "down",event);
+                }
+            }, wrapper);
+            listen("keyup", event => {
+                if (!sliderStepping || !["ArrowUp","ArrowRight","ArrowDown","ArrowLeft"].includes(event.key)) return;
+                sliderStepping = false;
+                event.stopImmediatePropagation();
+                emit("gesture_commit",event);
+            }, window);
+            listen("focusout", event => {
+                if ((!sliderStepping && pointer === null) || !event.target.closest("[role=slider]")) return;
+                sliderStepping = false;
+                pointer = null;
+                emit("gesture_commit",event);
+            }, wrapper);
+            listen("pointerdown", event => {
+                const slider = event.target.closest("[role=group]");
+                if (!slider || !wrapper.contains(slider)) return;
+                if (event.button !== 0 || pointer !== null
+                    || slider.getAttribute("data-disabled") === "true") return;
+                // Finish text history before admitting the slider's pointer gesture.
+                element.blur();
+                pointer = event.pointerId;
+                emit("gesture_begin", event);
+            }, wrapper);
+            listen("pointerup", event => {
+                if (pointer !== event.pointerId) return;
+                pointer = null;
+                emit("gesture_commit", event);
+            }, window);
+            listen("pointercancel", event => {
+                if (pointer !== event.pointerId) return;
+                pointer = null;
+                emit("escape", event);
+            }, window);
+            listen("lostpointercapture", event => {
+                if (pointer !== event.pointerId) return;
+                pointer = null;
+                emit("escape", event);
+            }, wrapper);
+        }
         listen("compositionstart", start);
         listen("compositionupdate", () => {});
         listen("select", () => {
@@ -211,16 +312,37 @@ export function createNumericSource(element, token, send) {
         listen("input", input);
         listen("compositionend", end);
         listen("focus", event => emit("focus",event));
-        listen("blur", event => { session = fence = null; emit("blur",event); });
+        listen("blur", event => {
+            session = fence = null;
+            if (stepping) { stepping = false; emit("gesture_commit",event); }
+            emit("blur",event);
+        });
         listen("keydown", event => {
             if (session?.ended && !event.isComposing) {
                 session = fence = null;
                 emit("cancel", event);
             }
+            if (event.key === "Escape") {
+                session = fence = null;
+                stepping = false;
+                emit("escape",event);
+                return;
+            }
             if (session || event.isComposing) return;
+            if (event.key === "Enter") {
+                event.preventDefault();
+                emit("commit",event);
+            }
             if (event.key === "ArrowUp" || event.key === "ArrowDown") {
                 event.preventDefault();
+                if (!stepping) { stepping = true; emit("gesture_begin",event); }
                 emit(event.key === "ArrowUp" ? "up" : "down",event);
+            }
+        });
+        listen("keyup", event => {
+            if (stepping && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+                stepping = false;
+                emit("gesture_commit",event);
             }
         });
         emit("ready");

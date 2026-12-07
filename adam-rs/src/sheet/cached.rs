@@ -65,10 +65,14 @@ pub(super) struct ReuseStats {
 }
 
 impl Sheet {
-    /// Drops structural eligibility and signatures without changing completed display state.
+    /// Advances the structure revision and drops eligibility without changing display state.
     ///
     /// - Complexity: O(A) when the final owner drops prepared artifacts of total size A.
     pub(super) fn invalidate_prepared_plans(&mut self) {
+        self.structure_revision = self
+            .structure_revision
+            .checked_add(1)
+            .expect("sheet structure revision exhausted");
         self.pre_plan_caches.clear();
         self.main_plan_cache = None;
         self.seed_signatures = None;
@@ -458,8 +462,11 @@ impl Sheet {
         }
         self.last_requirement_violations = last_requirement_violations;
 
-        let mut last_filter_violations: HashMap<CellId, FilterViolation> =
-            source_filter_violations.into_iter().collect();
+        let mut last_filter_violations: HashMap<CellId, Rc<FilterViolation>> =
+            source_filter_violations
+                .into_iter()
+                .map(|(id, violation)| (id, Rc::new(violation)))
+                .collect();
         for &cell_id in &prepared.diagnostic_outputs {
             let Some(filter) = self.cells[cell_id].filter.as_ref() else {
                 continue;
@@ -476,16 +483,17 @@ impl Sheet {
                     if conformed.as_ref().type_id() != cell.type_id {
                         last_filter_violations.insert(
                             cell_id,
-                            FilterViolation::Failed(anyhow::anyhow!(
+                            Rc::new(FilterViolation::Failed(anyhow::anyhow!(
                                 "filter returned a value of a different type than the cell"
-                            )),
+                            ))),
                         );
                     } else if !(cell.eq_fn)(conformed.as_ref(), current) {
-                        last_filter_violations.insert(cell_id, FilterViolation::NotConformed);
+                        last_filter_violations
+                            .insert(cell_id, Rc::new(FilterViolation::NotConformed));
                     }
                 }
                 Err(error) => {
-                    last_filter_violations.insert(cell_id, FilterViolation::Failed(error));
+                    last_filter_violations.insert(cell_id, Rc::new(FilterViolation::Failed(error)));
                 }
             }
         }

@@ -11,7 +11,7 @@ use std::{cell::RefCell, rc::Rc};
 struct Observed {
     sheet: Option<SheetHandle>,
     outcomes: Vec<HostOutcome>,
-    restored: bool,
+    changes: Vec<Option<ModelChange>>,
 }
 
 /// Builds a multi-way model with text, Boolean and exact numeric controls.
@@ -48,15 +48,10 @@ fn host() -> Element {
     let callbacks = observed.clone();
     let sheet = use_sheet(
         factory(),
-        "controls/v1".into(),
+        SheetOptions { history: true },
         EventHandler::new(move |event: SheetEvent| {
-            if matches!(
-                event.outcome,
-                HostOutcome::Rejected(HostRejection::Validation(_))
-            ) {
-                event.sheet.restore_accepted().unwrap();
-                callbacks.borrow_mut().restored = true;
-            }
+            assert!(event.sheet.inspect(|_, _| ()).is_ok());
+            callbacks.borrow_mut().changes.push(event.change);
             callbacks.borrow_mut().outcomes.push(event.outcome);
         }),
     )
@@ -134,10 +129,7 @@ fn binding_edit_updates_other_widget() {
     assert_eq!(sheet.cell("text").view().unwrap().text, "changed");
     let html = dioxus_ssr::render(&dom);
     assert!(html.matches("value=\"changed\"").count() >= 2, "{html}");
-    assert_eq!(
-        sheet.with_accepted_state(|s| s.transactions.len()).unwrap(),
-        1
-    );
+    assert_eq!(observed.borrow().outcomes.len(), 1);
 }
 
 /// Derived cells remain writable and reverse the relationship's source direction.
@@ -166,7 +158,7 @@ fn unknown_or_incompatible_binding_reports_error() {
         let observed: Rc<RefCell<Observed>> = consume_context();
         let sheet = use_sheet(
             factory(),
-            "controls/v1".into(),
+            SheetOptions::default(),
             EventHandler::new(move |e: SheetEvent| observed.borrow_mut().outcomes.push(e.outcome)),
         )
         .unwrap();
@@ -196,7 +188,7 @@ fn unknown_or_incompatible_binding_reports_error() {
 fn retired_binding_cannot_write_replacement() {
     let (mut dom, observed, edits) = mounted();
     let sheet = observed.borrow().sheet.unwrap();
-    sheet.replace(factory(), "controls/v1".into()).unwrap();
+    sheet.replace(factory(), SheetOptions::default()).unwrap();
     dispatch(&mut dom, "click", named(&edits, "edit-a"), "");
     assert_eq!(sheet.cell("a").view().unwrap().text, "1");
     assert!(matches!(
@@ -205,7 +197,7 @@ fn retired_binding_cannot_write_replacement() {
     ));
 }
 
-/// Rejected Boolean edits restore through a callback after the owner borrow ends.
+/// Invalid Boolean edits publish through a callback after the owner borrow ends.
 #[test]
 fn host_callback_runs_after_model_borrow_is_released() {
     let (mut dom, observed, edits) = mounted();
@@ -218,7 +210,6 @@ fn host_callback_runs_after_model_borrow_is_released() {
         })
         .unwrap();
     dispatch(&mut dom, "click", checkbox, "");
-    assert!(observed.borrow().restored);
     assert_eq!(
         observed
             .borrow()
@@ -228,7 +219,34 @@ fn host_callback_runs_after_model_borrow_is_released() {
             .view()
             .unwrap()
             .text,
-        "true"
+        "false"
+    );
+    let sheet = observed.borrow().sheet.unwrap();
+    assert!(
+        !sheet
+            .cell("result")
+            .view()
+            .unwrap()
+            .flags
+            .requirements_valid
+    );
+    assert!(sheet.undo().unwrap());
+    assert!(
+        sheet
+            .cell("result")
+            .view()
+            .unwrap()
+            .flags
+            .requirements_valid
+    );
+    assert!(sheet.redo().unwrap());
+    assert!(
+        !sheet
+            .cell("result")
+            .view()
+            .unwrap()
+            .flags
+            .requirements_valid
     );
 }
 
@@ -306,27 +324,22 @@ async fn bound_numeric_and_slider_keep_exact_types_and_host_filtering() {
     settle(&mut dom).await;
     let sheet = observed.borrow().sheet.unwrap();
     assert_eq!(sheet.cell("b").view().unwrap().text, "17");
-    assert_eq!(
-        sheet.with_accepted_state(|s| s.transactions.len()).unwrap(),
-        1
-    );
+    assert_eq!(observed.borrow().outcomes.len(), 1);
     input(&mut dom, sources[1], "9007199254740995");
     settle(&mut dom).await;
     assert_eq!(
         sheet.cell("ranged").view().unwrap().text,
         "9007199254740994"
     );
-    sheet
-        .with_accepted_state(|state| {
-            assert_eq!(state.transactions[1][0].canonical, "9007199254740995",)
-        })
-        .unwrap();
+    {
+        let state = observed.borrow();
+        let Some(ModelChange::Committed { transactions, .. }) = &state.changes[1] else {
+            panic!("expected commit");
+        };
+        assert_eq!(transactions[0][0].canonical, "9007199254740995");
+    }
     arrow_up(&mut dom, sources[1]);
     settle(&mut dom).await;
-    assert_eq!(
-        sheet.with_accepted_state(|s| s.transactions.len()).unwrap(),
-        2
-    );
     assert_eq!(observed.borrow().outcomes.len(), 2);
     assert_eq!(
         sheet.cell("ranged").view().unwrap().text,
@@ -339,7 +352,12 @@ async fn bound_numeric_and_slider_keep_exact_types_and_host_filtering() {
 fn omitted_labels_use_binding_keys() {
     /// Mounts controls without repeated label plumbing.
     fn app() -> Element {
-        let sheet = use_sheet(factory(), "controls/v1".into(), EventHandler::new(|_| {})).unwrap();
+        let sheet = use_sheet(
+            factory(),
+            SheetOptions::default(),
+            EventHandler::new(|_| {}),
+        )
+        .unwrap();
         rsx! {
             EditText { bind: sheet.cell("text") }
             CheckBox { bind: sheet.cell("flag") }
@@ -378,7 +396,7 @@ async fn inspector_preserves_output_and_invalid_contributor_contracts() {
                     "flags.adm2",
                 )
             }),
-            "flags/v1".into(),
+            SheetOptions::default(),
             EventHandler::new(|_| {}),
         )
         .unwrap();
@@ -453,7 +471,7 @@ fn conditional_relevance_survives_binding_edits() {
                     "image_resize.adm2",
                 )
             }),
-            "image/v1".into(),
+            SheetOptions::default(),
             EventHandler::new(|_| {}),
         )
         .unwrap();
@@ -484,7 +502,7 @@ fn conditional_relevance_survives_binding_edits() {
     }
 }
 
-/// False output requirements reach the host without publishing rejected candidate views.
+/// False output requirements publish editable values and authored diagnostics.
 #[test]
 fn output_requirement_rejection_preserves_accepted_views_and_authored_diagnostics() {
     /// Mounts an editable contributor and an output with named and unnamed requirements.
@@ -504,14 +522,9 @@ fn output_requirement_rejection_preserves_accepted_views_and_authored_diagnostic
                     "authored-requirements.adm2",
                 )
             }),
-            "validation/v1".into(),
+            SheetOptions { history: true },
             EventHandler::new(move |event: SheetEvent| {
-                if matches!(event.outcome, HostOutcome::Rejected(_)) {
-                    assert_eq!(
-                        event.sheet.inspect(|_, _| panic!("rejected model exposed")),
-                        Err(BindingError::Unavailable)
-                    );
-                }
+                assert!(event.sheet.inspect(|_, _| ()).is_ok());
                 callbacks.borrow_mut().outcomes.push(event.outcome);
             }),
         )
@@ -546,9 +559,9 @@ fn output_requirement_rejection_preserves_accepted_views_and_authored_diagnostic
     );
     dispatch(&mut dom, "click", named(&edits, "reject-output"), "");
     let state = observed.borrow();
-    let HostOutcome::Rejected(HostRejection::Validation(issues)) = &state.outcomes[1] else {
-        panic!("false requirements must report typed validation rejection");
-    };
+    assert!(matches!(state.outcomes[1], HostOutcome::Accepted));
+    let total = sheet.cell("total").view().unwrap();
+    let issues = &total.issues;
     assert_eq!(issues.len(), 2);
     assert_eq!(issues[0].key, "total");
     assert_eq!(issues[0].requirement.as_deref(), Some("positive"));
@@ -563,26 +576,14 @@ fn output_requirement_rejection_preserves_accepted_views_and_authored_diagnostic
         assert!(location.source.text().contains("total != 0"));
     }
     drop(state);
-    assert_eq!(sheet.views(), Err(BindingError::Unavailable));
-    assert_eq!(
-        sheet.with_accepted_state(|s| s.transactions.len()).unwrap(),
-        1
-    );
-    assert!(matches!(
-        old_amount.view(),
-        Err(BindingError::RetiredInstance)
-    ));
-    assert!(dioxus_ssr::render(&dom).contains("role=\"alert\""));
+    assert_eq!(old_amount.view().unwrap().text, "0");
+    assert!(!old_total.view().unwrap().flags.requirements_valid);
+    assert!(!old_amount.view().unwrap().flags.disabled);
     assert!(accepted.iter().all(|v| v.text == "2" && !v.flags.invalid));
-    sheet.restore_accepted().unwrap();
+    assert!(sheet.undo().unwrap());
     dom.render_immediate_to_vec();
     let restored = sheet.views().unwrap();
-    assert!(
-        accepted
-            .iter()
-            .zip(&restored)
-            .all(|(a, b)| Rc::ptr_eq(a, b))
-    );
+    assert!(accepted.iter().zip(&restored).all(|(a, b)| a == b));
     assert_eq!(sheet.cell("amount").view().unwrap().text, "2");
     assert_eq!(sheet.cell("total").view().unwrap().text, "2");
     assert!(
@@ -590,10 +591,9 @@ fn output_requirement_rejection_preserves_accepted_views_and_authored_diagnostic
             .iter()
             .all(|v| !v.flags.invalid && v.issues.is_empty())
     );
-    assert_eq!(
-        sheet.with_accepted_state(|s| s.transactions.len()).unwrap(),
-        1
-    );
+    assert!(sheet.redo().unwrap());
+    assert_eq!(sheet.cell("amount").view().unwrap().text, "0");
+    assert!(!sheet.cell("total").view().unwrap().flags.requirements_valid);
 }
 
 /// Replacing a model remounts standalone numeric controls, not just Inspector rows.
@@ -609,12 +609,8 @@ fn replacement_retires_standalone_numeric_instances() {
         .next()
         .unwrap()
         .to_string();
-    observed
-        .borrow()
-        .sheet
-        .unwrap()
-        .replace(factory(), "controls/v1".into())
-        .unwrap();
+    let sheet = observed.borrow().sheet.unwrap();
+    sheet.replace(factory(), SheetOptions::default()).unwrap();
     dom.render_immediate_to_vec();
     let after = dioxus_ssr::render(&dom);
     let new_source = after
@@ -632,13 +628,23 @@ fn replacement_retires_standalone_numeric_instances() {
 
 /// Renders the inspector in card presentation for server-side assertions.
 fn card_host() -> Element {
-    let sheet = use_sheet(factory(), "controls/v1".into(), EventHandler::new(|_| {})).unwrap();
+    let sheet = use_sheet(
+        factory(),
+        SheetOptions::default(),
+        EventHandler::new(|_| {}),
+    )
+    .unwrap();
     rsx! { SheetInspector { sheet, presentation: InspectorPresentation::Card } }
 }
 
 /// Renders the inspector in the default panel presentation for server-side assertions.
 fn panel_host() -> Element {
-    let sheet = use_sheet(factory(), "controls/v1".into(), EventHandler::new(|_| {})).unwrap();
+    let sheet = use_sheet(
+        factory(),
+        SheetOptions::default(),
+        EventHandler::new(|_| {}),
+    )
+    .unwrap();
     rsx! { SheetInspector { sheet } }
 }
 
@@ -680,7 +686,7 @@ fn readonly_numeric_output_renders_without_nudges_or_slider() {
                     "readonly.adm2",
                 )
             }),
-            "readonly/v1".into(),
+            SheetOptions::default(),
             EventHandler::new(|_| {}),
         )
         .unwrap();
@@ -730,7 +736,7 @@ fn display_only_cells_render_as_values_without_capability_issues() {
                     "display.adm2",
                 )
             }),
-            "display/v1".into(),
+            SheetOptions::default(),
             EventHandler::new(|_| {}),
         )
         .unwrap();

@@ -1,233 +1,498 @@
-//! Serializes transactions without exposing or reusing discarded candidates.
+//! Owns one model and publishes immutable cell views.
 //!
-//! [`SheetOwner`] keeps accepted inputs and views outside its mutable model.
+//! Build a model once, pass it to [`SheetOwner`], and optionally retain checkpoints.
+//! Hosts own persistence; mutating errors discard the model without reconstruction.
 
+use super::history::SheetHistory;
 use super::types::*;
 use super::{CaptureError, PlaybackError, Recording, recording};
-use crate::build::validation_issues;
-use crate::{BuildError, BuiltSheet, Labels, RuntimeFailure, ValidationIssue};
+use crate::{BuildError, BuiltSheet, Labels, PreparedWrite, RuntimeFailure, ValidationIssue};
 use adam_lang::ParsedSheet;
-use adam_rs::{CellId, Error};
+use adam_rs::{CellId, Error, SheetCheckpoint};
 use std::{collections::HashSet, rc::Rc};
 
-/// Represents exclusive candidate ownership and distinguishes fatal retirement.
+/// Owns a live model or permanently retires it after a mutating failure.
 enum ModelState {
-    /// Contains only an accepted live model.
+    /// Contains the model available for inspection and editing.
     Live(Box<BuiltSheet>),
-    /// Requires host-requested reconstruction.
-    Unavailable,
-    /// Forbids factory calls and further mutation.
+    /// Forbids further model access.
     Retired,
-    /// Reserves ownership while a transaction is in progress.
-    Mutating,
 }
 
-/// Owns one event-loop-confined model, accepted journal, and immutable publication.
+/// Owns the starting state and actual ordered preview groups for one key.
+struct Gesture {
+    key: String,
+    start: SheetCheckpoint,
+    transactions: Vec<Vec<CellEdit>>,
+}
+
+/// Transfers one committed interaction and its recorder outcome to reactive hosts.
+pub(super) struct GestureCommit {
+    pub transactions: Vec<Vec<CellEdit>>,
+    pub outcome: HostOutcome,
+}
+
+/// Owns one event-loop-confined model, optional history, and immutable publication.
 ///
-/// Every rejection preserves published views and journal, but discards the live
-/// candidate. Only explicit restoration makes inspection available again.
-/// A fatal propagation error permanently forbids reconstruction and retry.
-/// The `Rc` factory and views intentionally make no `Send` or `Sync` promise.
+/// Conversion errors preserve the model and redo. Mutating errors discard the
+/// model; retained views are the last successful publication, not live inspection.
+/// A pending gesture admits only its key's bound user submissions; previews
+/// publish immediately but enter history and recording only at commit.
 ///
 /// # Examples
 /// ```
 /// use adam_web_ui::{binding::*, build_sheet};
-/// let mut owner = SheetOwner::new(std::rc::Rc::new(||
-///     build_sheet("sheet s { cell count: i32 = 1; }", "s.adm2")), "s/v1".into()).unwrap();
+/// let mut owner = SheetOwner::new(
+///     build_sheet("sheet s { cell count: i32 = 1; }", "s.adm2").unwrap(),
+///     SheetOptions { history: true }).unwrap();
 /// let edit = CellEdit { key: "count".into(), canonical: "2".into() };
 /// assert!(matches!(owner.apply(&[edit], UpdateOrigin::User), HostOutcome::Accepted));
-/// assert_eq!(owner.views()[0].text, "2");
+/// assert!(owner.undo().unwrap());
+/// assert_eq!(owner.views()[0].text, "1");
 /// ```
 pub struct SheetOwner {
-    factory: ModelFactory,
     model: ModelState,
-    accepted: RecoveryState,
+    history: Option<SheetHistory>,
     views: Vec<Rc<CellView>>,
-    recording_results: Option<Vec<String>>,
+    recording_results: Option<(String, Vec<String>)>,
     recordings: Vec<Rc<Recording>>,
+    gesture: Option<Gesture>,
 }
 
 impl SheetOwner {
-    /// Constructs and publishes one valid initial model without requiring outputs.
+    /// Starts installation history at the current state and discards prior gesture ownership.
+    ///
+    /// - Complexity: Checkpoint cost plus destruction of prior checkpoints.
+    pub(super) fn begin_installation(&mut self) {
+        let pending_gesture = self.gesture.take().is_some();
+        if self
+            .history
+            .as_ref()
+            .is_some_and(|history| pending_gesture || history.can_undo() || history.can_redo())
+            && let ModelState::Live(built) = &self.model
+        {
+            self.history = Some(SheetHistory::new(&built.parsed));
+        }
+    }
+
+    /// Publishes an initialized model, including false requirements and filter diagnostics.
     ///
     /// # Errors
-    /// Returns construction errors or typed publication/capability-read failures.
+    /// Returns a publication error when a capability cannot read the model.
     ///
-    /// - Complexity: Factory cost plus publication over all named cells and their
-    ///   contributing graph traversals.
+    /// - Complexity: Publication cost plus checkpoint cost when history is enabled.
     ///
     /// # Examples
-    /// See [`SheetOwner`] for construction and a transaction.
-    pub fn new(factory: ModelFactory, schema_key: String) -> Result<Self, BuildError> {
-        let built = factory()?;
-        let views = publish(&built, &[]).map_err(|error| BuildError::Recovery(Box::new(error)))?;
+    /// See [`SheetOwner`].
+    pub fn new(built: BuiltSheet, options: SheetOptions) -> Result<Self, BuildError> {
+        let views = publish(&built, &[])
+            .map_err(|error| BuildError::Publication(Box::new(error.into())))?;
+        let history = options.history.then(|| SheetHistory::new(&built.parsed));
         Ok(Self {
-            factory,
             model: ModelState::Live(Box::new(built)),
-            accepted: RecoveryState {
-                schema_key,
-                transactions: Vec::new(),
-            },
+            history,
             views,
             recording_results: None,
             recordings: Vec::new(),
+            gesture: None,
         })
     }
 
-    /// Parses every edit, writes in order, and propagates once before acceptance.
+    /// Parses all edits before mutation, writes in order, and propagates once.
     ///
-    /// All accepted origins enter recovery history. Only `User` actions append
-    /// enabled recordings; playback and recovery suppress recording feedback.
-    /// An empty group is an accepted no-op on a live model and is not journaled.
+    /// Empty groups are accepted no-ops. False requirements and filter diagnostics
+    /// publish successfully. Only user commits enter an enabled recorder.
+    /// Conversion rejection preserves views, inspection, and redo; any mutating
+    /// or subsequent publication error retires and discards the model.
+    /// Recorder failure retains the commit and stops recording.
     ///
-    /// - Postcondition: Rejection leaves accepted views and history unchanged and
-    ///   makes inspection unavailable until explicit restoration.
-    /// - Postcondition: A propagation error retires the owner permanently.
-    /// - Postcondition: Recording failure preserves the newly accepted model,
-    ///   views, and history, stops recording, and returns `RecordingFailed`.
-    /// - Complexity: O(edit bytes + propagation + publication + enabled capture);
-    ///   retained history grows only by the accepted group and new recording,
-    ///   never by a copy of the prior journal.
+    /// - Complexity: Edit conversion, propagation, publication, optional checkpoint
+    ///   and capture costs.
     ///
     /// # Examples
-    /// See [`SheetOwner`] for submitting a canonical edit.
+    /// See [`SheetOwner`].
     pub fn apply(&mut self, edits: &[CellEdit], origin: UpdateOrigin) -> HostOutcome {
-        if let Some(error) = state_error(&self.model) {
-            return HostOutcome::Rejected(HostRejection::Binding(error));
-        }
+        self.apply_from(edits, origin, None)
+    }
+
+    /// Submits one key's user aspiration, previewing when that key owns a gesture.
+    ///
+    /// Rejections and retirement follow [`Self::apply`]. An unrelated active
+    /// gesture rejects the submission before mutation.
+    ///
+    /// - Complexity: Transaction costs plus key bytes and retained preview text.
+    ///
+    /// # Examples
+    /// See [`SheetOwner`]; after `owner.begin_gesture("count")?`,
+    /// `owner.submit("count", "2".into())` previews without recording history.
+    pub fn submit(&mut self, key: &str, canonical: String) -> HostOutcome {
+        self.apply_from(
+            &[CellEdit {
+                key: key.into(),
+                canonical,
+            }],
+            UpdateOrigin::User,
+            Some(key),
+        )
+    }
+
+    /// Applies a bound preview only when its key owns the active gesture.
+    ///
+    /// - Complexity: Transaction costs plus owned edit bytes for accepted previews.
+    pub(super) fn apply_from(
+        &mut self,
+        edits: &[CellEdit],
+        origin: UpdateOrigin,
+        key: Option<&str>,
+    ) -> HostOutcome {
+        let ModelState::Live(built) = &self.model else {
+            return HostOutcome::Rejected(HostRejection::Binding(BindingError::RetiredInstance));
+        };
         if edits.is_empty() {
             return HostOutcome::Accepted;
         }
-        let ModelState::Live(built) = std::mem::replace(&mut self.model, ModelState::Mutating)
-        else {
-            unreachable!("live state checked before taking exclusive ownership");
+        if self.gesture.as_ref().is_some_and(|gesture| {
+            key != Some(gesture.key.as_str())
+                || origin != UpdateOrigin::User
+                || edits.iter().any(|edit| edit.key != gesture.key)
+        }) {
+            return HostOutcome::Rejected(HostRejection::Binding(BindingError::GestureInProgress));
+        }
+        let prepared = match prepare(built, edits) {
+            Ok(prepared) => prepared,
+            Err(error) => return HostOutcome::Rejected(error),
         };
-        match transact(built, edits) {
-            Ok(built) => match publish(&built, &self.views) {
-                Ok(views) => {
-                    self.accepted.transactions.push(edits.to_vec());
-                    self.views = views;
-                    self.model = ModelState::Live(built);
-                    self.record_accepted(origin)
-                }
-                Err(error) => {
-                    self.model = ModelState::Unavailable;
-                    HostOutcome::Rejected(error)
-                }
-            },
-            Err(outcome) => {
-                self.model = if matches!(outcome, HostOutcome::Fatal(_)) {
-                    ModelState::Retired
-                } else {
-                    ModelState::Unavailable
-                };
-                outcome
+        let ModelState::Live(mut built) = std::mem::replace(&mut self.model, ModelState::Retired)
+        else {
+            unreachable!("preparation requires a live model");
+        };
+        // Every conversion succeeded before the first ordered write.
+        for (id, write) in prepared {
+            if let Err(error) = write.apply(&mut built.parsed, id) {
+                return HostOutcome::Rejected(HostRejection::Mutation(runtime_failure(
+                    *built, error,
+                )));
             }
         }
-    }
-
-    /// Captures exact effective sources contributing to the selected stable keys.
-    ///
-    /// Empty selection captures all sources. Source order is unspecified; aliases
-    /// use the first registered stable key. Models must satisfy the fixed-point
-    /// replay contracts of [`adam_rs::Sheet::source_cells`].
-    ///
-    /// # Errors
-    /// Returns explicit result, source identity, codec, encoding, or availability errors.
-    ///
-    /// - Complexity: Source-analysis cost plus expected O(results + keys + sources
-    ///   + encoded bytes) time and space.
-    ///
-    /// # Examples
-    /// ```
-    /// use adam_web_ui::{binding::*, build_sheet};
-    /// let owner = SheetOwner::new(std::rc::Rc::new(||
-    ///     build_sheet("sheet s { cell x: i32 = 1; }", "s.adm2")), "s/v1".into()).unwrap();
-    /// assert_eq!(owner.capture(&["x"]).unwrap().values[0].canonical, "1");
-    /// ```
-    pub fn capture(&self, result_keys: &[&str]) -> Result<Recording, CaptureError> {
-        match &self.model {
-            ModelState::Live(built) => recording::capture(
-                built,
-                &self.accepted.schema_key,
-                result_keys.iter().copied(),
-            ),
-            other => Err(CaptureError::Unavailable(
-                state_error(other).expect("non-live state"),
-            )),
+        if let Err(error) = built.parsed.propagate() {
+            return HostOutcome::Fatal(runtime_failure(*built, error));
         }
+        built.parsed.clear_changed();
+        let views = match publish(&built, &self.views) {
+            Ok(views) => views,
+            Err(error) => return HostOutcome::Rejected(error.into()),
+        };
+        if self.gesture.is_none()
+            && let Some(history) = &mut self.history
+        {
+            history.record(&built.parsed);
+        }
+        self.views = views;
+        self.model = ModelState::Live(built);
+        if let Some(gesture) = &mut self.gesture {
+            gesture.transactions.push(edits.to_vec());
+            return HostOutcome::Accepted;
+        }
+        self.record_accepted(origin)
     }
 
-    /// Enables subsequent accepted user-action capture after validating selection.
-    ///
-    /// Does not append an initial recording. A failed start preserves prior selection.
+    /// Captures one starting state for a key without changing history or redo.
     ///
     /// # Errors
-    /// Returns the same capability, encoding, and availability errors as [`Self::capture`].
+    /// Returns key/capability, retired-instance, or overlapping-gesture errors.
     ///
-    /// - Complexity: Capture cost plus O(result-key bytes) retained space.
+    /// - Complexity: Key lookup and checkpoint costs.
     ///
     /// # Examples
-    /// ```
-    /// use adam_web_ui::{binding::*, build_sheet};
-    /// let mut owner = SheetOwner::new(std::rc::Rc::new(||
-    ///     build_sheet("sheet s { cell x: i32 = 1; }", "s.adm2")), "s/v1".into()).unwrap();
-    /// owner.start_recording(&["x"]).unwrap();
-    /// let outcome = owner.apply(&[CellEdit { key: "x".into(), canonical: "2".into() }],
-    ///     UpdateOrigin::User);
-    /// assert!(matches!(outcome, HostOutcome::Accepted));
-    /// assert_eq!(owner.recordings()[0].values[0].canonical, "2");
-    /// owner.stop_recording();
-    /// ```
-    pub fn start_recording(&mut self, result_keys: &[&str]) -> Result<(), CaptureError> {
-        self.capture(result_keys)?;
-        self.recording_results = Some(result_keys.iter().map(|key| (*key).into()).collect());
+    /// See [`SheetOwner`]; call `owner.begin_gesture("count")` before bound previews.
+    pub fn begin_gesture(&mut self, key: &str) -> Result<(), BindingError> {
+        let ModelState::Live(built) = &self.model else {
+            return Err(BindingError::RetiredInstance);
+        };
+        if self.gesture.is_some() {
+            return Err(BindingError::GestureInProgress);
+        }
+        let view = self
+            .views
+            .iter()
+            .find(|view| view.key == key)
+            .ok_or_else(|| BindingError::UnknownKey(key.into()))?;
+        if view.flags.readonly {
+            return Err(BindingError::IncompatibleEditor(key.into()));
+        }
+        if !view.codec_supported {
+            return Err(BindingError::UnsupportedCodec(key.into()));
+        }
+        self.gesture = Some(Gesture {
+            key: key.into(),
+            start: built.parsed.checkpoint(),
+            transactions: Vec::new(),
+        });
         Ok(())
     }
 
-    /// Stops future action recording without deleting retained recordings.
+    /// Reports whether a live interaction owns previews.
+    pub(super) fn has_gesture(&self) -> bool {
+        self.gesture.is_some()
+    }
+
+    /// Commits the originating key's previews as one history and recorder action.
     ///
-    /// - Complexity: O(selected result-key bytes) destruction.
+    /// Returns `None` when no preview was accepted, otherwise the commit's outcome.
+    /// `RecordingFailed` retains the model and history commit and stops recording;
+    /// callers must report its diagnostic without retrying the accepted gesture.
+    ///
+    /// # Errors
+    /// Returns retired-instance or wrong-owner errors without restoring a failed model.
+    ///
+    /// - Complexity: Checkpoint, capture, and retained transaction destruction costs.
     ///
     /// # Examples
-    /// See [`Self::start_recording`]; call `owner.stop_recording()` to stop capture.
+    /// See [`Self::begin_gesture`]; `owner.commit_gesture("count")` ends the interaction.
+    pub fn commit_gesture(&mut self, key: &str) -> Result<Option<HostOutcome>, BindingError> {
+        self.finish_gesture(key)
+            .map(|result| result.map(|commit| commit.outcome))
+    }
+
+    /// Transfers committed groups and recorder outcome to the host notification boundary.
+    ///
+    /// - Complexity: Checkpoint and capture costs.
+    pub(super) fn finish_gesture(
+        &mut self,
+        key: &str,
+    ) -> Result<Option<GestureCommit>, BindingError> {
+        self.inspect(|_, _| ())?;
+        if self
+            .gesture
+            .as_ref()
+            .is_some_and(|gesture| gesture.key != key)
+        {
+            return Err(BindingError::GestureInProgress);
+        }
+        let Some(gesture) = self.gesture.take() else {
+            return Ok(None);
+        };
+        if gesture.transactions.is_empty() {
+            return Ok(None);
+        }
+        if let ModelState::Live(built) = &self.model
+            && let Some(history) = &mut self.history
+        {
+            history.record(&built.parsed);
+        }
+        Ok(Some(GestureCommit {
+            transactions: gesture.transactions,
+            outcome: self.record_accepted(UpdateOrigin::User),
+        }))
+    }
+
+    /// Restores the originating key's starting state without changing redo.
+    ///
+    /// Returns false when no gesture exists.
+    ///
+    /// # Errors
+    /// Returns wrong-owner or retired-instance errors; publication failure retires
+    /// the model and preserves the owned diagnostic without attempting recovery.
+    ///
+    /// - Complexity: Checkpoint restore and publication costs.
+    ///
+    /// # Examples
+    /// See [`Self::begin_gesture`]; `owner.cancel_gesture("count")` discards previews.
+    pub fn cancel_gesture(&mut self, key: &str) -> Result<bool, BindingError> {
+        self.inspect(|_, _| ())?;
+        if self
+            .gesture
+            .as_ref()
+            .is_some_and(|gesture| gesture.key != key)
+        {
+            return Err(BindingError::GestureInProgress);
+        }
+        self.cancel_pending_gesture()
+    }
+
+    /// Restores a live pending gesture without propagating or discarding redo.
+    ///
+    /// - Complexity: Checkpoint restore, publication, and transaction destruction costs.
+    fn cancel_pending_gesture(&mut self) -> Result<bool, BindingError> {
+        let ModelState::Live(built) = &mut self.model else {
+            return Err(BindingError::RetiredInstance);
+        };
+        let Some(gesture) = self.gesture.take() else {
+            return Ok(false);
+        };
+        built.parsed.restore(&gesture.start);
+        match publish(built, &self.views) {
+            Ok(views) => self.views = views,
+            Err(error) => {
+                self.model = ModelState::Retired;
+                return Err(BindingError::Publication(error));
+            }
+        }
+        Ok(true)
+    }
+
+    /// Returns whether an enabled history has a preceding checkpoint.
+    ///
+    /// # Errors
+    /// Returns `RetiredInstance` when the model is unavailable.
+    ///
+    /// # Examples
+    /// See [`SheetOwner`].
+    pub fn can_undo(&self) -> Result<bool, BindingError> {
+        self.inspect(|_, _| self.history.as_ref().is_some_and(SheetHistory::can_undo))
+    }
+
+    /// Returns whether an enabled history has a following checkpoint.
+    ///
+    /// # Errors
+    /// Returns `RetiredInstance` when the model is unavailable.
+    ///
+    /// # Examples
+    /// See [`SheetOwner`]; undo makes `owner.can_redo()` true.
+    pub fn can_redo(&self) -> Result<bool, BindingError> {
+        self.inspect(|_, _| self.history.as_ref().is_some_and(SheetHistory::can_redo))
+    }
+
+    /// Cancels pending previews and restores the preceding history checkpoint if present.
+    ///
+    /// Returns whether history navigated; cancellation can occur when false.
+    ///
+    /// # Errors
+    /// Returns `RetiredInstance` when unavailable, or `Publication` with the original
+    /// owned diagnostic after discarding a model that could not publish.
+    ///
+    /// - Complexity: Checkpoint restore and publication costs when a step exists.
+    ///
+    /// # Examples
+    /// See [`SheetOwner`].
+    pub fn undo(&mut self) -> Result<bool, BindingError> {
+        self.navigate(HistoryDirection::Undo)
+    }
+
+    /// Cancels pending previews and restores the following history checkpoint if present.
+    ///
+    /// Returns whether history navigated; cancellation can occur when false.
+    ///
+    /// # Errors
+    /// Returns `RetiredInstance` when unavailable, or `Publication` with the original
+    /// owned diagnostic after discarding a model that could not publish.
+    ///
+    /// - Complexity: Checkpoint restore and publication costs when a step exists.
+    ///
+    /// # Examples
+    /// See [`SheetOwner`]; `owner.redo()` reverses a successful undo.
+    pub fn redo(&mut self) -> Result<bool, BindingError> {
+        self.navigate(HistoryDirection::Redo)
+    }
+
+    /// Navigates only a live fixed graph without propagating or recording writes.
+    ///
+    /// - Complexity: Checkpoint restore and publication costs.
+    fn navigate(&mut self, direction: HistoryDirection) -> Result<bool, BindingError> {
+        self.cancel_pending_gesture()?;
+        let ModelState::Live(built) = &mut self.model else {
+            return Err(BindingError::RetiredInstance);
+        };
+        let Some(history) = &mut self.history else {
+            return Ok(false);
+        };
+        let changed = match direction {
+            HistoryDirection::Undo => history.undo(&mut built.parsed),
+            HistoryDirection::Redo => history.redo(&mut built.parsed),
+        };
+        if !changed {
+            return Ok(false);
+        }
+        match publish(built, &self.views) {
+            Ok(views) => self.views = views,
+            Err(error) => {
+                self.model = ModelState::Retired;
+                return Err(BindingError::Publication(error));
+            }
+        }
+        Ok(true)
+    }
+
+    /// Captures effective sources contributing to selected stable keys.
+    ///
+    /// Empty selection captures all sources. Aliases use the first registered key.
+    ///
+    /// # Errors
+    /// Returns selection, source identity, codec, encoding, or availability errors.
+    ///
+    /// - Complexity: Source analysis plus key and encoded value bytes.
+    ///
+    /// # Examples
+    /// See [`SheetOwner`]; `owner.capture("s/v1", &["count"])` captures that result.
+    pub fn capture(
+        &self,
+        schema_key: &str,
+        result_keys: &[&str],
+    ) -> Result<Recording, CaptureError> {
+        match &self.model {
+            ModelState::Live(built) => {
+                recording::capture(built, schema_key, result_keys.iter().copied())
+            }
+            ModelState::Retired => Err(CaptureError::Unavailable(BindingError::RetiredInstance)),
+        }
+    }
+
+    /// Enables subsequent user-commit capture after validating schema selection.
+    ///
+    /// Failed starts preserve the previous selection; no initial recording is appended.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::capture`].
+    ///
+    /// - Complexity: Capture cost plus retained schema and selected key bytes.
+    ///
+    /// # Examples
+    /// See [`SheetOwner`]; `owner.start_recording("s/v1".into(), &[])` selects all sources.
+    pub fn start_recording(
+        &mut self,
+        schema_key: String,
+        result_keys: &[&str],
+    ) -> Result<(), CaptureError> {
+        self.capture(&schema_key, result_keys)?;
+        self.recording_results = Some((
+            schema_key,
+            result_keys.iter().map(|key| (*key).into()).collect(),
+        ));
+        Ok(())
+    }
+
+    /// Stops recording without deleting retained recordings.
+    ///
+    /// - Complexity: Destruction of retained schema and selected key bytes.
+    ///
+    /// # Examples
+    /// See [`Self::start_recording`].
     pub fn stop_recording(&mut self) {
         self.recording_results = None;
     }
 
-    /// Borrows shared immutable recordings without copying action history.
+    /// Borrows immutable recordings without copying their values.
     ///
     /// # Examples
-    /// See [`Self::start_recording`]; `owner.recordings().is_empty()` holds before actions.
+    /// See [`Self::start_recording`].
     pub fn recordings(&self) -> &[Rc<Recording>] {
         &self.recordings
     }
 
-    /// Replays one effective source group on a fresh compatible owner without recording.
-    ///
-    /// Validates schema before construction and decodes every edit before mutation.
-    /// Writes all values before one propagation and requirement validation.
+    /// Constructs a separate compatible owner and applies one recording without recording it.
     ///
     /// # Errors
-    /// Returns schema, build, rejected-input/requirement, or fatal runtime errors.
-    /// Fatal failures never trigger a retry or reconstruction.
+    /// Returns schema, construction, conversion, publication, or runtime errors.
     ///
-    /// - Complexity: Factory, transaction, and publication cost plus encoded bytes.
+    /// - Complexity: Construction and transaction costs.
     ///
     /// # Examples
-    /// ```
-    /// use adam_web_ui::{binding::*, build_sheet};
-    /// let factory: ModelFactory = std::rc::Rc::new(||
-    ///     build_sheet("sheet s { cell x: i32 = 1; }", "s.adm2"));
-    /// let owner = SheetOwner::new(factory.clone(), "s/v1".into()).unwrap();
-    /// let recording = owner.capture(&[]).unwrap();
-    /// let replayed = SheetOwner::playback(factory, "s/v1".into(), &recording).unwrap();
-    /// assert!(replayed.recordings().is_empty());
-    /// ```
+    /// See [`Self::capture`]; pass its recording and matching schema to this function.
     pub fn playback(
         factory: ModelFactory,
         schema_key: String,
         recording: &Recording,
+        options: SheetOptions,
     ) -> Result<Self, PlaybackError> {
         if schema_key != recording.schema_key {
             return Err(PlaybackError::Capture(CaptureError::SchemaMismatch {
@@ -235,10 +500,12 @@ impl SheetOwner {
                 actual: recording.schema_key.clone(),
             }));
         }
-        let mut owner = Self::new(factory, schema_key).map_err(|error| match error {
-            BuildError::Runtime(failure) => PlaybackError::Fatal(*failure),
-            other => PlaybackError::Build(other),
-        })?;
+        let mut owner = factory()
+            .and_then(|built| Self::new(built, options))
+            .map_err(|error| match error {
+                BuildError::Runtime(failure) => PlaybackError::Fatal(*failure),
+                other => PlaybackError::Build(other),
+            })?;
         match owner.apply(&recording.values, UpdateOrigin::Playback) {
             HostOutcome::Accepted => Ok(owner),
             HostOutcome::Rejected(error) => Err(PlaybackError::Rejected(error)),
@@ -247,24 +514,20 @@ impl SheetOwner {
         }
     }
 
-    /// Appends one user recording or explicitly stops a failed recorder.
+    /// Captures one committed user action, stopping on capture failure.
     ///
     /// - Complexity: Capture cost.
     fn record_accepted(&mut self, origin: UpdateOrigin) -> HostOutcome {
         if origin != UpdateOrigin::User {
             return HostOutcome::Accepted;
         }
-        let Some(results) = &self.recording_results else {
+        let Some((schema, results)) = &self.recording_results else {
             return HostOutcome::Accepted;
         };
         let ModelState::Live(built) = &self.model else {
-            unreachable!("recording follows accepted publication");
+            unreachable!("capture follows publication");
         };
-        match recording::capture(
-            built,
-            &self.accepted.schema_key,
-            results.iter().map(String::as_str),
-        ) {
+        match recording::capture(built, schema, results.iter().map(String::as_str)) {
             Ok(recording) => {
                 self.recordings.push(Rc::new(recording));
                 HostOutcome::Accepted
@@ -276,146 +539,57 @@ impl SheetOwner {
         }
     }
 
-    /// Reconstructs accepted ordered inputs only at the host's explicit request.
-    ///
-    /// Publication changes only after the factory and every replay group succeed.
-    /// Failed candidates are discarded, never substituted or inspected.
-    ///
-    /// # Errors
-    /// Returns typed construction, replay, or publication failures. A retired
-    /// owner rejects restoration without calling its factory. A fatal failure
-    /// during reconstruction or replay permanently retires the owner.
-    ///
-    /// - Complexity: O(history bytes + propagation per group + publication),
-    ///   plus factory and independently owned diagnostic metadata costs.
+    /// Borrows the last successful immutable publication.
     ///
     /// # Examples
-    /// ```
-    /// use adam_web_ui::{binding::*, build_sheet};
-    /// let mut owner = SheetOwner::new(std::rc::Rc::new(||
-    ///     build_sheet("sheet s { cell x: i32 = 1; }", "s.adm2")), "s/v1".into()).unwrap();
-    /// let _ = owner.apply(&[CellEdit { key: "x".into(), canonical: "bad".into() }],
-    ///     UpdateOrigin::User);
-    /// owner.restore_accepted().unwrap();
-    /// assert_eq!(owner.views()[0].text, "1");
-    /// ```
-    pub fn restore_accepted(&mut self) -> Result<(), BuildError> {
-        match self.model {
-            ModelState::Retired => return Err(binding_build_error(BindingError::RetiredInstance)),
-            ModelState::Mutating => {
-                return Err(binding_build_error(BindingError::ReentrantMutation));
-            }
-            _ => {}
-        }
-        self.model = ModelState::Mutating;
-        let result = self.reconstruct();
-        match result {
-            Ok((built, views)) => {
-                self.model = ModelState::Live(built);
-                self.views = views;
-                Ok(())
-            }
-            Err(error) => {
-                self.model = if matches!(error, BuildError::Runtime(_)) {
-                    ModelState::Retired
-                } else {
-                    ModelState::Unavailable
-                };
-                Err(error)
-            }
-        }
-    }
-
-    /// Borrows host-owned accepted history without cloning it.
-    ///
-    /// # Examples
-    /// See [`SheetOwner`] for construction; a new owner's transactions are empty.
-    pub fn accepted_state(&self) -> &RecoveryState {
-        &self.accepted
-    }
-
-    /// Borrows immutable accepted cell views in stable schema-key order.
-    ///
-    /// Callers may clone individual `Rc`s without copying the journal or model.
-    ///
-    /// # Examples
-    /// See [`SheetOwner`] for reading the first published cell.
+    /// See [`SheetOwner`].
     pub fn views(&self) -> &[Rc<CellView>] {
         &self.views
     }
 
-    /// Invokes a read-only callback only on an accepted live model.
+    /// Resolves one host-schema key on a live model before inspecting its cell.
     ///
     /// # Errors
-    /// Returns a typed unavailable, retired, or reentrant error without invoking
-    /// the callback when no accepted live model exists.
+    /// Returns retired-instance or unknown-key errors without invoking the callback.
+    ///
+    /// - Complexity: O(key bytes) expected lookup plus callback cost.
+    pub(super) fn inspect_cell<R>(
+        &self,
+        key: &str,
+        f: impl FnOnce(&ParsedSheet, CellId) -> R,
+    ) -> Result<R, BindingError> {
+        match &self.model {
+            ModelState::Live(built) => {
+                let id = built
+                    .keys
+                    .get(key)
+                    .copied()
+                    .ok_or_else(|| BindingError::UnknownKey(key.into()))?;
+                Ok(f(&built.parsed, id))
+            }
+            ModelState::Retired => Err(BindingError::RetiredInstance),
+        }
+    }
+
+    /// Invokes a callback only on a live model.
+    ///
+    /// # Errors
+    /// Returns `RetiredInstance` without invoking the callback after a mutating error.
     ///
     /// # Examples
-    /// ```
-    /// use adam_web_ui::{binding::*, build_sheet};
-    /// let owner = SheetOwner::new(std::rc::Rc::new(||
-    ///     build_sheet("sheet s {}", "s.adm2")), "s/v1".into()).unwrap();
-    /// assert_eq!(owner.inspect(|parsed, _| parsed.cell_names.len()).unwrap(), 0);
-    /// ```
+    /// See [`SheetOwner`]; `owner.inspect(|parsed, _| parsed.cell_names.len())` counts cells.
     pub fn inspect<R>(
         &self,
         f: impl FnOnce(&ParsedSheet, &Labels) -> R,
     ) -> Result<R, BindingError> {
         match &self.model {
             ModelState::Live(built) => Ok(f(&built.parsed, &built.labels)),
-            other => Err(state_error(other).expect("non-live states have a diagnostic")),
+            ModelState::Retired => Err(BindingError::RetiredInstance),
         }
     }
-
-    /// Builds and replays without changing publication or copying the journal.
-    ///
-    /// - Complexity: Factory cost plus O(history bytes + propagation per group +
-    ///   diagnostic metadata + publication).
-    fn reconstruct(&self) -> Result<(Box<BuiltSheet>, Vec<Rc<CellView>>), BuildError> {
-        let mut built = Box::new((self.factory)()?);
-        let diagnostics = built.diagnostics.clone();
-        let file_name = built.file_name.clone();
-        for edits in &self.accepted.transactions {
-            built = match transact(built, edits) {
-                Ok(built) => built,
-                Err(HostOutcome::Fatal(error)) => return Err(BuildError::Runtime(Box::new(error))),
-                Err(HostOutcome::Rejected(HostRejection::Validation(issues))) => {
-                    return Err(BuildError::Validation {
-                        issues,
-                        diagnostics: Box::new(diagnostics),
-                        file_name,
-                    });
-                }
-                Err(HostOutcome::Rejected(error)) => {
-                    return Err(BuildError::Recovery(Box::new(error)));
-                }
-                Err(HostOutcome::Accepted | HostOutcome::RecordingFailed(_)) => {
-                    unreachable!("transaction errors are never accepted")
-                }
-            };
-        }
-        let views =
-            publish(&built, &self.views).map_err(|error| BuildError::Recovery(Box::new(error)))?;
-        Ok((built, views))
-    }
 }
 
-/// Returns the lifetime diagnostic for a non-live model state.
-fn state_error(state: &ModelState) -> Option<BindingError> {
-    match state {
-        ModelState::Live(_) => None,
-        ModelState::Unavailable => Some(BindingError::Unavailable),
-        ModelState::Retired => Some(BindingError::RetiredInstance),
-        ModelState::Mutating => Some(BindingError::ReentrantMutation),
-    }
-}
-
-/// Wraps an owner-state failure for the construction/recovery boundary.
-fn binding_build_error(error: BindingError) -> BuildError {
-    BuildError::Recovery(Box::new(HostRejection::Binding(error)))
-}
-
-/// Moves pre-retained independent diagnostics out while discarding a candidate.
+/// Moves retained diagnostic metadata out while discarding a failed model.
 fn runtime_failure(built: BuiltSheet, error: Error) -> RuntimeFailure {
     RuntimeFailure {
         error,
@@ -424,28 +598,28 @@ fn runtime_failure(built: BuiltSheet, error: Error) -> RuntimeFailure {
     }
 }
 
-/// Applies a fully prepared ordered transaction to an exclusively owned candidate.
+/// Resolves and converts every edit without mutating the model.
 ///
-/// - Complexity: O(edits + outputs + edit bytes + propagation + requirement validation).
-fn transact(
-    mut built: Box<BuiltSheet>,
+/// - Complexity: O(edits + outputs + edit bytes) time and space.
+fn prepare(
+    built: &BuiltSheet,
     edits: &[CellEdit],
-) -> Result<Box<BuiltSheet>, HostOutcome> {
+) -> Result<Vec<(CellId, PreparedWrite)>, HostRejection> {
     let outputs: HashSet<_> = built.parsed.out_cells().collect();
-    let prepared = edits
+    edits
         .iter()
         .map(|edit| {
             let id = *built.keys.get(&edit.key).ok_or_else(|| {
                 HostRejection::Binding(BindingError::UnknownKey(edit.key.clone()))
             })?;
-            let meta = built.labels.cells.get(&id).ok_or_else(|| {
-                HostRejection::Binding(BindingError::UnsupportedCodec(edit.key.clone()))
-            })?;
-            if !meta.codec_supported {
-                return Err(HostRejection::Binding(BindingError::UnsupportedCodec(
-                    edit.key.clone(),
-                )));
-            }
+            let meta = built
+                .labels
+                .cells
+                .get(&id)
+                .filter(|meta| meta.codec_supported)
+                .ok_or_else(|| {
+                    HostRejection::Binding(BindingError::UnsupportedCodec(edit.key.clone()))
+                })?;
             if outputs.contains(&id) {
                 return Err(HostRejection::Binding(BindingError::IncompatibleEditor(
                     edit.key.clone(),
@@ -455,35 +629,18 @@ fn transact(
                 .map(|write| (id, write))
                 .map_err(HostRejection::Input)
         })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(HostOutcome::Rejected)?;
-    // Apply only after every conversion succeeds; order defines write recency.
-    for (id, write) in prepared {
-        if let Err(error) = write.apply(&mut built.parsed, id) {
-            return Err(HostOutcome::Rejected(HostRejection::Mutation(
-                runtime_failure(*built, error),
-            )));
-        }
-    }
-    if let Err(error) = built.parsed.propagate() {
-        return Err(HostOutcome::Fatal(runtime_failure(*built, error)));
-    }
-    let issues = validation_issues(&built.parsed);
-    if !issues.is_empty() {
-        return Err(HostOutcome::Rejected(HostRejection::Validation(issues)));
-    }
-    built.parsed.clear_changed();
-    Ok(built)
+        .collect()
 }
 
-/// Publishes every named cell or reports a read error instead of substituting a value.
+/// Publishes all named cells with one batched requirement-validity analysis.
 ///
-/// - Complexity: O(named cells + contributing graph traversals + encoded bytes).
+/// - Complexity: Batch validity and relevance analysis plus encoded value bytes.
 fn publish(
     built: &BuiltSheet,
     previous: &[Rc<CellView>],
-) -> Result<Vec<Rc<CellView>>, HostRejection> {
+) -> Result<Vec<Rc<CellView>>, PublicationError> {
     let sheet = &built.parsed;
+    let validity = sheet.cell_validity();
     let outputs: HashSet<CellId> = sheet.out_cells().collect();
     let relevant: HashSet<CellId> = outputs
         .iter()
@@ -507,12 +664,36 @@ fn publish(
         .iter()
         .enumerate()
         .map(|(index, (key, &id))| {
-            let meta = built.labels.cells.get(&id).ok_or_else(|| {
-                HostRejection::Binding(BindingError::UnsupportedCodec(key.clone()))
-            })?;
-            let mut issues = Vec::new();
+            let meta = built
+                .labels
+                .cells
+                .get(&id)
+                .ok_or_else(|| PublicationError::UnsupportedCodec(key.clone()))?;
+            let state = &validity[&id];
+            let mut issues: Vec<_> = state
+                .violations
+                .iter()
+                .map(|requirement_id| {
+                    let requirement = sheet.requirement_names.get(requirement_id).cloned();
+                    let message = requirement.as_ref().map_or_else(
+                        || "requirement evaluated to false".into(),
+                        |name| format!("requirement `{name}` evaluated to false"),
+                    );
+                    ValidationIssue {
+                        key: key.clone(),
+                        requirement,
+                        message,
+                        labels: sheet
+                            .requirement_labels
+                            .get(requirement_id)
+                            .cloned()
+                            .into_iter()
+                            .collect(),
+                    }
+                })
+                .collect();
             let text = if meta.codec_supported {
-                (meta.capture)(sheet).map_err(HostRejection::Input)?
+                (meta.capture)(sheet).map_err(PublicationError::Input)?
             } else {
                 (meta.display)(sheet)
             };
@@ -531,12 +712,13 @@ fn publish(
                 .as_ref()
                 .map(|range| range(sheet))
                 .transpose()
-                .map_err(HostRejection::Input)?;
+                .map_err(PublicationError::Input)?;
             let flags = CellFlags {
                 disabled: forced || !relevant,
                 readonly: outputs.contains(&id),
                 relevant,
-                invalid: invalid.contains(&id) || !issues.is_empty(),
+                requirements_valid: state.valid,
+                invalid: invalid.contains(&id),
                 forced,
             };
             let is_source = sheet.is_source(id);

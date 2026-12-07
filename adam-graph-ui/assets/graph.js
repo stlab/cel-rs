@@ -848,7 +848,7 @@
 
   // Merges `data` into this instance's live nodes/links, preserving existing node
   // positions by id -- ids are only unique within the one Sheet this instance was
-  // created for (see `to_graph_data` in `adam-web-ui/src/graph/data.rs`), which is
+  // created for (see `to_graph_data` in `adam-graph-ui/src/data.rs`), which is
   // safe here specifically because a *different* Sheet always gets a brand new
   // `GraphInstance` (via the public `init` below) rather than reusing this one.
   /**

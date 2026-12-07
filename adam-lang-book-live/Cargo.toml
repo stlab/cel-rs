@@ -9,6 +9,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 adam-web-ui = { path = "../adam-web-ui" }
+adam-graph-ui = { path = "../adam-graph-ui", features = ["web"] }
 adam-rs = { path = "../adam-rs" }
 dioxus = { version = "0.7.10", features = ["web"] }
 wasm-bindgen = "0.2"
