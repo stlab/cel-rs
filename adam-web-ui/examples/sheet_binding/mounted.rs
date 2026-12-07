@@ -544,7 +544,12 @@ async fn mounted_rate_has_bounded_slider() {
     for bound in ["aria-valuemin=0 ", "aria-valuemax=25 "] {
         assert!(html.contains(bound), "{html}");
     }
-    for (text, expected, direction) in [("30", 25.0, "up"), ("-1", 0.0, "down")] {
+    for (text, expected, direction) in [
+        ("25", 25.0, "up"),
+        ("0", 0.0, "down"),
+        ("30", 25.0, "up"),
+        ("-1", 0.0, "down"),
+    ] {
         harness.frame(1, "focus", "");
         harness.frame(1, "input", text);
         harness.settle().await;

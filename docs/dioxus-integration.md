@@ -21,13 +21,15 @@ tools and WebView2 runtime. On Linux, install Dioxus's WebKitGTK dependencies.
    **Term (months)** is `60`, and **Monthly payment ($)** is `386.66`.
    The initial total repayment is `$23199.36`, including `$3199.36` interest.
    Separators follow your document's locale.
-3. Enter `30000` in **Principal ($)** and press Enter. Payment changes while
-   principal stays `30000`.
+3. Enter `30000` in **Principal ($)**. Payment updates as you type. Press Enter
+   to finish the undo group; moving focus out of the field also finishes it.
 4. Enter `400` in **Monthly payment ($)** and press Enter. Principal changes
    while payment stays `400`.
 5. Change the rate or term. The most recently edited amount stays fixed.
-6. Enter `-1` in the rate and commit. The estimate becomes unavailable and
-   **Copy summary** disables. The rate stays editable.
+   The rate slider spans `0` to `25` percent in `0.25`-point steps; typed rates
+   outside that range clamp to the nearest endpoint.
+6. Enter `0` in **Term (months)** and press Enter. The estimate becomes
+   unavailable and **Copy summary** disables. The term stays editable.
 7. Select **Undo** to restore a valid estimate.
 8. Select **Redo** to restore the accepted invalid state.
 9. Select **Undo** again to enable the summary action.

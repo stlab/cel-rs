@@ -904,11 +904,12 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
     let invalid = (props.invalid)() || error_text.is_some();
     let blocked = (props.disabled)() || (props.readonly)() || !ready() || source_failed();
     let range = props.range.read();
-    // Refresh nudge availability after source and model effects update the draft.
+    // Track both local drafts and controlled updates, even when their text is identical.
     let _ = visible.read();
+    let canonical = value.read();
     let at_bound = |increase| {
         let state = state.borrow();
-        let origin = step_origin(&state, kind);
+        let origin = step_origin(&state, kind, canonical.as_deref().unwrap_or_default());
         origin.as_deref().ok().is_some_and(|current| {
             matches!(
                 bounded_step(current, kind, &props.step, increase, range.as_ref()),
@@ -988,7 +989,7 @@ fn step_effect(
     if state.locale.is_none() {
         return UiEffect::None;
     }
-    let stepped = step_origin(state, kind)
+    let stepped = step_origin(state, kind, state.draft.canonical())
         .and_then(|current| bounded_step(&current, kind, step, increase, range));
     match stepped {
         Ok(Some(value)) => {
@@ -1005,7 +1006,11 @@ fn step_effect(
 /// # Errors
 /// Returns numeric input errors for incomplete or invalid drafts.
 /// - Complexity: O(draft + locale bytes) time and space for dirty drafts.
-fn step_origin(state: &EditorState, kind: NumberKind) -> Result<Cow<'_, str>, InputError> {
+fn step_origin<'a>(
+    state: &EditorState,
+    kind: NumberKind,
+    canonical: &'a str,
+) -> Result<Cow<'a, str>, InputError> {
     if let Some(locale) = &state.locale
         && state.draft.is_dirty()
     {
@@ -1015,7 +1020,7 @@ fn step_origin(state: &EditorState, kind: NumberKind) -> Result<Cow<'_, str>, In
             NormalizedDraft::Incomplete => Err(InputError::Lexical(state.draft.text().into())),
         };
     }
-    Ok(Cow::Borrowed(state.draft.canonical()))
+    Ok(Cow::Borrowed(canonical))
 }
 
 /// Computes the next step if it lies within the inclusive range.

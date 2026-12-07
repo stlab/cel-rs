@@ -282,6 +282,25 @@ feature modes, both calculator feature modes, warning-denied workspace rustdoc,
 graph and Begin JavaScript tests, and formatting/whitespace checks. Linux CI
 must validate the published commit separately.
 
+## Exact-bound nudge repair, 2026-12-06
+
+Docs CI at `99fc7a8` exposed a stale nudge button after typing an exact range
+endpoint. Draft publication rendered before model synchronization; when the
+accepted model text matched the draft, synchronization didn't publish another
+display change. Bound rendering now reads the controlled canonical value
+directly while retaining local dirty-draft precedence for deferred edits.
+The mounted rate regression failed before this repair and passes for both exact
+endpoints and clamped values. The integration guide now uses a zero-month term
+for its invalid-estimate undo/redo procedure and explains live edits and clamping.
+
+Fresh workspace build/tests/doctests, all five contributor Clippy configurations,
+both UI Clippy/calculator feature modes, warning-denied workspace rustdoc,
+JavaScript suites, formatting, and whitespace checks passed. The live-book WASM
+was rebuilt; all 14 slide unit tests and all 33 Chromium browser tests passed,
+including the exact-bound test that failed in Docs CI. These local checks
+recorded 4,457 Rust passing executions and zero failures. Native rendered
+interaction and clipboard validation remain explicitly user-deferred.
+
 ## Deferred and CI-only verification
 
 The user explicitly deferred native rendered verification. Native launch created
