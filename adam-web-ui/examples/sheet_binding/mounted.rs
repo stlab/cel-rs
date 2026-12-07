@@ -267,16 +267,45 @@ impl Harness {
             })
             .collect::<Vec<_>>();
         assert_eq!(inputs.len(), 4);
-        let actions = edits
+        let action_id = |name| {
+            edits
+                .iter()
+                .find_map(|edit| match edit {
+                    Mutation::SetAttribute {
+                        name: "id",
+                        value: dioxus::core::AttributeValue::Text(value),
+                        id,
+                        ..
+                    } if value == name => Some(*id),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let undo = action_id("undo");
+        let redo = action_id("redo");
+        let copy = edits
             .iter()
-            .filter_map(|edit| match edit {
-                Mutation::NewEventListener { name, id } if name == "click" => Some(*id),
+            .find_map(|edit| match edit {
+                Mutation::SetAttribute {
+                    name: "data-style",
+                    value: dioxus::core::AttributeValue::Text(value),
+                    id,
+                    ..
+                } if value == "primary"
+                    && *id != undo
+                    && *id != redo
+                    && !edits.iter().any(|edit| {
+                        matches!(edit,
+                    Mutation::SetAttribute {
+                        name: "aria-label", id: candidate, ..
+                    } if candidate == id)
+                    }) =>
+                {
+                    Some(*id)
+                }
                 _ => None,
             })
-            .collect::<Vec<_>>();
-        let [undo, redo, copy] = actions[..3] else {
-            panic!("three calculator actions")
-        };
+            .unwrap();
         let Mounted { sheet, status } = slot.borrow().unwrap();
         let mut harness = Self {
             dom,
@@ -385,7 +414,7 @@ async fn mounted_controls_priorities_navigation_and_invalid_states() {
     harness.frame(0, "focus", "");
     harness.frame(0, "input", "30000");
     harness.settle().await;
-    assert_eq!(harness.number("principal"), 20000.0);
+    assert_eq!(harness.number("principal"), 30000.0);
     harness.frame(0, "commit", "30000");
     harness.frame(0, "blur", "30000");
     harness.settle().await;
@@ -407,7 +436,7 @@ async fn mounted_controls_priorities_navigation_and_invalid_states() {
     assert_eq!(harness.number("principal"), 48000.0);
     harness.commit(1, "6").await;
     assert_eq!(harness.number("payment"), 400.0);
-    for (input, invalid) in [(1, "-1"), (2, "0"), (0, "-1"), (3, "1e308")] {
+    for (input, invalid) in [(2, "0"), (0, "-1"), (3, "1e308")] {
         harness.commit(input, invalid).await;
         assert!(
             !harness
@@ -440,6 +469,171 @@ async fn mounted_controls_priorities_navigation_and_invalid_states() {
     harness.commit(0, "NaN").await;
     assert_eq!(harness.number("principal"), 20000.0);
     assert!(harness.sheet.inspect(|_, _| ()).is_ok());
+}
+
+/// Publishes each complete edit and records one undo entry per field-focus session.
+#[tokio::test]
+async fn mounted_live_edits_group_on_blur_and_enter() {
+    let mut harness = Harness::mount().await;
+    harness.frame(0, "focus", "");
+    harness.frame(0, "input", "-");
+    harness.settle().await;
+    assert_eq!(harness.number("principal"), 20000.0);
+    for text in ["2", "25", "25000"] {
+        harness.frame(0, "input", text);
+        harness.settle().await;
+        assert_eq!(harness.number("principal"), text.parse::<f64>().unwrap());
+        assert!(!harness.sheet.can_undo().unwrap());
+    }
+    harness.frame(0, "blur", "");
+    harness.settle().await;
+    harness.commit(1, "7").await;
+    harness.click(harness.undo);
+    harness.settle().await;
+    assert_eq!(harness.number("annual_rate"), 6.0);
+    assert_eq!(harness.number("principal"), 25000.0);
+    harness.click(harness.undo);
+    harness.settle().await;
+    assert_eq!(harness.number("principal"), 20000.0);
+    assert!(!harness.sheet.can_undo().unwrap());
+    harness.click(harness.redo);
+    harness.settle().await;
+    assert_eq!(harness.number("principal"), 25000.0);
+
+    harness.frame(0, "focus", "");
+    harness.frame(0, "input", "26000");
+    harness.frame(0, "commit", "");
+    harness.settle().await;
+    harness.frame(0, "input", "27000");
+    harness.frame(0, "blur", "");
+    harness.settle().await;
+    for expected in [26000.0, 25000.0, 20000.0] {
+        harness.click(harness.undo);
+        harness.settle().await;
+        assert_eq!(harness.number("principal"), expected);
+    }
+    assert!(!harness.sheet.can_undo().unwrap());
+}
+
+/// Keeps repeated nudges in the current edit group until the field loses focus.
+#[tokio::test]
+async fn mounted_nudges_preview_without_committing() {
+    let mut harness = Harness::mount().await;
+    harness.frame(0, "focus", "");
+    harness.frame(0, "input", "25000");
+    for (action, expected) in [("up", 25001.0), ("up", 25002.0), ("down", 25001.0)] {
+        harness.frame(0, action, "");
+        harness.settle().await;
+        assert_eq!(harness.number("principal"), expected);
+        assert!(!harness.sheet.can_undo().unwrap());
+    }
+    harness.frame(0, "blur", "");
+    harness.settle().await;
+    harness.click(harness.undo);
+    harness.settle().await;
+    assert_eq!(harness.number("principal"), 20000.0);
+    assert!(!harness.sheet.can_undo().unwrap());
+}
+
+/// Renders the rate's model-derived slider with a quarter-point step.
+#[tokio::test]
+async fn mounted_rate_has_bounded_slider() {
+    let mut harness = Harness::mount().await;
+    let html = harness.html();
+    assert!(html.contains("role=\"slider\""), "{html}");
+    for bound in ["aria-valuemin=0 ", "aria-valuemax=25 "] {
+        assert!(html.contains(bound), "{html}");
+    }
+    for (text, expected, direction) in [("30", 25.0, "up"), ("-1", 0.0, "down")] {
+        harness.frame(1, "focus", "");
+        harness.frame(1, "input", text);
+        harness.settle().await;
+        assert_eq!(harness.number("annual_rate"), expected);
+        let html = harness.html();
+        let button = html
+            .split("<button")
+            .skip(1)
+            .map(|button| button.split('>').next().unwrap())
+            .filter(|button| button.contains(&format!("data-adam-number-nudge=\"{direction}\"")))
+            .nth(1)
+            .unwrap();
+        assert!(button.contains(" disabled"), "{button}");
+        harness.frame(1, "blur", "");
+        harness.settle().await;
+    }
+}
+
+/// Cancels live field edits and keeps keyboard stepping in the field's undo group.
+#[tokio::test]
+async fn mounted_live_escape_preserves_redo_and_rate_steps_by_quarters() {
+    let mut harness = Harness::mount().await;
+    harness.commit(0, "30000").await;
+    harness.click(harness.undo);
+    harness.settle().await;
+    harness.frame(0, "focus", "");
+    harness.frame(0, "input", "21000");
+    harness.settle().await;
+    assert_eq!(harness.number("principal"), 21000.0);
+    harness.frame(0, "escape", "");
+    harness.settle().await;
+    assert_eq!(harness.number("principal"), 20000.0);
+    assert!(harness.sheet.can_redo().unwrap());
+    harness.frame(0, "blur", "");
+    harness.settle().await;
+    harness.click(harness.redo);
+    harness.settle().await;
+    assert_eq!(harness.number("principal"), 30000.0);
+
+    harness.frame(1, "focus", "");
+    harness.frame(1, "input", "6");
+    harness.frame(1, "gesture_begin", "");
+    harness.frame(1, "up", "");
+    harness.frame(1, "gesture_commit", "");
+    harness.settle().await;
+    assert_eq!(harness.number("annual_rate"), 6.25);
+    harness.frame(1, "gesture_begin", "");
+    harness.frame(1, "up", "");
+    harness.frame(1, "gesture_commit", "");
+    harness.settle().await;
+    assert_eq!(harness.number("annual_rate"), 6.5);
+    harness.frame(1, "blur", "");
+    harness.settle().await;
+    harness.click(harness.undo);
+    harness.settle().await;
+    assert_eq!(harness.number("annual_rate"), 6.0);
+    harness.click(harness.undo);
+    harness.settle().await;
+    assert_eq!(harness.number("principal"), 20000.0);
+}
+
+/// Removes steppers from sequential focus and renders all actions with shared styling.
+#[tokio::test]
+async fn mounted_stepper_tab_order_and_action_styles() {
+    let harness = Harness::mount().await;
+    let html = harness.html();
+    let buttons: Vec<_> = html
+        .split("<button")
+        .skip(1)
+        .map(|button| button.split('>').next().unwrap())
+        .collect();
+    let steppers: Vec<_> = buttons
+        .iter()
+        .filter(|button| button.contains("data-adam-number-nudge="))
+        .collect();
+    assert_eq!(steppers.len(), 8);
+    assert!(
+        steppers
+            .iter()
+            .all(|button| button.contains("tabindex=\"-1\""))
+    );
+    let actions: Vec<_> = buttons
+        .iter()
+        .filter(|button| button.contains("data-style=\"primary\""))
+        .collect();
+    assert_eq!(actions.len(), 3);
+    for button in actions {
+        assert!(button.contains("data-style=\"primary\""), "{button}");
+    }
 }
 
 /// Copies the current typed output without a history step and keeps permission/transport failures usable.

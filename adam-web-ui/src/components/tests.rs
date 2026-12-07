@@ -43,6 +43,7 @@ struct SourceQueue {
     fail_send: bool,
     drop_ack: bool,
     fail_recv: bool,
+    pending_displays: Option<Vec<serde_json::Value>>,
 }
 
 impl SourceQueue {
@@ -54,7 +55,9 @@ impl SourceQueue {
             _ => {}
         }
         self.sequence += 1;
-        self.value = value.to_string();
+        if action != "slider" {
+            self.value = value.to_string();
+        }
         self.frames.push_back(serde_json::json!({
             "token":self.token.to_string(),"epoch":self.epoch,
             "sequence":self.sequence.to_string(),"session":"1","action":action,"value":value,
@@ -83,6 +86,9 @@ impl Evaluator for SourceReply {
                 if !source.drop_ack {
                     source.push("ready", message["value"].as_str().unwrap());
                 }
+            }
+            Some("display") if source.pending_displays.is_some() => {
+                source.pending_displays.as_mut().unwrap().push(message);
             }
             Some("display")
                 if !source.composing
@@ -768,6 +774,51 @@ fn mount_slider(dom: &VirtualDom, mutations: &dioxus::core::Mutations) -> (Eleme
         group,
     );
     (group, thumb)
+}
+
+/// Synchronizes slider values with native text after a focused edit ends.
+#[tokio::test]
+async fn mounted_slider_updates_native_text_after_field_edit() {
+    let observed = Rc::new(RefCell::new(Observed::default()));
+    let mut dom = VirtualDom::new(overlapping_slider_host);
+    dom.provide_root_context(observed.clone());
+    dom.provide_root_context(Rc::new(NodeDocument::default()) as Rc<dyn Document>);
+    let mutations = dom.rebuild_to_vec();
+    mount_slider(&dom, &mutations);
+    settle(&mut dom).await;
+    let id = ElementId(SLIDER_SOURCE.with(|source| source.borrow().unwrap()));
+    let sheet = observed.borrow().sheet.unwrap();
+    focus(&mut dom, id, "focus");
+    input(&mut dom, id, "7");
+    settle(&mut dom).await;
+    focus(&mut dom, id, "blur");
+    frame(&mut dom, id, "gesture_begin", "7");
+    settle(&mut dom).await;
+    SOURCES.with(|sources| {
+        sources.borrow()[&id.0].borrow_mut().pending_displays = Some(Vec::new());
+    });
+    frame(&mut dom, id, "slider", "65");
+    settle(&mut dom).await;
+    SOURCES.with(|sources| {
+        let sources = sources.borrow();
+        let mut source = sources[&id.0].borrow_mut();
+        source.push("slider", "65");
+        source.push("slider", "65");
+        source.push("gesture_commit", "7");
+    });
+    settle(&mut dom).await;
+    let source = SOURCES.with(|sources| sources.borrow()[&id.0].clone());
+    let displays = source.borrow_mut().pending_displays.take().unwrap();
+    assert!(!displays.is_empty());
+    for display in displays {
+        SourceReply(source.clone()).send(display).unwrap();
+    }
+    assert_eq!(sheet.cell("x").view().unwrap().text, "65");
+    assert_display(id, "65");
+    assert!(sheet.undo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "7");
+    assert!(sheet.undo().unwrap());
+    assert_eq!(sheet.cell("x").view().unwrap().text, "1");
 }
 
 /// Cancels actual pointer-driven values without committing rollback echoes or losing redo.

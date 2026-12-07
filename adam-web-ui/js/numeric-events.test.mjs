@@ -11,6 +11,19 @@ class Field extends EventTarget {
     disabled = false;
     readOnly = false;
     isConnected = true;
+    focused = false;
+    /** Focuses the input and dispatches its native focus boundary. */
+    focus() {
+        if (this.focused) return;
+        this.focused = true;
+        this.fire("focus");
+    }
+    /** Dispatches blur only when this input owns focus. */
+    blur() {
+        if (!this.focused) return;
+        this.focused = false;
+        this.fire("blur");
+    }
     /** Applies a native text selection without changing the value. */
     setSelectionRange(start,end,direction) {
         this.selectionStart=start;this.selectionEnd=end;this.selectionDirection=direction;
@@ -154,6 +167,52 @@ test("slider release outside its wrapper commits only its active pointer", () =>
     wrapper.fire("pointerdown", {pointerId: 7, button: 0});
     window.fire("pointerup", {pointerId: 7});
     assert.equal(frames.length, closed);
+});
+
+test("nudge clicks retain input focus and emit ordered edits without committing", () => {
+    const field = new Field(), editor = new Field(), button = new Field();
+    field.closest = selector => selector === "[data-adam-number-editor]" ? editor : null;
+    editor.contains = node => node === button;
+    button.closest = selector => selector === "[data-adam-number-nudge]" ? button : null;
+    let direction = "up";
+    button.getAttribute = () => direction;
+    const frames = [];
+    const source = createNumericSource(field, "1", frame => frames.push(frame));
+    editor.fire("pointerdown", {target: button, button: 0});
+    editor.fire("click", {target: button});
+    editor.fire("pointerdown", {target: button, button: 0});
+    editor.fire("click", {target: button});
+    direction = "down";
+    editor.fire("click", {target: button});
+    assert.equal(field.focused, true);
+    assert.deepEqual(frames.map(frame => frame.action), ["ready", "focus", "up", "up", "down"]);
+    field.readOnly = true;
+    editor.fire("click", {target: button});
+    field.readOnly = false;
+    field.disabled = true;
+    editor.fire("click", {target: button});
+    assert.equal(frames.length, 5);
+    source.close();
+});
+
+test("slider pointer admission finishes focused text before beginning its own gesture", () => {
+    const field = new Field(), wrapper = new Field(), window = new Field();
+    field.closest = () => wrapper;
+    wrapper.closest = () => wrapper;
+    wrapper.contains = node => node === wrapper;
+    wrapper.getAttribute = () => "false";
+    field.ownerDocument = {defaultView: window};
+    const frames = [];
+    const source = createNumericSource(field, "1", frame => frames.push(frame));
+    field.focus();
+    field.fire("input", {}, "20");
+    wrapper.fire("pointerdown", {pointerId: 7, button: 0});
+    window.fire("pointerup", {pointerId: 7});
+    assert.deepEqual(frames.map(frame => frame.action), [
+        "ready", "focus", "input", "blur", "gesture_begin", "gesture_commit"
+    ]);
+    assert.equal(field.focused, false);
+    source.close();
 });
 
 test("delayed post-end final never submits captured numeric intermediate", async () => {

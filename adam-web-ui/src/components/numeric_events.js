@@ -212,6 +212,29 @@ export function createNumericSource(element, token, send) {
     }
 
     try {
+        const editor = element.closest?.("[data-adam-number-editor]");
+        if (editor) {
+            /** Returns the enabled nudge direction belonging to this editor. */
+            function nudge(event) {
+                const button = event.target.closest("[data-adam-number-nudge]");
+                if (!button || !editor.contains(button) || button.disabled
+                    || element.disabled || element.readOnly) return null;
+                const action = button.getAttribute("data-adam-number-nudge");
+                return action === "up" || action === "down" ? action : null;
+            }
+            listen("pointerdown", event => {
+                if (event.button !== 0 || !nudge(event)) return;
+                event.preventDefault();
+                element.focus();
+            }, editor);
+            listen("click", event => {
+                const action = nudge(event);
+                if (!action) return;
+                event.preventDefault();
+                element.focus();
+                emit(action, event);
+            }, editor);
+        }
         const wrapper = element.closest?.("[data-adam-slider]");
         if (wrapper) {
             const window = element.ownerDocument.defaultView;
@@ -257,6 +280,8 @@ export function createNumericSource(element, token, send) {
                 if (!slider || !wrapper.contains(slider)) return;
                 if (event.button !== 0 || pointer !== null
                     || slider.getAttribute("data-disabled") === "true") return;
+                // Finish text history before admitting the slider's pointer gesture.
+                element.blur();
                 pointer = event.pointerId;
                 emit("gesture_begin", event);
             }, wrapper);

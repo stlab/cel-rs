@@ -243,6 +243,45 @@ fresh browser checks, full workspace gates, final-head review, push, thread
 resolution, and CI. Earlier full-gate and CI results remain historical.
 The user-explicit native rendered verification deferral remains unchanged.
 
+## Calculator refinements, 2026-12-06
+
+The calculator publishes complete numeric edits immediately. Focused typing,
+arrow steps, and nudge clicks share one undo group until blur or Enter. Further
+editing after Enter starts another group without refocusing. Escape cancels the
+group and preserves redo. Incomplete text stays local. Nudge clicks keep input
+focus, and sequential keyboard focus skips the increment/decrement buttons.
+Undo, Redo, and Copy summary use the shared button styling.
+
+The annual nominal rate uses `EditSlider` with quarter-point steps and the
+sheet's inclusive `0.0..=25.0` filter. Typed values outside the range clamp to
+its bounds. Registering the example's custom scalar codec preserves the live
+range metadata needed by the slider and nudges.
+
+Browser verification exposed a rejected display update when repeated slider
+events advanced the native source sequence without changing the model text.
+Every accepted frame now retries the latest display with its accepted sequence,
+while the existing epoch, sequence, and composition guards remain in force.
+A mounted regression delays renderer display delivery and verifies synchronized
+text plus separate undo groups for the preceding text edit and slider gesture.
+Nudge availability also refreshes after draft publication, disabling outward
+steps at the model's bounds.
+
+Targeted verification passed: 206 UI library tests, 17 calculator tests in
+desktop mode, 93 UI documentation tests, 26 numeric JavaScript tests, all-target
+desktop UI Clippy, workspace library rustdoc with warnings denied, formatting,
+and whitespace checks. The release web build passed. Physical browser checks
+verified noncommitting nudges, focus retention, mixed typing/nudging, rate
+clamping, bound-button state, slider/text synchronization, quarter-point slider
+arrows, and separate text/drag undo and redo. The rendered layout was inspected.
+These checks do not replace the full pre-push workspace gate or establish native
+rendered correctness.
+
+The subsequent pre-push workspace gate also passed: workspace build, tests,
+explicit doctests, all five contributor Clippy configurations, both UI Clippy
+feature modes, both calculator feature modes, warning-denied workspace rustdoc,
+graph and Begin JavaScript tests, and formatting/whitespace checks. Linux CI
+must validate the published commit separately.
+
 ## Deferred and CI-only verification
 
 The user explicitly deferred native rendered verification. Native launch created

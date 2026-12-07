@@ -201,6 +201,8 @@ impl Labels {
 
     /// Registers a custom scalar with an exact encoder and decoder.
     ///
+    /// Preserves the cell's registered live range bounds.
+    ///
     /// - Precondition: `id` stores `T` in the associated sheet.
     /// - Precondition: `codec` satisfies [`ScalarCodec`]'s preservation contract.
     /// - Complexity: O(label bytes) registration; callbacks incur codec costs.
@@ -225,6 +227,11 @@ impl Labels {
     ) {
         let kind = numeric_kind::<T>();
         let encode = codec.encode;
+        let (exact_range, range) = self
+            .cells
+            .get_mut(&id)
+            .map(|meta| (meta.exact_range.take(), meta.range.take()))
+            .unwrap_or_default();
         self.cells.insert(
             id,
             CellMeta {
@@ -253,8 +260,8 @@ impl Labels {
                 }),
                 codec_supported: true,
                 number_kind: kind,
-                exact_range: None,
-                range: None,
+                exact_range,
+                range,
             },
         );
     }

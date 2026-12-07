@@ -113,6 +113,8 @@ pub struct NumericEditorProps {
 /// errors, but retains unresolved locale, support, and event-source failures.
 /// Stepping uses a complete dirty draft before the effective model value and
 /// consumes that draft; incomplete or invalid drafts report an error without stepping.
+/// `OnInput` groups focused edits through `on_gesture` until blur or Enter;
+/// Escape cancels the group. Further edits start another group without refocusing.
 /// Replacing `id` or `kind` retires
 /// the old instance; use a different key when replacing the underlying model.
 ///
@@ -158,6 +160,7 @@ struct EditorState {
     retired: bool,
     policy: CommitPolicy,
     reset_revision: u64,
+    field_gesture: FieldGesture,
 }
 
 impl EditorState {
@@ -173,6 +176,7 @@ impl EditorState {
             retired: false,
             policy: CommitPolicy::default(),
             reset_revision: 0,
+            field_gesture: FieldGesture::default(),
         }
     }
 
@@ -312,6 +316,42 @@ enum UiEffect {
     None,
     Submit(Option<String>),
     Report(InputError),
+}
+
+/// Groups live field edits across repeated keyboard gestures until blur or Enter.
+#[derive(Default)]
+struct FieldGesture {
+    focused: bool,
+}
+
+impl FieldGesture {
+    /// Returns boundaries before and after a native event, retaining physical focus across resets.
+    fn boundaries(
+        &mut self,
+        action: &str,
+        policy: CommitPolicy,
+    ) -> (Option<GesturePhase>, Option<GesturePhase>) {
+        let live = policy == CommitPolicy::OnInput;
+        let before = match action {
+            "gesture_begin" => Some(GesturePhase::Begin),
+            "input" | "draft" | "end" | "up" | "down" if live && self.focused => {
+                Some(GesturePhase::Begin)
+            }
+            _ => None,
+        };
+        let after = match action {
+            "blur" | "commit" if live && self.focused => Some(GesturePhase::Commit),
+            "gesture_commit" if !live || !self.focused => Some(GesturePhase::Commit),
+            "escape" => Some(GesturePhase::Cancel),
+            _ => None,
+        };
+        match action {
+            "focus" => self.focused = true,
+            "blur" => self.focused = false,
+            _ => {}
+        }
+        (before, after)
+    }
 }
 
 /// Keeps one mounted control's gesture boundaries balanced across resets.
@@ -780,6 +820,14 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
         if !accepted {
             return;
         }
+        let (before, after) = {
+            let mut state = source_state.borrow_mut();
+            let policy = state.policy;
+            state.field_gesture.boundaries(&frame.action, policy)
+        };
+        if let Some(phase) = before {
+            gesture.call(phase);
+        }
         match frame.action.as_str() {
             "error" => deliver(
                 UiEffect::Report(InputError::EventSource(frame.message)),
@@ -791,12 +839,8 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
             "focus" => native.call(DraftEvent::Focus),
             "blur" => native.call(DraftEvent::Blur),
             "commit" => native.call(DraftEvent::Commit),
-            "escape" => {
-                native.call(DraftEvent::Cancel);
-                gesture.call(GesturePhase::Cancel);
-            }
-            "gesture_begin" => gesture.call(GesturePhase::Begin),
-            "gesture_commit" => gesture.call(GesturePhase::Commit),
+            "escape" => native.call(DraftEvent::Cancel),
+            "gesture_begin" | "gesture_commit" => {}
             "slider" => deliver(
                 UiEffect::Submit(Some(frame.value)),
                 error,
@@ -820,11 +864,12 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
                 on_error,
             ),
         }
-        // Retirement must restore native text even when the reactive display is unchanged.
-        if matches!(
-            frame.action.as_str(),
-            "ready" | "blur" | "cancel" | "escape" | "error"
-        ) && let Some(source) = receiving.borrow().as_ref()
+        if let Some(phase) = after {
+            gesture.call(phase);
+        }
+        // Retry with the accepted sequence: newer source frames can reject a queued
+        // display even when the next model value leaves the reactive text unchanged.
+        if let Some(source) = receiving.borrow().as_ref()
             && let Err(message) = source.display(&visible.peek())
         {
             deliver(
@@ -859,6 +904,8 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
     let invalid = (props.invalid)() || error_text.is_some();
     let blocked = (props.disabled)() || (props.readonly)() || !ready() || source_failed();
     let range = props.range.read();
+    // Refresh nudge availability after source and model effects update the draft.
+    let _ = visible.read();
     let at_bound = |increase| {
         let state = state.borrow();
         let origin = step_origin(&state, kind);
@@ -883,7 +930,7 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
         format!("{0}-help {0}-error", props.id)
     };
     rsx! {
-        div { class: Styles::editor,
+        div { class: Styles::editor, "data-adam-number-editor": "",
             Label { html_for: props.id.clone(), "{props.label}" }
             div { class: controls,
                 Input {
@@ -897,12 +944,14 @@ fn EditorInstance(props: NumericEditorProps) -> Element {
                 if !readonly { div { class: Styles::stepper,
                     Button {
                         r#type: "button", variant: ButtonVariant::Ghost, disabled: up_blocked,
-                        "aria-label": "Increase {props.label}", onclick: move |_| stepping.call(true),
+                        tabindex: "-1",
+                        "aria-label": "Increase {props.label}", "data-adam-number-nudge": "up",
                         "+"
                     }
                     Button {
                         r#type: "button", variant: ButtonVariant::Ghost, disabled: down_blocked,
-                        "aria-label": "Decrease {props.label}", onclick: move |_| stepping.call(false),
+                        tabindex: "-1",
+                        "aria-label": "Decrease {props.label}", "data-adam-number-nudge": "down",
                         "−"
                     }
                 } }

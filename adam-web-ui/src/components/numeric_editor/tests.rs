@@ -1,6 +1,40 @@
 //! Verifies numeric adapter decisions independently of a mounted model.
 use super::*;
 
+/// Groups live text and arrow edits until blur or Enter without nesting gestures.
+#[test]
+fn field_gesture_boundaries_follow_focus_and_policy() {
+    use GesturePhase::{Begin, Cancel, Commit};
+    let mut field = FieldGesture::default();
+    for (action, expected) in [
+        ("focus", (None, None)),
+        ("input", (Some(Begin), None)),
+        ("gesture_begin", (Some(Begin), None)),
+        ("up", (Some(Begin), None)),
+        ("gesture_commit", (None, None)),
+        ("commit", (None, Some(Commit))),
+        ("end", (Some(Begin), None)),
+        ("escape", (None, Some(Cancel))),
+        ("input", (Some(Begin), None)),
+        ("blur", (None, Some(Commit))),
+        ("gesture_begin", (Some(Begin), None)),
+        ("gesture_commit", (None, Some(Commit))),
+    ] {
+        assert_eq!(field.boundaries(action, CommitPolicy::OnInput), expected);
+    }
+    let mut field = FieldGesture::default();
+    for action in ["focus", "input", "commit", "blur"] {
+        assert_eq!(
+            field.boundaries(action, CommitPolicy::OnCommit),
+            (None, None)
+        );
+    }
+    assert_eq!(
+        field.boundaries("gesture_commit", CommitPolicy::OnCommit),
+        (None, Some(Commit))
+    );
+}
+
 /// Releases/cancels only active gestures and rejects stale release after reset.
 #[test]
 fn gesture_boundaries_are_once_only_and_reset_invalidates_release() {

@@ -62,8 +62,13 @@ fn inline_diagnostic_matches_raw_literal_file_line() {
         .insert_source_at(path, SOURCE_ORIGIN.0, &invalid, SOURCE_ORIGIN.1)
         .unwrap_err();
     let rendered = adam_web_ui::format_module_diagnostic(&error, &Renderer::plain());
+    let principal_line = rust_source
+        .lines()
+        .position(|line| line.trim_start().starts_with("cell principal:"))
+        .unwrap() as u32
+        + 1;
     assert!(
-        rendered.contains(&format!("{}:{}:", SOURCE_ORIGIN.0, first_line + 1)),
+        rendered.contains(&format!("{}:{}:", SOURCE_ORIGIN.0, principal_line)),
         "{rendered}"
     );
 }
@@ -113,6 +118,35 @@ fn loan_factory_initial_values() {
     .unwrap();
     assert_eq!(text(&owner, "principal"), "20000");
     assert!((text(&owner, "payment").parse::<f64>().unwrap() - 386.6560305885584).abs() < 1e-10);
+}
+
+/// Publishes live slider bounds alongside the custom finite codec and clamps rate edits.
+#[test]
+fn rate_range_survives_custom_codec_and_bounds_edits() {
+    let mut owner = SheetOwner::new(
+        demo_factory().unwrap()().unwrap(),
+        SheetOptions { history: true },
+    )
+    .unwrap();
+    let rate = owner
+        .views()
+        .iter()
+        .find(|view| view.key == "annual_rate")
+        .unwrap();
+    assert_eq!(
+        rate.range,
+        Some(adam_web_ui::input::NumericRange {
+            min: "0".into(),
+            max: "25".into()
+        })
+    );
+    for (input, expected) in [("-1", "0"), ("30", "25"), ("6.25", "6.25")] {
+        assert!(matches!(
+            owner.apply(&[edit("annual_rate", input)], UpdateOrigin::User),
+            HostOutcome::Accepted
+        ));
+        assert_eq!(text(&owner, "annual_rate"), expected);
+    }
 }
 
 /// Rejects non-finite editor text without changing the generic numeric codec.
@@ -165,12 +199,7 @@ fn priorities_requirements_and_history() {
         HostOutcome::Accepted
     ));
     assert_eq!(text(&owner, "payment"), "400");
-    for (key, value) in [
-        ("annual_rate", "-1"),
-        ("months", "0"),
-        ("principal", "-1"),
-        ("payment", "1e308"),
-    ] {
+    for (key, value) in [("months", "0"), ("principal", "-1"), ("payment", "1e308")] {
         assert!(matches!(
             owner.apply(&[edit(key, value)], UpdateOrigin::User),
             HostOutcome::Accepted

@@ -15,10 +15,10 @@ use adam_lang::{ModuleCompiler, ModulePath, ModuleSet, TypeRegistry};
 use adam_web_ui::{
     BuildError, Renderer, ScalarCodec,
     binding::{
-        Button, EditNumber, HostOutcome, ModelFactory, SheetEvent, SheetHandle, SheetOptions,
-        use_sheet,
+        Button, EditNumber, EditSlider, HostOutcome, ModelFactory, SheetEvent, SheetHandle,
+        SheetOptions, use_sheet,
     },
-    components::{Theme, number::CommitPolicy},
+    components::{Button as StyledButton, Theme},
     initialize_sheet,
     input::InputError,
 };
@@ -34,9 +34,10 @@ mod loan;
 /// Retains the exact first line of the adjacent inline source.
 const SOURCE_ORIGIN: (&str, u32) = (file!(), line!() + 2);
 /// Contains the calculator's sole root and its contributing requirements.
-const SOURCE: &str = r#"sheet loan {
+const SOURCE: &str = r#"
+sheet loan {
     cell principal: f64 = 20000.0 require { principal.positive(), positive_principal; };
-    cell annual_rate: f64 = 6.0 require { annual_rate.terms_valid(1u32), nonnegative_rate; };
+    cell annual_rate: f64 = 6.0 filter 0.0..=25.0 require { annual_rate.terms_valid(1u32), nonnegative_rate; };
     cell months: u32 = 60u32 require { months > 0u32, positive_term; };
     cell payment: f64 = 0.0 require { payment.positive(), positive_payment; };
     out terms_valid := annual_rate.terms_valid(months);
@@ -52,7 +53,8 @@ const SOURCE: &str = r#"sheet loan {
     out estimate := principal.loan_estimate(annual_rate, months, payment)
         require { estimate.estimate_valid(), representable_estimate; };
     out summary := estimate.loan_summary();
-}"#;
+}
+"#;
 
 /// Encodes full-precision values without applying display rounding.
 ///
@@ -268,16 +270,16 @@ fn Calculator(sheet: SheetHandle, mut status: Signal<String>) -> Element {
         Theme {
             main { style: "max-width:44rem;padding:2rem;margin:auto;display:grid;gap:1rem",
                 h1 { "Loan affordability calculator" }
-                p { "Edit principal or monthly payment. Press Enter or leave the field to commit. The most recently edited amount determines the direction." }
-                div { id: "principal", EditNumber { bind: sheet.cell("principal"), label: "Principal ($)", commit_policy: CommitPolicy::OnCommit, fraction_digits: 2 } }
-                div { id: "annual-rate", EditNumber { bind: sheet.cell("annual_rate"), label: "Annual nominal rate (%)", commit_policy: CommitPolicy::OnCommit } }
-                div { id: "months", EditNumber { bind: sheet.cell("months"), label: "Term (months)", commit_policy: CommitPolicy::OnCommit } }
-                div { id: "payment", EditNumber { bind: sheet.cell("payment"), label: "Monthly payment ($)", commit_policy: CommitPolicy::OnCommit, fraction_digits: 2 } }
+                p { "Edit principal or monthly payment. Results update as you type. Press Enter or leave the field to finish an undo step. The most recently edited amount determines the direction." }
+                div { id: "principal", EditNumber { bind: sheet.cell("principal"), label: "Principal ($)", fraction_digits: 2 } }
+                div { id: "annual-rate", EditSlider { bind: sheet.cell("annual_rate"), label: "Annual nominal rate (%)", step: "0.25" } }
+                div { id: "months", EditNumber { bind: sheet.cell("months"), label: "Term (months)" } }
+                div { id: "payment", EditNumber { bind: sheet.cell("payment"), label: "Monthly payment ($)", fraction_digits: 2 } }
                 pre { id: "estimate", style: "white-space:pre-wrap", "{summary.text}" }
                 div { style: "display:flex;gap:1rem;flex-wrap:wrap",
-                    button { id: "undo", disabled: !sheet.can_undo().unwrap_or(false),
+                    StyledButton { id: "undo", disabled: !sheet.can_undo().unwrap_or(false),
                         onclick: move |_| { if let Err(error) = sheet.undo() { status.set(error.to_string()); } }, "Undo" }
-                    button { id: "redo", disabled: !sheet.can_redo().unwrap_or(false),
+                    StyledButton { id: "redo", disabled: !sheet.can_redo().unwrap_or(false),
                         onclick: move |_| { if let Err(error) = sheet.redo() { status.set(error.to_string()); } }, "Redo" }
                     Button { bind: argument, onaction: move |summary| async move { status.set(copy_status(copy_summary(summary).await)); }, "Copy summary" }
                 }
