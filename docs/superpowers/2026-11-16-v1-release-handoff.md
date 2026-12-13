@@ -1,5 +1,9 @@
 # v1 release handoff
 
+> Historical snapshot. For verified issue status and remaining work, use the
+> [2026-12-12 outstanding-items handoff](2026-12-12-outstanding-items-handoff.md).
+> This document is committed; its original status record describes the snapshot.
+
 **Snapshot:** 2026-11-16  
 **Repository:** `main` at `4833ff22`  
 **Milestone plan:** [`2026-09-16-v1.0-milestone-plan.md`](2026-09-16-v1.0-milestone-plan.md)
