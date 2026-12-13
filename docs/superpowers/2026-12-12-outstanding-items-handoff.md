@@ -134,3 +134,10 @@ tests, UI checks, sanitizers, or external-consumer tests. Publication uses the
 isolated `docs/outstanding-items-handoff` branch under `.claude/worktrees/`; it does not
 merge into `main`. Keep the unresolved documentation-review ledger entry open
 after publishing this handoff.
+
+The first handoff push also reports 58 default-branch dependency vulnerabilities:
+22 high, 25 moderate, and 11 low. This is GitHub's notification, not a vulnerability
+audit performed here. Reconcile the
+[Dependabot dashboard](https://github.com/stlab/cel-rs/security/dependabot)
+against the shipped-artifact boundary in #275; do not assume #115 and #249 cover
+every reported alert.
