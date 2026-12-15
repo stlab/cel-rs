@@ -1,8 +1,11 @@
 //! Opt-in `f64` / [`euclid::UnknownUnit`] geometry for CEL.
 //!
-//! Install once on a fresh lookup; no parser or runtime built-ins change.
+//! To use geometry in your CEL host, call [`install`] once on its lookup.
+//! Existing registrations must satisfy that function's name and signature
+//! preconditions; unrelated overloads can coexist. No parser or runtime built-ins change.
 //! Named operations support ordinary calls and receiver calls (including
 //! zero-argument property syntax). Operators require exact operand types.
+//! For example, construct records in either field order and read a coordinate:
 //!
 //! ```
 //! use cel_parser::{CELParser, OpLookup};
@@ -30,7 +33,7 @@
 //!
 //! `degrees` and `radians` construct angles from `f64` and extract the respective
 //! scalar from angles. Matrix accessors use Euclid's six coefficient names.
-//! `a.then(b)` applies `a` first, then `b`; vectors ignore translation.
+//! `a.then(b)` applies `a` first, then `b`; vectors ignore translation:
 //!
 //! ```
 //! use cel_parser::{CELParser, OpLookup};
@@ -56,14 +59,33 @@
 //! maximum; unrepresentable extents/endpoints return evaluation errors.
 //! The `adam` feature only adds optional type registration; it is disabled by default.
 //!
+//! # Record types and annotations
+//!
+//! [`install`] registers the seven record schemas and their operations on
+//! [`cel_parser::OpLookup`]. Every record literal requires all of its fields
+//! exactly once with the listed types, in any written order. Record construction
+//! does not supply omitted fields from defaults.
+//!
+//! CEL type annotations use a separate [`cel_parser::TypeResolver`].
+//! For geometry names in closure parameters or typed arrays, supply a resolver
+//! for the concrete aliases through [`cel_parser::CELParser::with_type_resolver`].
+//! Installing record schemas alone does not configure annotation resolution.
+//!
 //! # Optional Adam installation
 //!
-//! Hosts explicitly install both cell types and operations. `adam-lang` itself
-//! has no geometry dependency. Its registration-aware checker consumes the same
-//! registry and lookup as compilation; unresolved call results remain best-effort.
-//! Bare CEL hosts that use registered closure annotations must also configure
-//! their [`cel_parser::TypeResolver`]; installing record operations alone does
-//! not replace the parser's annotation resolver.
+//! Enable the `adam` feature and call `register_adam_types` to register geometry
+//! cell types and their defaults. Points, vectors, sizes, rectangles, boxes and
+//! angles default to zero; transforms default to identity. These are whole-cell
+//! defaults, not optional record fields. `AdamParser` uses this registry for type
+//! annotations; the host must still call [`install`] for records and operations.
+//! `adam-lang` itself has no geometry dependency.
+//!
+//! Adam's nonexecuting checker projects metadata from the registry and lookup used
+//! for compilation. Projection rejects callback-only scopes and incomplete
+//! registration metadata; unavailable host facts are reported as incomplete
+//! checking, not successful validation.
+//!
+//! For example, create a default-initialized point cell:
 //!
 //! ```
 //! # #[cfg(feature = "adam")] {

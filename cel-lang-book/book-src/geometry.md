@@ -1,8 +1,9 @@
 # Euclid library
 
 The optional `cel-euclid` library provides concrete two-dimensional geometry
-types and operations. A host installs it once on a fresh `OpLookup` with
-`cel_euclid::install`. The core language does not install geometry implicitly.
+types and operations for your CEL host. Install it once on the host's `OpLookup`
+with `cel_euclid::install`; see [Host integration](#host-integration) for the
+registration requirements. The core language does not install geometry implicitly.
 Install [`cel-std`](standard-library.md) separately for scalar operations;
 either installation order preserves both libraries' overloads.
 
@@ -1734,11 +1735,25 @@ The test executes the host example and the successful CEL examples marked
 with // => in this chapter; preserve those result markers.
 -->
 
-Installing the library makes records and operations available. Geometry names
-in closure annotations additionally require a configured `TypeResolver`.
-The optional Adam adapter supplies type registration when the host enables
-`cel-euclid`'s `adam` feature and calls `cel_euclid::register_adam_types`.
-The host must still install operations on the lookup.
+Call `cel_euclid::install` once per lookup. Before installation, the lookup must
+have none of the seven geometry record names and no operation with a matching
+name and operand types from the signature table. Other overloads can coexist;
+the example installs scalar operations before geometry.
+
+Record construction, type annotations, and Adam cell storage use separate
+registration paths:
+
+| Host need | Registration |
+| --- | --- |
+| CEL record literals and geometry operations | Call `cel_euclid::install(&mut lookup)`. |
+| Geometry names in CEL closure parameters or typed arrays | Also pass a `TypeResolver` for the concrete aliases to `CELParser::with_type_resolver`. Installing record schemas alone does not configure this resolver. |
+| Geometry cells and annotations in Adam | Enable `cel-euclid`'s `adam` feature, call `cel_euclid::register_adam_types(&mut types)`, handle its result, and pass the registry and installed lookup to `AdamParser::new`. |
+
+Adam registration supplies zero defaults for points, vectors, sizes, rectangles,
+boxes, and angles, and an identity default for transforms. These defaults
+initialize whole cells; CEL record literals still require every field exactly
+once. Neither Adam registration alone nor a CEL annotation resolver installs
+record constructors or geometry operations.
 
 ## Application constraints {#geometry-policy-belongs-in-the-consuming-sheet}
 
